@@ -224,14 +224,40 @@ void capture_projection()
     // camera position in its own space is solved from its rows; the frame's world space is the one most draws
     // agree on (level geometry). Committed when the next frame starts: world lights lag one frame.
     struct Bucket { float eye[3], fwd[3]; uint32_t n; float rows[3][4]; };
-    static Bucket b[8];
+    static Bucket b[32]; // (was 8: a room full of props filled them before the level's own draws - mission 0)
     static int nb;
     static uint32_t cur;
     uint32_t f = g_frame_count.load();
     if (f != cur) {
-        int best = -1;
-        for (int i = 0; i < nb; i++)
+        // owner: "the whole room pulses" (mission 0, first room): there, more lit draws came from props in their own
+        // space than from level geometry, and a prop's space won the vote - the "camera" jumped from (-6.6 1.1 54) to
+        // (3.5 0.3 3.6), (0.3 3.2 -3.4) ... frame to frame, and the sun relief, glint, sheen and world lights landed on
+        // other walls each frame. The camera moves well under 3 m a frame: the winner is the biggest bucket within 3 m
+        // of last frame's camera; only after 0.5 s with none near (a teleport, a cut, a new level) the biggest of all.
+        static float last_eye[3];
+        static bool have_last;
+        static uint32_t lost;
+        int best = -1, near_best = -1;
+        for (int i = 0; i < nb; i++) {
             if (best < 0 || b[i].n > b[best].n) best = i;
+            if (have_last) {
+                float dx = b[i].eye[0] - last_eye[0], dy = b[i].eye[1] - last_eye[1], dz = b[i].eye[2] - last_eye[2];
+                if (dx * dx + dy * dy + dz * dz < 9.0f && (near_best < 0 || b[i].n > b[near_best].n)) near_best = i;
+            }
+        }
+        if (near_best < 0 && have_last && nb) {
+            static uint32_t ll;
+            if (ll++ < 40) {
+                char lb[700];
+                int lw = snprintf(lb, sizeof lb, "[ppl] world space lost at frame %u (last eye %.1f %.1f %.1f), %d candidates:", cur, last_eye[0], last_eye[1],
+                                  last_eye[2], nb);
+                for (int i = 0; i < nb && lw < 640; i++) lw += snprintf(lb + lw, sizeof lb - lw, " (%.1f %.1f %.1f x%u)", b[i].eye[0], b[i].eye[1], b[i].eye[2], b[i].n);
+                logf("%s", lb);
+            }
+        }
+        if (near_best >= 0) best = near_best, lost = 0;
+        else if (have_last && nb && ++lost < 30) best = -1; // keep last frame's camera meanwhile
+        if (best >= 0) memcpy(last_eye, b[best].eye, 12), have_last = true, lost = 0;
         if (best >= 0) {
             memcpy(g_cons_eye, b[best].eye, 12);
             g_cons_ok = true;
@@ -256,7 +282,7 @@ void capture_projection()
         float dx = b[i].eye[0] - eye[0], dy = b[i].eye[1] - eye[1], dz = b[i].eye[2] - eye[2];
         if (dx * dx + dy * dy + dz * dz < 0.01f) { b[i].n++; return; }
     }
-    if (nb < 8) {
+    if (nb < 32) {
         Bucket &k = b[nb++];
         memcpy(k.eye, eye, 12);
         memcpy(k.fwd, fwd, 12);
@@ -3145,7 +3171,10 @@ void ppl_sun_sample(const VertexShader *vs)
     if (vs)
         for (uint32_t i = 0; i < vs->num_elements; i++)
             if (vs->elements[i].reg == 2) g_draw_char = true;
-    if (!vs || !vs->program || !g_vp_ok) return;
+    // owner: "the whole room pulses" (mission 0, first room): the first-person arms and gun were sampled too - their
+    // lighting is in the gun's own space, which turns with the camera, so the "sun" swung from straight up to
+    // sideways and below the horizon as the player looked around, and the relief / glint on the walls with it
+    if (!vs || !vs->program || !g_vp_ok || g_fov_viewmodel) return;
     static std::unordered_map<const VertexShader *, int> reg_of;
     auto it = reg_of.find(vs);
     int reg = -1;
@@ -3171,7 +3200,7 @@ void ppl_sun_sample(const VertexShader *vs)
     for (int r = 0; r < 3; r++)
         for (int i = 0; i < 3; i++) w[i] += g_vp_rows[r][i] * s[r] * dv[r];
     float m = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
-    if (m < 1e-6f) return;
+    if (m < 1e-6f || w[1] / m < 0.15f) return; // light from below the horizon: not the level's light (sky, lamps above)
     for (int i = 0; i < 3; i++) g_sun_acc[i] += w[i] / m;
     g_sun_acc_n++;
     g_sun_total++;
@@ -3195,6 +3224,11 @@ void update_sun(uint32_t f)
             float n = sqrtf(n2);
             if (n > 1e-6f)
                 for (int i = 0; i < 3; i++) g_sun[i] /= n;
+            if (g_sun[1] < 0.3f) { // keep it well above the horizon (it lights floors and walls from above)
+                float hz = sqrtf(g_sun[0] * g_sun[0] + g_sun[2] * g_sun[2]), want = sqrtf(1.0f - 0.09f);
+                if (hz > 1e-6f) g_sun[0] *= want / hz, g_sun[2] *= want / hz;
+                g_sun[1] = 0.3f;
+            }
             g_sun_w = std::fmin(g_sun_w + 0.05f, 1.0f);
         }
     } else g_sun_w *= 0.998f; // no characters drawn: keep the last direction, fade over ~10 s
@@ -3203,6 +3237,17 @@ void update_sun(uint32_t f)
         last = f, lines++;
         logf("[ppl] sun: world dir %+.2f %+.2f %+.2f, confidence %.2f | %u samples last frame (agreement %.2f), %u so far", g_sun[0],
              g_sun[1], g_sun[2], g_sun_w, g_sun_acc_n, g_sun_spread, g_sun_total);
+    }
+    static const bool trace = getenv("BLACK_PPL_TRACE") && getenv("BLACK_PPL_TRACE")[0] == '1';
+    if (trace) { // BLACK_PPL_TRACE=1 (diagnostic): every frame, the world light and the strongest dynamic lights
+        char tb[600];
+        int tw = snprintf(tb, sizeof tb, "[trace] f %u sun %+.2f %+.2f %+.2f w %.2f n %u | eye %.2f %.2f %.2f fwd %+.2f %+.2f %+.2f rows f%u up %+.2f %+.2f %+.2f | lights %d:", f,
+                          g_sun[0], g_sun[1], g_sun[2], g_sun_w, g_sun_acc_n, g_vp_eye[0], g_vp_eye[1], g_vp_eye[2], g_vp_fwd[0], g_vp_fwd[1], g_vp_fwd[2],
+                          g_vp_frame, g_vp_rows[0][1], g_vp_rows[1][1], g_vp_rows[2][1], g_vl_n);
+        for (int i = 0; i < g_vl_n && i < 4 && tw < 520; i++)
+            tw += snprintf(tb + tw, sizeof tb - tw, " (%.1f %.1f %.1f r%.1f c%.2f%s%s)", g_vl[i].wpos[0], g_vl[i].wpos[1], g_vl[i].wpos[2], g_vl[i].reach,
+                           g_vl[i].col[0] + g_vl[i].col[1] + g_vl[i].col[2], g_vl[i].spark ? " spark" : "", g_vl[i].steady ? " steady" : "");
+        logf("%s", tb);
     }
     g_sun_acc[0] = g_sun_acc[1] = g_sun_acc[2] = 0;
     g_sun_acc_n = 0;
@@ -3300,9 +3345,8 @@ const char *ppl_ps_epilogue(int mode)
                          "      add += pplC3[lk].rgb * a * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : sp * 2.5);\n"
                          "    }\n");
             s += "  if (pplFog.x > 0) res.rgb = lerp(fogColor.rgb, res.rgb, saturate(I.tc7.x));\n"; // the fog factor (TEXCOORD7.x)
-            auto swap = [&](const char *a, const char *b) {
-                size_t at = s.find(a);
-                if (at != std::string::npos) s.replace(at, strlen(a), b);
+            auto swap = [&](const char *a, const char *b) { // every occurrence (the sheen uses the up vector too)
+                for (size_t at = 0; (at = s.find(a, at)) != std::string::npos; at += strlen(b)) s.replace(at, strlen(a), b);
             };
             swap("normalize(I.tc7.xyz)", "normalize(pplUpS.xyz)");
             swap("float3 Ls = float3(I.tc4.w, I.tc5.w, I.tc6.w); float sk = I.tc7.w;", "float3 Ls = pplSunS.xyz; float sk = pplSunS.w;");
@@ -3328,7 +3372,24 @@ const char *ppl_ps_epilogue(int mode)
     return with2.c_str();
 }
 
+static const char *ppl_ps_epilogue_raw();
+// The tuning values go into the shader text once (BLACK_PPL_SHEEN / BLACK_PPL_SUNSPEC: test without a rebuild)
 static const char *ppl_ps_epilogue_base()
+{
+    static const std::string s = [] {
+        std::string t = ppl_ps_epilogue_raw();
+        char v[32];
+        auto put = [&](const char *key, float val) {
+            snprintf(v, sizeof v, "%.3f", val);
+            for (size_t at; (at = t.find(key)) != std::string::npos;) t.replace(at, strlen(key), v);
+        };
+        put("SHEEN_K", env_f("BLACK_PPL_SHEEN", 0.5f));
+        put("SUNSPEC_K", env_f("BLACK_PPL_SUNSPEC", 1.0f));
+        return t;
+    }();
+    return s.c_str();
+}
+static const char *ppl_ps_epilogue_raw()
 {
     return "  {\n"
            "    float3 P = I.tc4.xyz;\n"
@@ -3381,9 +3442,20 @@ static const char *ppl_ps_epilogue_base()
            "    {\n"
            "      float3 Ls = float3(I.tc4.w, I.tc5.w, I.tc6.w); float sk = I.tc7.w;\n"
            "      float fb = saturate(dot(Nb, Ls)), ff = saturate(dot(N, Ls));\n"
-           "      float ssp = pow(saturate(dot(Nb, normalize(Ls + V))), 32) * gloss * (fb > 0);\n"
+           // owner: "i just need the surface to shine more": the sun glint, a sharp lobe plus a broad one, stronger
+           "      float sh = saturate(dot(Nb, normalize(Ls + V)));\n"
+           "      float ssp = (pow(sh, 32) + 0.25 * pow(sh, 6)) * gloss * (fb > 0) * SUNSPEC_K * 1.6;\n"
            "      float lum = dot(res.rgb, LUM);\n"
-           "      res.rgb = saturate(res.rgb * (1 + sk * 2 * (fb - ff)) + sk * ssp * lum * float3(1, 0.96, 0.88));\n"
+           "      res.rgb = saturate(res.rgb * (1 + sk * 2 * (fb - ff)) + sk * ssp * (0.25 + lum) * float3(1, 0.96, 0.88));\n"
+           // the sheen of the baked light: the light at this pixel is about the final colour over the texture's own
+           // brightness; reflected with Fresnel (more at grazing angles), more where the reflection looks up toward the
+           // lamps and the sky the level was lit by. Level surfaces on MED only (sk: 0 on LOW and on characters).
+           "      float tl = dot(t0.rgb, LUM);\n"
+           "      float3 bake = min(res.rgb / max(tl, 0.1), 1.5);\n"
+           "      float fr = 0.04 + 0.96 * pow(1 - saturate(dot(Nb, V)), 5);\n"
+           "      float3 R = reflect(-V, Nb);\n"
+           "      float upw = 0.35 + 0.65 * saturate(dot(R, normalize(I.tc7.xyz)));\n"
+           "      res.rgb = saturate(res.rgb + (sk > 0) * SHEEN_K * gloss * fr * upw * bake);\n"
            "    }\n"
            // BLACK_PPL_DEBUG=1: lit surfaces tinted magenta (c28.w > 0); =2: only what the shadow cube darkens (c28.w < 0)
            "    res.rgb = lerp(res.rgb, float3(1, 0, 1), pplC[0].w > 0 ? pplC[0].w : -pplC[0].w * 2 * shadowed);\n"
