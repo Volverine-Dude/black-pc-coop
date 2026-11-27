@@ -15,6 +15,8 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
                         "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
+namespace xd3d { void ppl_before_present(IDirect3DDevice9 *d, int w, int h); } // ppl.cpp
+
 namespace host3d {
 namespace {
 
@@ -604,6 +606,7 @@ HRESULT present()
     g_dev->EndScene();
     g_in_scene = false;
     RECT src = {0, 0, g_frame_w ? g_frame_w : g_bb_w, g_frame_h ? g_frame_h : g_bb_h};
+    xd3d::ppl_before_present(g_dev, src.right, src.bottom); // lighting: a lamp bulb's colour from the finished frame
     return g_dev->Present(&src, nullptr, nullptr, nullptr); // stretched to the client area (1:1 unless it outgrew the monitors)
 }
 

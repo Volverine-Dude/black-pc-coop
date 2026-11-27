@@ -19,6 +19,7 @@
 #include "d3d/state.h"
 #include "d3d/xd3d.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -193,20 +194,10 @@ void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, ui
     g_order.push_back(&ins.first->second); // unordered_map nodes keep their addresses on rehash
 }
 
-// The shadow cube for a light at `wpos` (world) / `vpos` (view space) with reach `reach`. Called before a draw
-// applies its state (draw.cpp begin_draw): the render target, depth, viewport and scissor are put back here, and
-// the port's state caches are reset so the draw re-sends everything.
-bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
+// Renders the level cache's pieces within `reach` of `wpos` into a distance cube (shared by the strongest light's cube and
+// the lamps' cubes, v13z). Puts the render target, depth, viewport and scissor back; the port's state caches are reset.
+static uint32_t render_into(IDirect3DCubeTexture9 *cube, IDirect3DSurface9 *depth, uint32_t size, const float wpos[3], float reach, size_t &nruns)
 {
-    (void)vpos;
-    if (g_order.empty() || !ensure_targets()) return false;
-    {
-        float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
-        if (g_cube_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_cube_reach && g_used_tris == g_cube_tris &&
-            g_frame_count.load() - g_cube_frame < 300)
-            return true; // the same light over the same level: the cube still holds
-    }
-    g_cube_valid = false;
     IDirect3DDevice9 *d = host3d::dev();
     host3d::begin_scene();
     IDirect3DSurface9 *old_rt = nullptr, *old_z = nullptr;
@@ -216,7 +207,7 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
     d->GetDepthStencilSurface(&old_z);
     d->GetViewport(&old_vp);
     d->GetRenderState(D3DRS_SCISSORTESTENABLE, &old_scissor);
-    d->SetTexture(4, nullptr);
+    for (DWORD st : {4u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u}) d->SetTexture(st, nullptr); // not sampled while drawn into
     d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
@@ -253,12 +244,12 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
         else run.push_back({e->first_tri, e->tris});
         tris += e->tris;
     }
-    D3DVIEWPORT9 vp = {0, 0, kCube, kCube, 0.0f, 1.0f};
+    D3DVIEWPORT9 vp = {0, 0, size, size, 0.0f, 1.0f};
     for (int fc = 0; fc < 6; fc++) {
         IDirect3DSurface9 *s = nullptr;
-        if (FAILED(g_cube->GetCubeMapSurface((D3DCUBEMAP_FACES)fc, 0, &s))) continue;
+        if (FAILED(cube->GetCubeMapSurface((D3DCUBEMAP_FACES)fc, 0, &s))) continue;
         d->SetRenderTarget(0, s);
-        d->SetDepthStencilSurface(g_cube_depth);
+        d->SetDepthStencilSurface(depth);
         d->SetViewport(&vp);
         d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
         for (int r = 0; r < 3; r++) memcpy(k[1 + r], face[fc][r], 12);
@@ -275,6 +266,27 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
     if (old_rt) old_rt->Release();
     if (old_z) old_z->Release();
     forget_sent_state(); // every render / sampler / texture state and shader is sent again by the next draw
+    nruns = run.size();
+    return tris;
+}
+
+// The shadow cube for a light at `wpos` (world) / `vpos` (view space) with reach `reach`. Called before a draw
+// applies its state (draw.cpp begin_draw): the render target, depth, viewport and scissor are put back here, and
+// the port's state caches are reset so the draw re-sends everything.
+bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
+{
+    (void)vpos;
+    if (g_order.empty() || !ensure_targets()) return false;
+    {
+        float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
+        if (g_cube_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_cube_reach && g_used_tris == g_cube_tris &&
+            g_frame_count.load() - g_cube_frame < 300)
+            return true; // the same light over the same level: the cube still holds
+    }
+    g_cube_valid = false;
+    size_t nruns = 0;
+    const uint32_t tris = render_into(g_cube, g_cube_depth, kCube, wpos, reach, nruns);
+    const uint32_t f = g_frame_count.load();
     g_cube_valid = true;
     g_cube_frame = f;
     memcpy(g_cube_wpos, wpos, 12);
@@ -283,18 +295,177 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
     static uint32_t logged;
     if (logged++ < 30 || f % 600 == 0)
         logf("[ppl] shadows: frame %u, light at %.1f %.1f %.1f reach %.0f m: %u triangles in %zu runs (cache %zu pieces, %u triangles)",
-             f, wpos[0], wpos[1], wpos[2], reach, tris, run.size(), g_entries.size(), g_used_tris);
+             f, wpos[0], wpos[1], wpos[2], reach, tris, nruns, g_entries.size(), g_used_tris);
     return true;
+}
+
+// ---- The lamps' cubes (v13z) ----
+// owner: "enable the wall check for every light effect but it should only be used to detect which surface the light
+// can reflect on not for deciding if it on or off": the 3 nearest lamp glints get a distance cube each (256^2). A lamp
+// does not move: its cube is rendered once and kept, again only when the level cache has grown since (new pieces
+// streamed in) - at most one cube a frame. The lit shader (shader model 3) tests each pixel against it: a surface
+// behind a wall gets none of that glint; the glint itself stays on.
+namespace {
+constexpr uint32_t kLampCube = 256;
+constexpr int kLampCubes = 32; // a pool: a light that leaves the nearest 10 and comes back keeps its cube (1.5 MB each; gunfire and sparks too)
+IDirect3DCubeTexture9 *g_lc[kLampCubes];
+IDirect3DSurface9 *g_lc_depth;
+float g_lc_pos[kLampCubes][3], g_lc_reach[kLampCubes];
+uint32_t g_lc_tris[kLampCubes], g_lc_frame, g_lc_drawn;
+bool g_lc_valid[kLampCubes], g_lc_failed, g_lc_sealed[kLampCubes];
+IDirect3DSurface9 *g_lc_sys; // read-back of one face (R32F, system memory)
+}
+
+bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
+{
+    if (i < 0 || i >= kLampCubes || g_order.empty() || g_lc_failed || !ensure_targets()) return false;
+    IDirect3DDevice9 *d = host3d::dev();
+    if (!g_lc[i] && FAILED(d->CreateCubeTexture(kLampCube, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_lc[i], nullptr))) {
+        g_lc_failed = true;
+        logf("[ppl] lamp shadows: no cube render target - none");
+        return false;
+    }
+    if (!g_lc_depth && FAILED(d->CreateDepthStencilSurface(kLampCube, kLampCube, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &g_lc_depth, nullptr))) {
+        g_lc_failed = true;
+        logf("[ppl] lamp shadows: no depth surface - none");
+        return false;
+    }
+    const float dx = wpos[0] - g_lc_pos[i][0], dy = wpos[1] - g_lc_pos[i][1], dz = wpos[2] - g_lc_pos[i][2];
+    const bool same = g_lc_valid[i] && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_lc_reach[i];
+    if (same && g_lc_tris[i] == g_used_tris) return true; // the same lamp over the same level: kept
+    const uint32_t f = g_frame_count.load();
+    // up to 3 cubes a frame (was 1): a new muzzle flash or spark gets its wall test at once (a stale one meanwhile:
+    // still this light's)
+    if (g_lc_frame != f) g_lc_frame = f, g_lc_drawn = 0;
+    if (g_lc_drawn >= 3) return same;
+    g_lc_drawn++;
+    size_t nruns = 0;
+    const uint32_t tris = render_into(g_lc[i], g_lc_depth, kLampCube, wpos, reach, nruns);
+    g_lc_valid[i] = true;
+    memcpy(g_lc_pos[i], wpos, 12);
+    g_lc_reach[i] = reach;
+    g_lc_tris[i] = g_used_tris;
+    static const bool dbg = getenv("BLACK_PPL_LAMPWALLS") && getenv("BLACK_PPL_LAMPWALLS")[0] == '2';
+    static uint32_t logged;
+    if (logged++ < (dbg ? 400u : 20u))
+        logf("[ppl] lamp shadow (cube %d): light at %.1f %.1f %.1f reach %.0f m: %u triangles in %zu runs", i, wpos[0], wpos[1], wpos[2], reach, tris, nruns);
+    // owner: "Drop sealed lights": a light with a surface within 0.8 m in 60 % of all directions sits inside an
+    // object (pickups near the floor taken as bulbs: 6-60 cm around) - it can reach almost no surface. (Nearest
+    // surface on every face was too loose: a lamp with a pipe or bracket beside it.) Read back once per cube.
+    g_lc_sealed[i] = false;
+    uint32_t near_n = 0, all_n = 0;
+    if (probe || dbg) { // (gunfire, sparks: no read-back - it waits for the GPU, and they live a fraction of a second)
+        IDirect3DSurface9 *sys = g_lc_sys;
+        if (sys || SUCCEEDED(d->CreateOffscreenPlainSurface(kLampCube, kLampCube, D3DFMT_R32F, D3DPOOL_SYSTEMMEM, &g_lc_sys, nullptr))) {
+            sys = g_lc_sys;
+            char line[256];
+            int at = snprintf(line, sizeof line, "[ppl] lamp shadow (cube %d) faces +x -x +y -y +z -z:", i);
+            for (int fc = 0; fc < 6; fc++) {
+                IDirect3DSurface9 *s = nullptr;
+                float mn = 1e9f, med = 1e9f;
+                if (SUCCEEDED(g_lc[i]->GetCubeMapSurface((D3DCUBEMAP_FACES)fc, 0, &s)) && SUCCEEDED(d->GetRenderTargetData(s, sys))) {
+                    D3DLOCKED_RECT lr;
+                    if (SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+                        static std::vector<float> v;
+                        v.clear();
+                        for (uint32_t y = 0; y < kLampCube; y += 4)
+                            for (uint32_t x = 0; x < kLampCube; x += 4) v.push_back(((const float *)((const char *)lr.pBits + y * lr.Pitch))[x]);
+                        sys->UnlockRect();
+                        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                        med = v[v.size() / 2];
+                        for (float x : v) mn = x < mn ? x : mn, near_n += x * reach < 0.8f;
+                        all_n += (uint32_t)v.size();
+                    }
+                }
+                if (s) s->Release();
+                if (!dbg) continue;
+                if (mn < 1.0f) at += snprintf(line + at, sizeof line - at, " %.2f/%.2f", mn * reach, med < 1.0f ? med * reach : -1.0f);
+                else at += snprintf(line + at, sizeof line - at, " -");
+            }
+            g_lc_sealed[i] = all_n == 6u * (kLampCube / 4) * (kLampCube / 4) && near_n * 10 >= all_n * 8; // (60 % took lamps in tight corners at a level's end: 60-62 %)
+            if (dbg) logf("%s | %u%% within 0.8 m%s", line, all_n ? near_n * 100 / all_n : 0, g_lc_sealed[i] ? " - sealed" : "");
+            static uint32_t sl;
+            if (g_lc_sealed[i] && sl++ < 20) logf("[ppl] light at %.1f %.1f %.1f is sealed (a surface within 0.8 m in %u%% of directions): dropped", wpos[0], wpos[1], wpos[2], near_n * 100 / all_n);
+        }
+    }
+    return true;
+}
+
+bool ppl_lamp_cube_sealed(int i) { return i >= 0 && i < kLampCubes && g_lc_valid[i] && g_lc_sealed[i]; }
+
+// The lighting's samplers 4-15 (the shadow cube, the lamp map, the lamps' cubes): what each was last sent, so a draw
+// that binds the same texture sends nothing. Perf (owner: "optimizations are needed"): the 10 lamp cubes alone were
+// 40 D3D calls a draw (~0.6 ms a frame at ~700 draws). Only the lighting uses these stages (the game's are 0-3; the
+// present / overlay passes restore them with a state block); the cube renders and a device reset clear the port's
+// sent-state cache (forget_sent_state), and this one with it.
+namespace {
+IDirect3DBaseTexture9 *g_stage_tex[16];
+int g_stage_mode[16]; // 0 not known, 1 point (the cubes), 2 linear + clamp (the lamp map)
+bool g_stage_known[16];
+}
+
+void ppl_forget_consts(); // ppl.cpp
+
+void ppl_forget_sent()
+{
+    for (int s = 0; s < 16; s++) g_stage_tex[s] = nullptr, g_stage_mode[s] = 0, g_stage_known[s] = false;
+    ppl_forget_consts();
+}
+
+void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode)
+{
+    static const bool nocache = getenv("BLACK_PPL_NOCACHE") && (atoi(getenv("BLACK_PPL_NOCACHE")) & 1); // tests: send every time
+    if (nocache) g_stage_known[stage] = false, g_stage_mode[stage] = 0;
+    static const bool check = getenv("BLACK_PPL_NOCACHE") && (atoi(getenv("BLACK_PPL_NOCACHE")) & 8); // tests: who rebinds?
+    if (check && g_stage_known[stage]) {
+        IDirect3DBaseTexture9 *cur = nullptr;
+        d->GetTexture(stage, &cur);
+        static int n;
+        if (cur != g_stage_tex[stage] && n++ < 40)
+            logf("[ppl] stage %d: bound %p, the cache says %p (frame %u)", stage, (void *)cur, (void *)g_stage_tex[stage], g_frame_count.load());
+        if (cur) cur->Release();
+        DWORD mn = 0, mg = 0, mp = 0;
+        d->GetSamplerState(stage, D3DSAMP_MINFILTER, &mn), d->GetSamplerState(stage, D3DSAMP_MAGFILTER, &mg), d->GetSamplerState(stage, D3DSAMP_MIPFILTER, &mp);
+        const DWORD want = g_stage_mode[stage] == 2 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        static int ns;
+        if (g_stage_mode[stage] && (mn != want || mg != want || mp != D3DTEXF_NONE) && ns++ < 40)
+            logf("[ppl] stage %d: filters %lu/%lu/%lu, the cache says mode %d (frame %u)", stage, mn, mg, mp, g_stage_mode[stage], g_frame_count.load());
+        static uint32_t checks;
+        if (++checks % 200000 == 0) logf("[ppl] stage check: %u binds checked", checks);
+    }
+    if (!g_stage_known[stage] || g_stage_tex[stage] != t) {
+        d->SetTexture(stage, t);
+        g_stage_tex[stage] = t, g_stage_known[stage] = true;
+    }
+    if (!t || g_stage_mode[stage] == mode) return;
+    const DWORD f = mode == 2 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+    d->SetSamplerState(stage, D3DSAMP_MINFILTER, f);
+    d->SetSamplerState(stage, D3DSAMP_MAGFILTER, f);
+    d->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    if (mode == 2) {
+        d->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
+    g_stage_mode[stage] = mode;
+}
+
+void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i)
+{
+    const bool on = i >= 0 && i < kLampCubes && g_lc[i];
+    ppl_stage_bind(d, 6 + stage, on ? g_lc[i] : nullptr, 1);
+}
+
+bool ppl_shadow_has(const float wpos[3])
+{
+    float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
+    return g_cube_valid && dx * dx + dy * dy + dz * dz <= 0.0025f;
 }
 
 bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3])
 {
     float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
     if (!g_cube_valid || dx * dx + dy * dy + dz * dz > 0.0025f) return false; // only for the light it holds
-    d->SetTexture(4, g_cube);
-    d->SetSamplerState(4, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    d->SetSamplerState(4, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-    d->SetSamplerState(4, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    ppl_stage_bind(d, 4, g_cube, 1);
     return true;
 }
 
@@ -308,6 +479,15 @@ void ppl_release_targets()
     g_cube = nullptr;
     g_cube_depth = nullptr;
     g_cube_valid = false;
+    for (int i = 0; i < kLampCubes; i++) {
+        if (g_lc[i]) g_lc[i]->Release();
+        g_lc[i] = nullptr, g_lc_valid[i] = false;
+    }
+    if (g_lc_depth) g_lc_depth->Release();
+    g_lc_depth = nullptr;
+    if (g_lc_sys) g_lc_sys->Release();
+    g_lc_sys = nullptr;
+    ppl_forget_sent(); // the next draw binds again
 }
 
 } // namespace xd3d

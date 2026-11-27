@@ -10,17 +10,52 @@
 Config g_cfg;
 DWORD_PTR g_game_cpu;
 
-static CRITICAL_SECTION g_log_cs;
+// Perf (owner: "optimizations are needed"): every line was written and flushed to the file by the thread that logged it
+// - mostly the render thread - and a write that stalls in Windows (a 614 ms frame in write_text_ansi_nolock in a
+// mission 5 test; a 120 ms one in a mission 1 test) froze the game. Lines now go to a queue that a writer thread puts
+// in the file; logc lines (startup, setup errors, exit, crashes: the unhandled-exception filter, fatal and the exit
+// all end with one) write the queue and themselves at once, so a crash's dump is in the file before the process ends.
+static CRITICAL_SECTION g_log_cs;   // the queue
+static CRITICAL_SECTION g_write_cs; // the file
+static std::string g_pending;
+static HANDLE g_log_event;
 static FILE *g_log_file;
 static LARGE_INTEGER g_t0, g_freq;
 static bool g_log_ready;
 
+static void write_pending() // the caller holds g_write_cs
+{
+    std::string out;
+    EnterCriticalSection(&g_log_cs);
+    out.swap(g_pending);
+    LeaveCriticalSection(&g_log_cs);
+    if (!out.empty() && g_log_file) {
+        fwrite(out.data(), 1, out.size(), g_log_file);
+        fflush(g_log_file);
+    }
+}
+
+static DWORD WINAPI log_writer(void *)
+{
+    for (;;) {
+        WaitForSingleObject(g_log_event, INFINITE);
+        EnterCriticalSection(&g_write_cs);
+        write_pending();
+        LeaveCriticalSection(&g_write_cs);
+    }
+}
+
 void log_init(const std::wstring &path)
 {
     InitializeCriticalSection(&g_log_cs);
+    InitializeCriticalSection(&g_write_cs);
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceCounter(&g_t0);
     g_log_file = _wfopen(path.c_str(), L"w");
+    g_log_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE th = g_log_event ? CreateThread(nullptr, 0, log_writer, nullptr, 0, nullptr) : nullptr;
+    if (th) CloseHandle(th);
+    else if (g_log_event) CloseHandle(g_log_event), g_log_event = nullptr; // no writer thread: lines are written at once
     g_log_ready = true;
 }
 
@@ -39,16 +74,23 @@ void log_line(const char *fmt, va_list ap, bool console)
         fputs(line, stderr);
         return;
     }
-    EnterCriticalSection(&g_log_cs);
     if (console || g_cfg.verbose) {
+        EnterCriticalSection(&g_write_cs);
         fputs(line, stdout);
         fflush(stdout);
+        LeaveCriticalSection(&g_write_cs);
     }
-    if (g_log_file) {
-        fputs(line, g_log_file);
-        fflush(g_log_file);
-    }
+    EnterCriticalSection(&g_log_cs);
+    const bool was_empty = g_pending.empty();
+    g_pending += line;
     LeaveCriticalSection(&g_log_cs);
+    if (console || !g_log_event) { // at once: the queue, then this line (crash reports reach the file before the end)
+        EnterCriticalSection(&g_write_cs);
+        write_pending();
+        LeaveCriticalSection(&g_write_cs);
+    } else if (was_empty) {
+        SetEvent(g_log_event);
+    }
 }
 
 } // namespace

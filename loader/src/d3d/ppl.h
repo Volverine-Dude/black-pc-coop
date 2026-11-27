@@ -14,7 +14,8 @@ namespace xd3d {
 
 struct VertexShader;
 
-int ppl_level();                              // 0 off, 1 muzzle flash, 2 + head lamp (demo)
+int ppl_level();                              // 0 OFF, 1 LOW, 2 MED, 3 HIGH (+ lamp glints, sun glint), 4 HIGH + a head lamp (tests)
+bool ppl_high();                              // LIGHTING HIGH: the lamps' / bulbs' / halos' glints and the sun's
 bool ppl_world_vs(const VertexShader *vs);    // lightmapped level geometry: v0 FLOAT3 + v9 + v10, no normal
                                               // (also lit: the first-person gun and arms, g_fov_viewmodel)
 bool ppl_begin_draw(const VertexShader *vs, bool has_ps); // this draw gets the light pass (sets the flag the PS key reads)
@@ -31,6 +32,14 @@ void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, ui
 bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach);
 bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3]);
 void ppl_release_targets();
+bool ppl_shadow_has(const float wpos[3]); // the big cube holds this light
+bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe = true); // the lights' cubes (v13z): kept, re-rendered when the level grows; probe: the sealed test
+bool ppl_lamp_cube_sealed(int i); // its light sits inside an object (a surface within 0.8 m in 60 % of directions)
+void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i); // sampler 6 + stage <- pool cube i (-1: none)
+// samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
+void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode); // mode 1 point, 2 linear + clamp
+void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw
+void ppl_shader_changed(bool ps); // a pixel (vertex) shader was bound: its literals overwrote constants - ours go out again
 // the game's glows (lamp halos, fires) as lights: every programmable draw's converted vertices / immediate vertices
 void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride_bytes, uint32_t n);
 void ppl_glow_sprites(const float *pos, uint32_t pos_stride, const float *col, uint32_t col_stride, uint32_t n);

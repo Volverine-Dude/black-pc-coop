@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -244,12 +245,23 @@ uint32_t xbe_va(uint32_t ntsc_va)
     if (ntsc_va == 0x00587A40) return g_address_xbe->base + g_address_xbe->size_of_image;
     // .text: the first PAL address whose code moved when the 0x30 bytes were inserted.
     static constexpr uint32_t kTextInsert = 0x00118400;
-    for (const auto &s : layout) {
+    // Perf (owner: "optimizations are needed"): the D3D state helpers (render_state(), the texture / stream
+    // tables) come through here several times per draw; the section lookup by name was ~1 ms a frame. The
+    // sections are looked up once (they never change after load); racing first calls store the same pointers.
+    constexpr size_t kN = sizeof layout / sizeof layout[0];
+    static const XbeSection *cur[kN];
+    static std::atomic<const Xbe *> cur_for{nullptr};
+    if (cur_for.load(std::memory_order_acquire) != g_address_xbe) {
+        for (size_t i = 0; i < kN; i++) cur[i] = g_address_xbe->section_named(layout[i].name);
+        cur_for.store(g_address_xbe, std::memory_order_release);
+    }
+    for (size_t i = 0; i < kN; i++) {
+        const auto &s = layout[i];
         if (ntsc_va < s.ntsc_base || ntsc_va - s.ntsc_base >= s.ntsc_size) continue;
-        const XbeSection *current = g_address_xbe->section_named(s.name);
+        const XbeSection *current = cur[i];
         if (current) {
             uint32_t off = ntsc_va - s.ntsc_base;
-            if (strcmp(s.name, ".text") == 0 && current->vsize != s.ntsc_size && ntsc_va >= kTextInsert)
+            if (i == 0 && current->vsize != s.ntsc_size && ntsc_va >= kTextInsert) // .text
                 off += 0x30;
             return current->vaddr + off;
         }

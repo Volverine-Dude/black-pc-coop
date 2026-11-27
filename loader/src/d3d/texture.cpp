@@ -41,12 +41,29 @@ uint32_t fmt_of(const PixelContainer *pc) { return (pc->Format >> FMT_FORMAT_SHI
 
 uint32_t sample_hash(const uint8_t *p, uint32_t bytes)
 {
-    uint32_t h = 2166136261u;
-    uint32_t n = bytes / 4;
+    // Perf (owner: "optimizations are needed"): this was ~2 ms a frame (15 % of a mission 1 fight frame) - one FNV
+    // chain, each step waiting for the last multiply. Four chains side by side (words 0, 1, 2, 3 of each group) run
+    // about four times faster; big textures read 256 runs of 16 words (a 64-byte line each) spread evenly - as many
+    // words as the old 1-in-(n/4096) stride. A swizzled texture's small square regions are contiguous in memory.
+    constexpr uint32_t P = 16777619u;
+    uint32_t h0 = 2166136261u, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
+    const uint32_t n = bytes / 4;
     const uint32_t *d = (const uint32_t *)p;
-    uint32_t step = n > 8192 ? n / 4096 : 1;
-    for (uint32_t i = 0; i < n; i += step) h = (h ^ d[i]) * 16777619u;
-    return h;
+    auto run = [&](uint32_t at, uint32_t len) { // len: a multiple of 4
+        for (uint32_t j = 0; j < len; j += 4) {
+            h0 = (h0 ^ d[at + j]) * P, h1 = (h1 ^ d[at + j + 1]) * P;
+            h2 = (h2 ^ d[at + j + 2]) * P, h3 = (h3 ^ d[at + j + 3]) * P;
+        }
+    };
+    if (n <= 8192) {
+        run(0, n & ~3u);
+        for (uint32_t i = n & ~3u; i < n; i++) h0 = (h0 ^ d[i]) * P;
+    } else {
+        constexpr uint32_t kRuns = 256, kRun = 16;
+        const uint64_t span = (uint64_t)(n - kRun);
+        for (uint32_t r = 0; r < kRuns; r++) run((uint32_t)(span * r / (kRuns - 1)) & ~(kRun - 1), kRun);
+    }
+    return (((h0 ^ h1) * P ^ h2) * P ^ h3) * P;
 }
 
 // Morton-order offset tables for one mip level.

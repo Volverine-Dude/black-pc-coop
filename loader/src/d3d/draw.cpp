@@ -724,6 +724,9 @@ static void helmet_scan(void)
     ring[rpos] = cur; rpos = (rpos + 1) % 8;
 }
 
+extern float g_vsc_sent[192][4]; // (below, with the shaders last sent)
+extern bool g_vsc_ok;
+
 void upload_vs_constants(IDirect3DDevice9 *d)
 {
     bone_scan();
@@ -742,10 +745,36 @@ void upload_vs_constants(IDirect3DDevice9 *d)
         memcpy(tmp, g_st.vs_constants, sizeof tmp);
         for (int r = 66; r <= 134; r++) tmp[r][3] += 0.5f;
         d->SetVertexShaderConstantF(0, &tmp[0][0], 192);
+        g_vsc_ok = false; // (a modified copy went out)
         static uint32_t pn;
         if ((pn++ % 600) == 0) logf("palette-test: draw %u vs %08x c66..c134 .w += 0.5", g_st.draws, g_st.vertex_shader);
-    } else
-    d->SetVertexShaderConstantF(0, &g_st.vs_constants[0][0], 192);
+    } else {
+        const float (*c)[4] = g_st.vs_constants;
+        int lo = 0, hi = 191;
+        static const bool nocache = getenv("BLACK_PPL_NOCACHE") && (atoi(getenv("BLACK_PPL_NOCACHE")) & 4); // tests: send every time
+        if (g_vsc_ok && !nocache) {
+            while (lo < 192 && memcmp(c[lo], g_vsc_sent[lo], 16) == 0) lo++;
+            while (hi > lo && memcmp(c[hi], g_vsc_sent[hi], 16) == 0) hi--;
+        }
+        if (lo < 192) {
+            d->SetVertexShaderConstantF(lo, &c[lo][0], hi - lo + 1);
+            memcpy(g_vsc_sent[lo], c[lo], (size_t)(hi - lo + 1) * 16);
+        }
+        g_vsc_ok = true;
+        static const bool check = getenv("BLACK_PPL_NOCACHE") && (atoi(getenv("BLACK_PPL_NOCACHE")) & 8); // tests: does the device hold it?
+        if (check) {
+            static float cur[192][4];
+            static int nm;
+            if (SUCCEEDED(d->GetVertexShaderConstantF(0, &cur[0][0], 192)) && memcmp(cur, c, sizeof cur) != 0 && nm++ < 40) {
+                int r = 0;
+                while (r < 191 && !memcmp(cur[r], c[r], 16)) r++;
+                uint32_t a[4], b[4];
+                memcpy(a, cur[r], 16), memcpy(b, c[r], 16);
+                logf("[draw] vertex constants: c%d device %08x %08x %08x %08x (%g %g %g %g) game %08x %08x %08x %08x (draw %u, sent %d-%d)", r, a[0], a[1], a[2], a[3],
+                     cur[r][0], cur[r][1], cur[r][2], cur[r][3], b[0], b[1], b[2], b[3], g_st.draws, lo, hi);
+            }
+        }
+    }
     float k[36] = {};
     host_viewport_transform(k, k + 4);
     for (int s = 0; s < 4; s++) {
@@ -993,20 +1022,33 @@ void debug_draw(const char *what, const DrawCtx &ctx, uint32_t prim, uint32_t co
 // Set up state for a draw. Returns false (and counts a skipped draw) if it cannot be drawn.
 // The shaders and vertex input last sent to the device. Drivers do not all filter repeats, and Intel's spent
 // ~2 ms a frame on them. Fullscreen passes change these and restore them with a state block, so these stay valid.
+// The game's vertex constants c0-c191 as last sent. Perf (owner: "optimizations are needed"): all 192 went to the driver
+// on every draw (~0.65 ms a frame at ~700 draws); now only the span from the first to the last changed register, while
+// the same vertex shader stays bound (set_vs: a bind writes the shader's literals over them). The lighting's cube renders
+// end with forget_sent_state, which drops this copy; the present and overlay passes restore them with a state block.
+float g_vsc_sent[192][4];
+bool g_vsc_ok;
 IDirect3DPixelShader9 *g_ps_sent = (IDirect3DPixelShader9 *)~0u;
 IDirect3DVertexShader9 *g_vs_sent = (IDirect3DVertexShader9 *)~0u;
 IDirect3DVertexDeclaration9 *g_decl_sent; // null after SetFVF
 DWORD g_fvf_sent = ~0u;                   // ~0 after SetVertexDeclaration
 DWORD g_fog_table_sent = ~0u;
 
+// A shader's own literal constants (def) are written into the constant registers when it is bound, over what was
+// sent: the constant caches (the game's c0-c191 below, the lighting's) start again after every shader change.
 void set_ps(IDirect3DDevice9 *d, IDirect3DPixelShader9 *ps)
 {
-    if (ps != g_ps_sent) d->SetPixelShader(g_ps_sent = ps);
+    if (ps == g_ps_sent) return;
+    d->SetPixelShader(g_ps_sent = ps);
+    ppl_shader_changed(true);
 }
 
 void set_vs(IDirect3DDevice9 *d, IDirect3DVertexShader9 *vs)
 {
-    if (vs != g_vs_sent) d->SetVertexShader(g_vs_sent = vs);
+    if (vs == g_vs_sent) return;
+    d->SetVertexShader(g_vs_sent = vs);
+    g_vsc_ok = false;
+    ppl_shader_changed(false);
 }
 
 void set_fvf(IDirect3DDevice9 *d, DWORD fvf)
@@ -1042,6 +1084,8 @@ void forget_sent_state()
     memset(g_ts_valid, 0, sizeof g_ts_valid);
     for (IDirect3DBaseTexture9 *&t : g_tex_sent) t = nullptr; // Reset unbinds every texture
     g_fog_table_sent = ~0u;
+    g_vsc_ok = false;  // the game's vertex constants go out whole again
+    ppl_forget_sent(); // the lighting's samplers 4-15 and its own constants
 }
 
 namespace {
