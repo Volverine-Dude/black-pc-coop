@@ -653,6 +653,14 @@ void coop_menu_change(int id, int dir)
         show(2, g_cfg.coop_hitmarker ? "ON" : "OFF");
         return;
     }
+    if (id == 6) {   // the CO-OP page: ALT MUZZLE FLASH on / off (the guns' flash textures in gold, d3d/texture.cpp; local, solo too)
+        (void)dir;
+        g_cfg.alt_flash = !g_cfg.alt_flash;
+        settings_save();
+        logf("coop menu: ALT MUZZLE FLASH %s", g_cfg.alt_flash ? "ON" : "OFF");
+        show(5, g_cfg.alt_flash ? "ON" : "OFF");
+        return;
+    }
     if (id == 4) {   // the CO-OP page: LIGHTING OFF / LOW / MED / HIGH (per-pixel dynamic lights, d3d/ppl.h; solo play too)
         int v = (g_cfg.ppl > 3 ? 3 : g_cfg.ppl) + (dir < 0 ? -1 : 1);
         g_cfg.ppl = v < 0 ? 3 : v > 3 ? 0 : v;
@@ -725,10 +733,11 @@ void coop_menu_poll()
             fe_goto(to);
         }
     }
-    if (g_page == Menu || g_page == Menu + 1) {   // the CO-OP page's HIT MARKER and LIGHTING rows
+    if (g_page == Menu || g_page == Menu + 1) {   // the CO-OP page's HIT MARKER, LIGHTING, SKIP MOVIES and ALT MUZZLE FLASH rows
         show(2, g_cfg.coop_hitmarker ? "ON" : "OFF");
         show(3, lighting_name());
         show(4, g_cfg.coop_skipmovies ? "ON" : "OFF");
+        show(5, g_cfg.alt_flash ? "ON" : "OFF");
     }
     if (g_page != HostLobby && g_page != JoinCode) { g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0; return; }
     ULONGLONG now = GetTickCount64();

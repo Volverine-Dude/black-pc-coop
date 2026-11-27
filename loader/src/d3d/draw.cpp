@@ -944,7 +944,8 @@ void debug_draw(const char *what, const DrawCtx &ctx, uint32_t prim, uint32_t co
     if (g_debug_draws <= 0 && !this_frame) return;
     if (!this_frame) g_debug_draws--;
     // frame ranges trace the 2D/full-screen draws only (fades, post passes, HUD), not the world geometry
-    if (this_frame && g_cfg.debug_frame_end && !strcmp(what, "DrawIndexedVertices")) return;
+    static const bool all_draws = getenv("BLACK_DEBUG_ALLDRAWS") != nullptr; // (tests: a frame range logs the world's indexed draws too)
+    if (this_frame && g_cfg.debug_frame_end && !all_draws && !strcmp(what, "DrawIndexedVertices")) return;
     if (this_frame && g_cfg.debug_frame_end) logf("[draw] --- frame %u", g_frame_count.load() + 1);
     const uint32_t *rs = render_state();
     logf("[draw] %s prim %u count %u, %s 0x%x, ps 0x%x, tex0 %p", what, prim, count, ctx.path == Path::Prog ? "vs" : "fvf",
@@ -1133,6 +1134,22 @@ bool begin_draw(DrawCtx &ctx)
     IDirect3DDevice9 *d = host3d::dev();
     if (!d) return false;
     if (!g_cfg.skip_caller.empty() && skip_by_caller()) return false;
+    {   // BLACK_SKIP_TEX=<hex>,<hex>,... (tests): draws whose texture 0 is one of these resources are not drawn
+        static uint32_t skip[8];
+        static int nskip = -1;
+        if (nskip < 0) {
+            nskip = 0;
+            if (const char *e = getenv("BLACK_SKIP_TEX"))
+                for (const char *q = e; *q && nskip < 8;) {
+                    char *end = nullptr;
+                    skip[nskip++] = (uint32_t)strtoul(q, &end, 16);
+                    if (!end || *end != ',') break;
+                    q = end + 1;
+                }
+        }
+        for (int i = 0; i < nskip; i++)
+            if ((uint32_t)(uintptr_t)g_st.textures[0] == skip[i]) return false;
+    }
     if (ppl_level()) // lighting: once a frame, this frame's camera, lights and shadow cube before this draw's state
         ppl_frame_prepare(vs_is_fvf(g_st.vertex_shader) ? nullptr : vs_from_handle(g_st.vertex_shader));
     g_draw_serial++;
@@ -1355,7 +1372,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
             if (pIndexData[i] > mx) mx = pIndexData[i];
         }
         uint32_t stride = convert_vertices(ctx.vs, mn, mx - mn + 1, nullptr, 0);
-        debug_draw("DrawIndexedVertices", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
+        debug_draw("DrawIndexedVertices", ctx, PrimitiveType, mx - mn + 1, g_conv.data(), stride / 4); // (the converted vertices: the index count read past them)
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride,
                         ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount);

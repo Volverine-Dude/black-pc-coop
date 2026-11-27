@@ -87,6 +87,7 @@ void settings_load()
         else if (k == "reverb_gain") g_cfg.reverb_gain = std::clamp(v, 0.0f, 8.0f);
         else if (k == "speakers") g_cfg.speakers = !strcmp(val, "5.1") ? 6 : !strcmp(val, "stereo") ? 2 : 0;
         else if (k == "hitmarker") g_cfg.coop_hitmarker = v != 0;
+        else if (k == "alt_muzzle_flash") g_cfg.alt_flash = v != 0;   // the CO-OP page's ALT MUZZLE FLASH (d3d/texture.cpp)
         else if (k == "coop_sprint") g_cfg.coop_sprint = v != 0;   // co-op sprint (the host's lobby option); "sprint" = the solo Sprint option
         else if (k == "coop_difficulty") g_cfg.coop_diffmode = v != 0 ? 1 : 0;   // the host's lobby DIFFICULTY: 0 VANILLA, 1 CO-OP
         else if (k == "coop_special_weapons") g_cfg.coop_special = v != 0;
@@ -133,6 +134,7 @@ void settings_save()
     fprintf(f, "effectsnative = %d\n", g_cfg.effects_native ? 1 : 0);
     fprintf(f, "hitmarker = %d\n", g_cfg.coop_hitmarker ? 1 : 0);
     fprintf(f, "ppl = %d\n", g_cfg.ppl);
+    fprintf(f, "alt_muzzle_flash = %d\n", g_cfg.alt_flash ? 1 : 0);
     fprintf(f, "coop_sprint = %d\n", g_cfg.coop_sprint ? 1 : 0);
     fprintf(f, "coop_difficulty = %d\n", g_cfg.coop_diffmode);
     fprintf(f, "coop_special_weapons = %d\n", g_cfg.coop_special ? 1 : 0);

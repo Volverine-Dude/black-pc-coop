@@ -157,6 +157,7 @@ struct Config {
     bool coop_vanillamult = true;  // co-op (HOST's lobby option ENEMY MULTIPLIERS, black.ini coop_enemy_multipliers): the enemy copies, VANILLA and CO-OP  // co-op (HOST's lobby option SKIP MOVIES, black.ini coop_skip_movies): movies skip themselves for both
     bool coop_special = true;    // co-op (HOST's lobby option SPECIAL WEAPONS, black.ini coop_special_weapons): the game's silver / gold weapons
     bool coop_hitmarker = false; // co-op: a local hit marker at the crosshair (white = hit, red = kill); CO-OP page, black.ini hitmarker
+    bool alt_flash = false;      // the CO-OP page's ALT MUZZLE FLASH (black.ini alt_muzzle_flash): the guns' flash textures in gold (d3d/texture.cpp); BLACK_ALT_FLASH=0/1 overrides
     bool coop_downed = false;  // --coop-downed: killing blows clamp to hp 1 (DOWNED, no death branch); spectator cam on the survivor; the survivor's X respawns them
     std::wstring skip_caller;     // --skip-caller "S:hex,S:hex,...": (test) from S seconds skip draws whose game caller chain contains hex, until the next stage
     bool role_label = false;      // --role-label: TEST RUNS ONLY - draw "HOST" / "JOINER" at the top centre of the picture (+ the window title) so the two windows can be told apart

@@ -9,6 +9,8 @@
 #include "perf.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <utility>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,7 @@ struct Entry {
     bool dirty = false;
     uint32_t checked_frame = ~0u; // the frame the contents were last checked (hashing on every bind cost ~8 ms a frame)
     uint32_t stable = 0;          // consecutive checks without a change
+    bool recolorable = false;     // a recolour rule's texture (ALT MUZZLE FLASH): uploaded again when the option changes
 };
 
 // A texture whose contents did not change for this many checks is checked every 16th frame only (busy
@@ -206,8 +209,195 @@ uint32_t total_bytes(const PixelContainer *pc)
     return last + pitch * (fi.compressed ? (lh + 3) / 4 : lh);
 }
 
-// Refill an existing host texture (same size/format) from Xbox memory.
-void refill(IDirect3DBaseTexture9 *base, Resource *r, Palette *pal)
+// ---- Recoloured textures ----
+// Owner: "the mp5 muzzle flash ... it too orange, maybe change the hue to look more like the ak-47" (and "it alright if it
+// affect others weapons too"). Mission 4, the MP5 firing, lighting off: the burst at the muzzle is a 6-vertex billboard drawn
+// additively (fixed function, texture x vertex colour 0.47 0.43 0.32) with one of two 256x256 DXT5 textures averaging
+// orange (1 : 0.63 : 0.41); skipping them (BLACK_SKIP_TEX, draw.cpp) took the regular bursts away. The particle flash under
+// it (64x64 DXT1, 0.42 0.28 0.16, drawn after 99 % of shots) is orange too. Textures drawn with the AK-47's shots average
+// about 1 : 0.70-0.77 : 0.52-0.58. A texture is known by its contents (a full FNV-1a hash of its data, its size and format:
+// the same in every session and level; only computed for textures of a rule's size and format); its colours are moved toward
+// a target colour by the rule's amount as it is uploaded: the texel's own luminance x the rule's tint (tint 1 1 1: grey, a
+// desaturation; v14l-v14m). 60 % toward grey: the bursts' added light went from 1 : 0.79 : 0.59 to 1 : 0.92 : 0.79
+// (yellow-white). Compressed textures: each block's two end colours (a DXT1 block whose end colours change order is swapped
+// back, its indices remapped, so its mode stays). BLACK_TEX_KEYLOG=1 logs each new texture's key (tests: every texture is
+// hashed then); BLACK_TEX_RECOLOR="key:amount,..." adds or overrides rules; BLACK_TEX_TINT="r,g,b" sets every rule's tint.
+struct RecolorRule {
+    uint32_t key, w, h, fmt;
+    float amount;  // 0 none .. 1 all the way
+    float tint[3]; // the target: luminance x tint (white becomes the tint)
+};
+// v14m (owner, after 60 %: "the uzi which share the same muzzle textures still have some orange textures and the
+// modification made are too white"): the billboard has a third picture (the big orange fireball, ~1 shot in 3, also the
+// "big burst" taken for an impact in v14l), and 35 % instead of 60 %.
+// v14n (owner: "is possible to make the muzzle flash more warm with no white"): toward grey, the hot core stays white (the
+// additive bursts pile up past 255 in every channel). Now all the way to amber: white becomes the tint, whose low blue
+// keeps the piled-up core golden. Mission 2 (the bursts' share of white pixels / colour added): 35 % grey 6.4 % /
+// 1 : 0.86 : 0.73; tint 1 0.78 0.30 0.8 % / 1 : 0.91 : 0.56 (lemon yellow); tint 1 0.62 0.20 0.1 % / 1 : 0.81 : 0.43 (gold).
+// v14o (owner: "keep that colors but make it a little bit brighter"): the gold x 1.3 (red clips at 1 in the brightest
+// texels). Mission 2 on HIGH, 2 s of fire, the brightest third of the frames: luma 95.6 (x1) / 101.8 (x1.25) / 104.8
+// (x1.4, the core turning pale: white 1.1 %); same colour ratio.
+// v14p (owner: "lets put the new muzzle flash colors as an option in the CO-OP menu as ALT MUZZLE FLASH with an on and off
+// toggle, it wont be tied to the HIGH LIGHTING setting"): the rules apply only while ALT MUZZLE FLASH is on (g_cfg.alt_flash,
+// black.ini alt_muzzle_flash; BLACK_ALT_FLASH=0/1 overrides, tests); a texture that matched a rule is marked in the cache
+// and re-uploaded when the option changes (host_texture), so the switch shows at the next shot.
+const RecolorRule kRecolor[] = {
+    {0x71a7b364u, 256, 256, XFMT_DXT5, 1.0f, {1.3f, 0.806f, 0.26f}}, // the muzzle flash billboard
+    {0xb306f865u, 256, 256, XFMT_DXT5, 1.0f, {1.3f, 0.806f, 0.26f}}, // the muzzle flash billboard, its second picture
+    {0x0b018125u, 256, 256, XFMT_DXT5, 1.0f, {1.3f, 0.806f, 0.26f}}, // its third picture (the big fireball)
+    {0xc498af18u, 64, 64, XFMT_DXT1, 1.0f, {1.3f, 0.806f, 0.26f}},   // the muzzle flash particles
+};
+
+uint32_t content_key(const uint8_t *p, uint32_t bytes, uint32_t w, uint32_t h, uint32_t fmt)
+{
+    uint32_t k = 2166136261u;
+    for (uint32_t i = 0; i < bytes; i++) k = (k ^ p[i]) * 16777619u;
+    return k ^ (w * 0x9E3779B1u) ^ (h * 0x85EBCA77u) ^ (fmt * 0xC2B2AE3Du);
+}
+// under SEH, as the change hash (#24: a texture's range can have an unmapped hole)
+bool safe_content_key(const uint8_t *p, uint32_t bytes, uint32_t w, uint32_t h, uint32_t fmt, uint32_t *out)
+{
+    __try { *out = content_key(p, bytes, w, h, fmt); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// This texture's rule (nullptr: none, or amount 0)
+const RecolorRule *recolor_rule(uint32_t key)
+{
+    static std::vector<RecolorRule> rules = [] {
+        std::vector<RecolorRule> v;
+        for (const RecolorRule &r : kRecolor)
+            if (r.key) v.push_back(r);
+        if (const char *e = getenv("BLACK_TEX_RECOLOR")) {
+            for (const char *q = e; *q;) {
+                char *end = nullptr;
+                uint32_t k = (uint32_t)strtoul(q, &end, 16);
+                if (!end || *end != ':') break;
+                float a = (float)atof(end + 1);
+                bool found = false;
+                for (RecolorRule &r : v)
+                    if (r.key == k) r.amount = a, found = true;
+                if (!found) v.push_back({k, 0, 0, 0, a, {1, 1, 1}}); // (any size: BLACK_TEX_RECOLOR hashes every small texture)
+                q = strchr(end, ',');
+                if (!q) break;
+                q++;
+            }
+        }
+        if (const char *e = getenv("BLACK_TEX_TINT")) { // "r,g,b": every rule's tint (tests, tuning)
+            float t[3] = {1, 1, 1};
+            const char *q = e;
+            for (int i = 0; i < 3 && *q; i++) {
+                char *end = nullptr;
+                t[i] = strtof(q, &end);
+                if (!end || end == q) break;
+                q = *end == ',' ? end + 1 : end;
+            }
+            for (RecolorRule &r : v) r.tint[0] = t[0], r.tint[1] = t[1], r.tint[2] = t[2];
+        }
+        return v;
+    }();
+    for (const RecolorRule &r : rules)
+        if (r.key == key) return r.amount > 0 ? &r : nullptr;
+    return nullptr;
+}
+
+// c += amount (luminance x tint - c)
+inline void recolor_rgb(float &r, float &g, float &b, const RecolorRule &k)
+{
+    const float l = 0.299f * r + 0.587f * g + 0.114f * b, a = k.amount;
+    r += a * (l * k.tint[0] - r), g += a * (l * k.tint[1] - g), b += a * (l * k.tint[2] - b);
+}
+
+void recolor565(uint16_t &c, const RecolorRule &k)
+{
+    float r = (float)(c >> 11) / 31.0f, g = (float)(c >> 5 & 63) / 63.0f, b = (float)(c & 31) / 31.0f;
+    recolor_rgb(r, g, b, k);
+    auto q = [](float v, float m) { return (uint16_t)std::min(m, std::max(0.0f, v * m + 0.5f)); };
+    c = (uint16_t)(q(r, 31.0f) << 11 | q(g, 63.0f) << 5 | q(b, 31.0f));
+}
+
+// A level just written to a locked rect (host format: DXT1/3/5 blocks or A8R8G8B8), recoloured by rule `k`.
+void recolor_level(uint8_t *dst, uint32_t pitch, uint32_t w, uint32_t h, uint32_t fmt, const RecolorRule &k)
+{
+    const FormatInfo &fi = format_info(fmt);
+    if (fi.compressed) {
+        const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, bsz = fmt == XFMT_DXT1 ? 8 : 16, coff = fmt == XFMT_DXT1 ? 0 : 8;
+        for (uint32_t y = 0; y < bh; y++)
+            for (uint32_t x = 0; x < bw; x++) {
+                uint8_t *b = dst + y * pitch + x * bsz + coff;
+                uint16_t c0 = (uint16_t)(b[0] | b[1] << 8), c1 = (uint16_t)(b[2] | b[3] << 8);
+                const bool four = c0 > c1;
+                recolor565(c0, k), recolor565(c1, k);
+                uint32_t idx = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+                if (fmt == XFMT_DXT1 && four != (c0 > c1) && c0 != c1) { // the order flipped: swap the ends back
+                    std::swap(c0, c1);
+                    uint32_t out = 0;
+                    for (int i = 0; i < 16; i++) {
+                        uint32_t v = idx >> (i * 2) & 3;
+                        v = four ? v ^ 1 : (v < 2 ? v ^ 1 : v); // 4-colour: 0<->1, 2<->3; 3-colour: 0<->1 only
+                        out |= v << (i * 2);
+                    }
+                    idx = out;
+                } else if (fmt == XFMT_DXT1 && four && c0 == c1) {
+                    if (c0 > 0) c1 = (uint16_t)(c0 - 1); else c0 = 1; // keep the 4-colour mode (equal ends: 3-colour)
+                }
+                b[0] = (uint8_t)c0, b[1] = (uint8_t)(c0 >> 8), b[2] = (uint8_t)c1, b[3] = (uint8_t)(c1 >> 8);
+                b[4] = (uint8_t)idx, b[5] = (uint8_t)(idx >> 8), b[6] = (uint8_t)(idx >> 16), b[7] = (uint8_t)(idx >> 24);
+            }
+        return;
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t *d = (uint32_t *)(dst + y * pitch);
+        for (uint32_t x = 0; x < w; x++) {
+            const uint32_t v = d[x];
+            float r = (float)(v >> 16 & 255), g = (float)(v >> 8 & 255), b = (float)(v & 255);
+            recolor_rgb(r, g, b, k);
+            auto q = [](float c) { return (uint32_t)std::min(255.0f, std::max(0.0f, c + 0.5f)); };
+            d[x] = (v & 0xFF000000u) | q(r) << 16 | q(g) << 8 | q(b);
+        }
+    }
+}
+
+// The CO-OP page's ALT MUZZLE FLASH (the rules apply only while it is on); BLACK_ALT_FLASH=0/1 overrides it (tests)
+bool alt_flash_on()
+{
+    static const int env = [] {
+        const char *e = getenv("BLACK_ALT_FLASH");
+        return e && *e ? atoi(e) : -1;
+    }();
+    return env >= 0 ? env != 0 : g_cfg.alt_flash;
+}
+
+// The recolour rule this texture matches (nullptr: none) whether or not the option is on, and BLACK_TEX_KEYLOG's line
+const RecolorRule *recolor_for(Resource *r)
+{
+    static const bool keylog = getenv("BLACK_TEX_KEYLOG") != nullptr;
+    static const bool every = keylog || getenv("BLACK_TEX_RECOLOR"); // tests: hash every small texture
+    auto *pc = (PixelContainer *)r;
+    if (pc->Format & FMT_CUBEMAP) return nullptr;
+    uint32_t w, h, d, l;
+    pixel_container_dims(pc, &w, &h, &d, &l);
+    if (!every) { // only a texture of a rule's size and format is hashed (loading stays as fast)
+        bool cand = false;
+        for (const RecolorRule &k : kRecolor) cand |= k.w == w && k.h == h && k.fmt == fmt_of(pc);
+        if (!cand) return nullptr;
+    }
+    const uint32_t bytes = total_bytes(pc);
+    if (bytes > 256 * 1024) return nullptr; // (sprites and effects are small)
+    uint32_t key = 0;
+    if (!safe_content_key((const uint8_t *)phys_to_virt(pc->Data), bytes, w, h, fmt_of(pc), &key)) return nullptr;
+    const RecolorRule *k = recolor_rule(key);
+    if (keylog) logf("[tex] key %08x: texture %p %ux%u %s, %u bytes%s", key, (void *)r, w, h, format_info(fmt_of(pc)).name, bytes, k ? " - RECOLOURED" : "");
+    else if (k && alt_flash_on())
+        logf("[tex] texture %p (key %08x, %ux%u %s) recoloured: %.0f %% toward luminance x %.2f %.2f %.2f", (void *)r, key, w, h,
+             format_info(fmt_of(pc)).name, k->amount * 100.0f, k->tint[0], k->tint[1], k->tint[2]);
+    else if (k)
+        logf("[tex] texture %p (key %08x, %ux%u %s): ALT MUZZLE FLASH off - its own colours", (void *)r, key, w, h, format_info(fmt_of(pc)).name);
+    return k;
+}
+
+// Refill an existing host texture (same size/format) from Xbox memory. *recolorable: a recolour rule's texture.
+void refill(IDirect3DBaseTexture9 *base, Resource *r, Palette *pal, bool *recolorable)
 {
     auto *pc = (PixelContainer *)r;
     const uint32_t *palette = pal ? (const uint32_t *)phys_to_virt(pal->Data) : nullptr;
@@ -224,17 +414,23 @@ void refill(IDirect3DBaseTexture9 *base, Resource *r, Palette *pal)
         return;
     }
     auto *t = (IDirect3DTexture9 *)base;
+    const RecolorRule *rc = recolor_for(r);
+    *recolorable = rc != nullptr;
+    if (!alt_flash_on()) rc = nullptr;
     for (uint32_t l = 0; l < t->GetLevelCount(); l++) {
         D3DLOCKED_RECT lr;
         if (SUCCEEDED(t->LockRect(l, &lr, nullptr, 0))) {
             upload_level(pc, 0, l, (uint8_t *)lr.pBits, lr.Pitch, palette);
+            D3DSURFACE_DESC sd;
+            if (rc && SUCCEEDED(t->GetLevelDesc(l, &sd))) recolor_level((uint8_t *)lr.pBits, lr.Pitch, sd.Width, sd.Height, fmt_of(pc), *rc);
             t->UnlockRect(l);
         }
     }
 }
 
-IDirect3DBaseTexture9 *create_and_upload(Resource *r, Palette *pal)
+IDirect3DBaseTexture9 *create_and_upload(Resource *r, Palette *pal, bool *recolorable)
 {
+    *recolorable = false;
     auto *pc = (PixelContainer *)r;
     uint32_t fmt = fmt_of(pc);
     uint32_t w, h, d, levels;
@@ -267,10 +463,15 @@ IDirect3DBaseTexture9 *create_and_upload(Resource *r, Palette *pal)
         logf("[tex] CreateTexture %ux%u x%u %s failed", w, h, levels, format_info(fmt).name);
         return nullptr;
     }
+    const RecolorRule *rc = recolor_for(r);
+    *recolorable = rc != nullptr;
+    if (!alt_flash_on()) rc = nullptr;
     for (uint32_t l = 0; l < levels; l++) {
         D3DLOCKED_RECT lr;
         if (SUCCEEDED(t->LockRect(l, &lr, nullptr, 0))) {
             upload_level(pc, 0, l, (uint8_t *)lr.pBits, lr.Pitch, palette);
+            D3DSURFACE_DESC sd;
+            if (rc && SUCCEEDED(t->GetLevelDesc(l, &sd))) recolor_level((uint8_t *)lr.pBits, lr.Pitch, sd.Width, sd.Height, fmt, *rc);
             t->UnlockRect(l);
         }
     }
@@ -395,6 +596,29 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
     perf::Scope perf_scope(perf::kTexture);
     auto *pc = (PixelContainer *)r;
     EnterCriticalSection(&g_cs);
+    {   // ALT MUZZLE FLASH switched (the CO-OP page): the textures it recolours are uploaded again at their next use
+        // (BLACK_ALT_FLASH_FLIP=<frame>, tests: the option is switched at that frame, not saved - the path a switch after a
+        // mission takes, with the flash textures already in the cache)
+        static const uint32_t flip_at = [] {
+            const char *e = getenv("BLACK_ALT_FLASH_FLIP");
+            return e ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
+        }();
+        static bool flipped = false;
+        if (flip_at && !flipped && g_frame_count.load(std::memory_order_relaxed) >= flip_at) {
+            flipped = true;
+            g_cfg.alt_flash = !g_cfg.alt_flash;
+            logf("[tex] BLACK_ALT_FLASH_FLIP: ALT MUZZLE FLASH switched %s (test, not saved)", g_cfg.alt_flash ? "on" : "off");
+        }
+        static bool was = alt_flash_on();
+        const bool on = alt_flash_on();
+        if (on != was) {
+            was = on;
+            int n = 0;
+            for (auto &kv : g_cache)
+                if (kv.second.recolorable) kv.second.dirty = true, n++;
+            logf("[tex] ALT MUZZLE FLASH %s: %d flash texture(s) to upload again", on ? "on" : "off", n);
+        }
+    }
     Entry &e = g_cache[r];
     uint32_t frame = g_frame_count.load(std::memory_order_relaxed);
     bool skip = e.checked_frame == frame || (e.stable >= kStableChecks && ((frame + ((uintptr_t)r >> 6)) & 15) != 0);
@@ -424,7 +648,7 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
     bool stale = !same_shape || e.dirty || e.hash != hash || (fmt_of(pc) == XFMT_P8 && e.palette != palptr);
     e.stable = stale ? 0 : std::min<uint32_t>(e.stable + 1, kStableChecks);
     if (stale && same_shape) { // contents changed (video frames, render-to-memory): refill in place
-        refill(e.tex, r, pal);
+        refill(e.tex, r, pal, &e.recolorable);
         perf::add_texture_upload(bytes);
         e.palette = palptr;
         e.hash = hash;
@@ -433,7 +657,7 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
     }
     if (stale) {
         if (e.tex) e.tex->Release();
-        e.tex = create_and_upload(r, pal);
+        e.tex = create_and_upload(r, pal, &e.recolorable);
         perf::add_texture_upload(bytes);
         e.data = pc->Data;
         e.format = pc->Format;
