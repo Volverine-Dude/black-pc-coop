@@ -1000,6 +1000,14 @@ HRESULT __stdcall D3DDevice_Clear(uint32_t Count, const D3DRECT *pRects, uint32_
     if (Flags & XCLEAR_ZBUFFER) f |= D3DCLEAR_ZBUFFER;
     if (Flags & XCLEAR_STENCIL) f |= D3DCLEAR_STENCIL;
     host3d::begin_scene();
+    if ((f & D3DCLEAR_ZBUFFER) && ppl_ultra()) { // LIGHTING ULTRA: the scene's depth, kept for the screen-space shadows (ppl_shadow.cpp)
+        IDirect3DSurface9 *ds = nullptr;
+        if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) {
+            for (auto &kv : g_zs)
+                if (kv.second.surf == ds && kv.second.tex) { ppl_depth_capture(ds, kv.second.tex); break; }
+            ds->Release();
+        }
+    }
     std::vector<D3DRECT> rects; // Xbox pixels -> render scale
     for (uint32_t i = 0; pRects && i < Count; i++) {
         RECT r = host_rect(pRects[i].x1, pRects[i].y1, pRects[i].x2, pRects[i].y2);

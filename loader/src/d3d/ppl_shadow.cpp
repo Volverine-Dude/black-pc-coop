@@ -42,6 +42,7 @@ std::unordered_map<uint64_t, Entry> g_entries;
 std::vector<const Entry *> g_order; // by first_tri (append order)
 IDirect3DVertexBuffer9 *g_vb;
 uint32_t g_used_tris;
+std::vector<float> g_cpu_pos; // the cache's triangles on the CPU too (9 floats each): the sealed test reads them (v14q)
 uint32_t g_last_capture_frame;
 bool g_vb_failed;
 
@@ -179,11 +180,14 @@ void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, ui
     if (FAILED(g_vb->Lock(g_used_tris * 36, ntri * 36, (void **)&dst, 0)) || !dst) return;
     Entry e = {g_used_tris, ntri, f, {1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
     uint32_t sf = stride_bytes / 4;
+    if (g_cpu_pos.size() < (size_t)(g_used_tris + ntri) * 9) g_cpu_pos.resize((size_t)(g_used_tris + ntri) * 9);
+    float *cpu = g_cpu_pos.data() + (size_t)g_used_tris * 9;
     for (uint32_t k = 0; k < tri.size(); k++) {
         uint32_t v = idx ? idx[tri[k]] - first : tri[k];
         const float *p = conv + (size_t)v * sf + pe * 4;
         for (int c = 0; c < 3; c++) {
             dst[k * 3 + c] = p[c];
+            cpu[k * 3 + c] = p[c];
             if (p[c] < e.lo[c]) e.lo[c] = p[c];
             if (p[c] > e.hi[c]) e.hi[c] = p[c];
         }
@@ -316,6 +320,59 @@ bool g_lc_valid[kLampCubes], g_lc_failed, g_lc_sealed[kLampCubes];
 IDirect3DSurface9 *g_lc_sys; // read-back of one face (R32F, system memory)
 }
 
+// The sealed test on the CPU (v14q): 128 rays from the light (a spherical Fibonacci set) against the cached level
+// triangles near it; the share that hits a surface within 0.8 m. The cube read-back it replaces (GetRenderTargetData)
+// waited for the whole GPU queue: a late frame for each new lamp, and longer on LIGHTING ULTRA's heavier frames (the m5
+// corridor: 44 % of the late frames' waiting). The managed vertex buffer's own copy is read: no GPU wait.
+static uint32_t sealed_cpu_pct(const float wpos[3])
+{
+    constexpr float kR = 0.8f;
+    static std::vector<float> near_tris; // 9 floats a triangle
+    near_tris.clear();
+    const uint32_t f = g_frame_count.load();
+    const float *vb = g_cpu_pos.data();
+    if (g_cpu_pos.size() < (size_t)g_used_tris * 9) return 0;
+    for (const Entry *e : g_order) {
+        if (f - e->last_seen > kExpireFrames) continue;
+        float dx = std::fmax(std::fmax(e->lo[0] - wpos[0], 0.0f), wpos[0] - e->hi[0]);
+        float dy = std::fmax(std::fmax(e->lo[1] - wpos[1], 0.0f), wpos[1] - e->hi[1]);
+        float dz = std::fmax(std::fmax(e->lo[2] - wpos[2], 0.0f), wpos[2] - e->hi[2]);
+        if (dx * dx + dy * dy + dz * dz > kR * kR) continue;
+        for (uint32_t t = 0; t < e->tris; t++) {
+            const float *p = vb + (size_t)(e->first_tri + t) * 9;
+            float lo[3], hi[3];
+            for (int c = 0; c < 3; c++) lo[c] = std::fmin(std::fmin(p[c], p[3 + c]), p[6 + c]), hi[c] = std::fmax(std::fmax(p[c], p[3 + c]), p[6 + c]);
+            float ex = std::fmax(std::fmax(lo[0] - wpos[0], 0.0f), wpos[0] - hi[0]);
+            float ey = std::fmax(std::fmax(lo[1] - wpos[1], 0.0f), wpos[1] - hi[1]);
+            float ez = std::fmax(std::fmax(lo[2] - wpos[2], 0.0f), wpos[2] - hi[2]);
+            if (ex * ex + ey * ey + ez * ez <= kR * kR) near_tris.insert(near_tris.end(), p, p + 9);
+        }
+    }
+    const size_t nt = near_tris.size() / 9;
+    constexpr int kRays = 128;
+    int hits = 0;
+    for (int r = 0; r < kRays; r++) {
+        const float z = 1.0f - (2.0f * r + 1.0f) / kRays, rad = sqrtf(std::fmax(0.0f, 1.0f - z * z)), ph = 2.39996323f * r;
+        const float dir[3] = {rad * cosf(ph), z, rad * sinf(ph)};
+        for (size_t t = 0; t < nt; t++) { // Moller-Trumbore
+            const float *p = &near_tris[t * 9];
+            const float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]}, e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
+            const float pv[3] = {dir[1] * e2[2] - dir[2] * e2[1], dir[2] * e2[0] - dir[0] * e2[2], dir[0] * e2[1] - dir[1] * e2[0]};
+            const float det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+            if (fabsf(det) < 1e-9f) continue;
+            const float inv = 1.0f / det, tv[3] = {wpos[0] - p[0], wpos[1] - p[1], wpos[2] - p[2]};
+            const float u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv;
+            if (u < 0.0f || u > 1.0f) continue;
+            const float qv[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+            const float v = (dir[0] * qv[0] + dir[1] * qv[1] + dir[2] * qv[2]) * inv;
+            if (v < 0.0f || u + v > 1.0f) continue;
+            const float d = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+            if (d > 0.05f && d < kR) { hits++; break; } // (the cubes' near plane is 0.05 m: closer surfaces never counted there)
+        }
+    }
+    return (uint32_t)(hits * 100 / kRays);
+}
+
 bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
 {
     if (i < 0 || i >= kLampCubes || g_order.empty() || g_lc_failed || !ensure_targets()) return false;
@@ -354,7 +411,13 @@ bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
     // surface on every face was too loose: a lamp with a pipe or bracket beside it.) Read back once per cube.
     g_lc_sealed[i] = false;
     uint32_t near_n = 0, all_n = 0;
-    if (probe || dbg) { // (gunfire, sparks: no read-back - it waits for the GPU, and they live a fraction of a second)
+    if (probe && !dbg) { // v14q: on the CPU (the read-back below stays for BLACK_PPL_LAMPWALLS=2's per-face report)
+        const uint32_t pct = sealed_cpu_pct(wpos);
+        g_lc_sealed[i] = pct >= 80;
+        static uint32_t sl;
+        if (g_lc_sealed[i] && sl++ < 20) logf("[ppl] light at %.1f %.1f %.1f is sealed (a surface within 0.8 m in %u%% of directions): dropped", wpos[0], wpos[1], wpos[2], pct);
+    }
+    if (dbg) { // (gunfire, sparks: no read-back - it waits for the GPU, and they live a fraction of a second)
         IDirect3DSurface9 *sys = g_lc_sys;
         if (sys || SUCCEEDED(d->CreateOffscreenPlainSurface(kLampCube, kLampCube, D3DFMT_R32F, D3DPOOL_SYSTEMMEM, &g_lc_sys, nullptr))) {
             sys = g_lc_sys;
@@ -383,7 +446,7 @@ bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
                 else at += snprintf(line + at, sizeof line - at, " -");
             }
             g_lc_sealed[i] = all_n == 6u * (kLampCube / 4) * (kLampCube / 4) && near_n * 10 >= all_n * 8; // (60 % took lamps in tight corners at a level's end: 60-62 %)
-            if (dbg) logf("%s | %u%% within 0.8 m%s", line, all_n ? near_n * 100 / all_n : 0, g_lc_sealed[i] ? " - sealed" : "");
+            if (dbg) logf("%s | %u%% within 0.8 m (rays on the CPU: %u%%)%s", line, all_n ? near_n * 100 / all_n : 0, sealed_cpu_pct(wpos), g_lc_sealed[i] ? " - sealed" : "");
             static uint32_t sl;
             if (g_lc_sealed[i] && sl++ < 20) logf("[ppl] light at %.1f %.1f %.1f is sealed (a surface within 0.8 m in %u%% of directions): dropped", wpos[0], wpos[1], wpos[2], near_n * 100 / all_n);
         }
@@ -400,7 +463,7 @@ bool ppl_lamp_cube_sealed(int i) { return i >= 0 && i < kLampCubes && g_lc_valid
 // sent-state cache (forget_sent_state), and this one with it.
 namespace {
 IDirect3DBaseTexture9 *g_stage_tex[16];
-int g_stage_mode[16]; // 0 not known, 1 point (the cubes), 2 linear + clamp (the lamp map)
+int g_stage_mode[16]; // 0 not known, 1 point (the cubes), 2 linear + clamp (the lamp map), 3 point + clamp (the scene depth)
 bool g_stage_known[16];
 }
 
@@ -442,7 +505,7 @@ void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, in
     d->SetSamplerState(stage, D3DSAMP_MINFILTER, f);
     d->SetSamplerState(stage, D3DSAMP_MAGFILTER, f);
     d->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    if (mode == 2) {
+    if (mode >= 2) {
         d->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         d->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     }
@@ -469,6 +532,123 @@ bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3])
     return true;
 }
 
+// ---- The scene depth for ULTRA's screen-space shadows ----
+// owner: "lets try to add soft shadows and put it in a ULTRA setting" ("Also character shadows"). Characters and props
+// are skinned on the GPU, so they cannot go into the cubes cheaply; the lit pixel shader traces each light's ray through
+// the scene's depth instead. The depth buffer being drawn cannot be read in the same frame, so it is copied just before
+// the game clears it (the next frame's start, or a clear in the middle of a frame) - as view depth in metres, at half
+// size (R32F) - with the world -> clip rows of the frame it holds; the shader reprojects into it. Characters' shadows
+// are a frame behind (16 ms).
+namespace {
+IDirect3DSurface9 *g_scene_ds;        // the depth surface this frame's world draws use (only compared)
+IDirect3DTexture9 *g_sd_tex;          // R32F: view depth (m) of the last capture
+uint32_t g_sd_w, g_sd_h, g_sd_frame;
+float g_sd_rows[3][4];
+bool g_sd_valid, g_sd_failed;
+IDirect3DPixelShader9 *g_sd_ps;
+const char *kDepthPS =
+    "sampler2D z : register(s0);\n"
+    "float4 k : register(c0);\n" // depth = A + B / w: x = A, y = B
+    "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n"
+    "  float den = tex2D(z, uv).r - k.x;\n"
+    "  den = abs(den) < 1e-9 ? -1e-9 : den;\n"
+    "  return clamp(k.y / den, 0, 100000).xxxx;\n"
+    "}\n";
+}
+
+void ppl_depth_scene(IDirect3DSurface9 *ds) { g_scene_ds = ds; }
+
+void ppl_depth_capture(IDirect3DSurface9 *ds, IDirect3DTexture9 *intz)
+{
+    static const bool nocap = getenv("BLACK_PPL_SSCAP") && getenv("BLACK_PPL_SSCAP")[0] == '0'; // tests: no copy
+    if (!ds || ds != g_scene_ds || !intz || g_sd_failed || !ppl_ultra() || nocap) return;
+    static uint32_t cap_frame, cap_n;
+    if (g_frame_count.load() != cap_frame) { if (cap_n > 2 && cap_frame % 600 == 0) logf("[ppl] screen-space shadows: %u depth copies in frame %u", cap_n, cap_frame); cap_frame = g_frame_count.load(), cap_n = 0; }
+    cap_n++;
+    float rows[3][4], ab[2];
+    if (!ppl_depth_params(rows, ab) || ab[1] == 0.0f) return;
+    IDirect3DDevice9 *d = host3d::dev();
+    D3DSURFACE_DESC zd;
+    if (FAILED(intz->GetLevelDesc(0, &zd))) return;
+    const uint32_t w = std::max(1u, zd.Width / 2), h = std::max(1u, zd.Height / 2);
+    if (g_sd_tex && (g_sd_w != w || g_sd_h != h)) g_sd_tex->Release(), g_sd_tex = nullptr, g_sd_valid = false;
+    if (!g_sd_tex && FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_sd_tex, nullptr))) {
+        g_sd_failed = true;
+        logf("[ppl] screen-space shadows: no R32F target (%ux%u) - none", w, h);
+        return;
+    }
+    g_sd_w = w, g_sd_h = h;
+    if (!g_sd_ps) {
+        std::vector<uint8_t> code;
+        std::string errors;
+        if (!compile_cached(kDepthPS, "ppl_depth_ps", {"ps_2_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_sd_ps))) {
+            g_sd_failed = true;
+            logf("[ppl] screen-space shadows: depth shader failed: %s", errors.c_str());
+            return;
+        }
+    }
+    IDirect3DSurface9 *target = nullptr;
+    if (FAILED(g_sd_tex->GetSurfaceLevel(0, &target))) return;
+    IDirect3DSurface9 *old_rt = nullptr, *old_z = nullptr;
+    D3DVIEWPORT9 old_vp;
+    DWORD old_scissor = 0;
+    d->GetRenderTarget(0, &old_rt);
+    d->GetDepthStencilSurface(&old_z);
+    d->GetViewport(&old_vp);
+    d->GetRenderState(D3DRS_SCISSORTESTENABLE, &old_scissor);
+    for (DWORD st = 1; st < 16; st++) d->SetTexture(st, nullptr); // (the depth is not bound twice)
+    d->SetRenderTarget(0, target);
+    d->SetDepthStencilSurface(nullptr);
+    D3DVIEWPORT9 vp = {0, 0, w, h, 0.0f, 1.0f};
+    d->SetViewport(&vp);
+    d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(g_sd_ps);
+    d->SetTexture(0, intz);
+    d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+    const float k[4] = {ab[0], ab[1], 0, 0};
+    d->SetPixelShaderConstantF(0, k, 1);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    const float x0 = -0.5f, y0 = -0.5f, x1 = (float)w - 0.5f, y1 = (float)h - 0.5f;
+    const float quad[4][6] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
+    d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
+    d->SetTexture(0, nullptr);
+    d->SetRenderTarget(0, old_rt);
+    d->SetDepthStencilSurface(old_z);
+    d->SetViewport(&old_vp);
+    d->SetRenderState(D3DRS_SCISSORTESTENABLE, old_scissor);
+    if (old_rt) old_rt->Release();
+    if (old_z) old_z->Release();
+    target->Release();
+    forget_sent_state(); // every render / sampler / texture state and shader is sent again by the next draw
+    memcpy(g_sd_rows, rows, sizeof g_sd_rows);
+    g_sd_valid = true;
+    g_sd_frame = g_frame_count.load();
+    static uint32_t logged;
+    if (logged++ < 3) logf("[ppl] screen-space shadows: scene depth %ux%u -> %ux%u R32F (depth = %.5f + %.5f / w)", zd.Width, zd.Height, w, h, ab[0], ab[1]);
+}
+
+IDirect3DTexture9 *ppl_depth_tex(float rows[3][4])
+{
+    if (!g_sd_valid || !g_sd_tex || g_frame_count.load() - g_sd_frame > 3) return nullptr;
+    memcpy(rows, g_sd_rows, sizeof g_sd_rows);
+    return g_sd_tex;
+}
+
 void ppl_lampmap_release(); // ppl.cpp
 
 void ppl_release_targets()
@@ -487,6 +667,8 @@ void ppl_release_targets()
     g_lc_depth = nullptr;
     if (g_lc_sys) g_lc_sys->Release();
     g_lc_sys = nullptr;
+    if (g_sd_tex) g_sd_tex->Release();
+    g_sd_tex = nullptr, g_sd_valid = false;
     ppl_forget_sent(); // the next draw binds again
 }
 

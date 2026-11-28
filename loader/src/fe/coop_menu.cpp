@@ -595,7 +595,7 @@ void coop_menu_action(int id)
 }
 
 // the CO-OP page's LIGHTING value as shown (d3d/ppl.h ppl_med / ppl_high): 4 is a test level (HIGH + a head lamp)
-static const char *lighting_name() { return g_cfg.ppl <= 0 ? "OFF" : g_cfg.ppl == 1 ? "LOW" : g_cfg.ppl == 2 ? "MED" : "HIGH"; }
+static const char *lighting_name() { return g_cfg.ppl <= 0 ? "OFF" : g_cfg.ppl == 1 ? "LOW" : g_cfg.ppl == 2 ? "MED" : g_cfg.ppl == 3 ? "HIGH" : "ULTRA"; }
 
 void coop_menu_change(int id, int dir)
 {
@@ -661,9 +661,9 @@ void coop_menu_change(int id, int dir)
         show(5, g_cfg.alt_flash ? "ON" : "OFF");
         return;
     }
-    if (id == 4) {   // the CO-OP page: LIGHTING OFF / LOW / MED / HIGH (per-pixel dynamic lights, d3d/ppl.h; solo play too)
-        int v = (g_cfg.ppl > 3 ? 3 : g_cfg.ppl) + (dir < 0 ? -1 : 1);
-        g_cfg.ppl = v < 0 ? 3 : v > 3 ? 0 : v;
+    if (id == 4) {   // the CO-OP page: LIGHTING OFF / LOW / MED / HIGH / ULTRA (per-pixel dynamic lights, d3d/ppl.h; solo play too)
+        int v = (g_cfg.ppl > 4 ? 4 : g_cfg.ppl) + (dir < 0 ? -1 : 1);
+        g_cfg.ppl = v < 0 ? 4 : v > 4 ? 0 : v;
         settings_save();
         logf("coop menu: LIGHTING %s", lighting_name());
         show(3, lighting_name());

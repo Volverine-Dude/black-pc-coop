@@ -14,8 +14,10 @@ namespace xd3d {
 
 struct VertexShader;
 
-int ppl_level();                              // 0 OFF, 1 LOW, 2 MED, 3 HIGH (+ lamp glints, sun glint), 4 HIGH + a head lamp (tests)
+int ppl_level();                              // 0 OFF, 1 LOW, 2 MED, 3 HIGH (+ lamp glints, sun glint), 4 ULTRA (+ soft and screen-space shadows), 5 ULTRA + a head lamp (tests)
 bool ppl_high();                              // LIGHTING HIGH: the lamps' / bulbs' / halos' glints and the sun's
+bool ppl_ultra();                             // LIGHTING ULTRA (shader model 3): soft shadow edges, characters and props cast shadows (screen space)
+bool ppl_ultra_shader();                      // ULTRA's lit shader in use (BLACK_PPL_ULTRA_SHADER=0, tests: HIGH's)
 bool ppl_world_vs(const VertexShader *vs);    // lightmapped level geometry: v0 FLOAT3 + v9 + v10, no normal
                                               // (also lit: the first-person gun and arms, g_fov_viewmodel)
 bool ppl_begin_draw(const VertexShader *vs, bool has_ps); // this draw gets the light pass (sets the flag the PS key reads)
@@ -36,6 +38,12 @@ bool ppl_shadow_has(const float wpos[3]); // the big cube holds this light
 bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe = true); // the lights' cubes (v13z): kept, re-rendered when the level grows; probe: the sealed test
 bool ppl_lamp_cube_sealed(int i); // its light sits inside an object (a surface within 0.8 m in 60 % of directions)
 void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i); // sampler 6 + stage <- pool cube i (-1: none)
+// ULTRA's screen-space shadows: the scene's depth as view depth in metres, copied before the game clears it (device.cpp
+// D3DDevice_Clear); the lit pixel shader traces each light's ray through it (the last capture, reprojected)
+void ppl_depth_scene(IDirect3DSurface9 *ds);                         // the depth surface this frame's world draws use
+void ppl_depth_capture(IDirect3DSurface9 *ds, IDirect3DTexture9 *intz); // before a depth clear: copied if it is the scene's
+IDirect3DTexture9 *ppl_depth_tex(float rows[3][4]);                  // the last capture (nullptr: none) and its frame's world -> clip x / y / w rows
+bool ppl_depth_params(float rows[3][4], float ab[2]);                // ppl.cpp: this frame's world -> clip x / y / w rows, depth = A + B / w
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
 void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode); // mode 1 point, 2 linear + clamp
 void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw

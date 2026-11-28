@@ -89,7 +89,7 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
     std::string s;
     char b[512];
     const bool extra = ppl && !sm3 && !ppl_ps_bump(d.PSTextureModes); // lighting: 2 more lights in the bump matrices' place
-    const int pmode = !ppl ? 0 : sm3 ? 2 : extra ? 1 : 0; // ppl_ps_decls / _epilogue: 0 base, 1 +2 lights, 2 ps_3_0 (+9, fog)
+    const int pmode = !ppl ? 0 : sm3 ? (ppl_ultra_shader() ? 3 : 2) : extra ? 1 : 0; // ppl_ps_decls / _epilogue: 0 base, 1 +2 lights, 2 ps_3_0 (+9, fog), 3 ps_3_0 ULTRA
     s += "float4 pc[18] : register(c0);\n"  // c0-7 stage C0, c8-15 stage C1, c16/17 final C0/C1
          "float4 fogColor : register(c18);\n";
     if (!extra) s += "float4 bumpMat[4] : register(c19);\n";
@@ -98,7 +98,7 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
          "samplerCUBE scu0 : register(s0); samplerCUBE scu1 : register(s1); samplerCUBE scu2 : register(s2); samplerCUBE scu3 : register(s3);\n"
          "struct PSIn { float4 v0 : COLOR0; float4 v1 : COLOR1; float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1;\n"
          "              float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3;";
-    if (ppl) s += std::string(" float4 tc4 : TEXCOORD4; float4 tc5 : TEXCOORD5; float4 tc6 : TEXCOORD6; float4 tc7 : TEXCOORD7;") + std::string("") + " };\n" + ppl_ps_decls(pmode);
+    if (ppl) s += std::string(" float4 tc4 : TEXCOORD4; float4 tc5 : TEXCOORD5; float4 tc6 : TEXCOORD6; float4 tc7 : TEXCOORD7;") + (pmode == 3 ? " float2 vpos : VPOS;" : "") + " };\n" + ppl_ps_decls(pmode);
     else s += " };\n";
     s += "float4 main(PSIn I) : COLOR0 {\n"
          "  float4 v0 = I.v0, v1 = I.v1;\n"
