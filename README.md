@@ -16,13 +16,21 @@ What co-op does:
 
 - Shared world: enemies, triggers, objectives, pickups, props and explosions are kept in sync, with the host deciding.
 - The level streams its parts for both players; whoever falls behind is pulled to the partner, the one in front is never pulled back.
-- Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; it costs the reviver 25% of their health (not possible at 25% or less), and the revived player gets up with 75%. After the 15 seconds the downed player is out until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
-- Host lobby options: DIFFICULTY (VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better, and there are more enemies: each enemy can come with extra copies from the same spot, x1.5 on Normal, x2 on Hard, x2.5 on Black Ops, while both PCs have room for them) and SPECIAL WEAPONS (silver / gold weapons on or off).
+- Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
+- Host lobby options:
+  - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
+  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x1.5 on Normal, x2 on Hard, x2.5 on Black Ops), while both PCs have room for them.
+  - SPRINT, SPECIAL WEAPONS (silver / gold weapons on or off) and REVIVE COST.
+  - On the CO-OP page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
 - Silencers are synced: the joiner's silenced shots stay quiet for the enemies, as the host's do, and each player's silencer shows on the partner's character.
 - The partner's character follows their moves: it walks backward when they backpedal and crouches when they crouch (it keeps the standing walk while crouch-moving).
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
 - Co-op sprint, a hit marker, and shared cinematic skips.
+- The pause key only opens the menu: the game keeps running for both players, nothing is paused.
+- Leaving the lobby after a mission and joining again works without restarting the game.
+- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props.
+- **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
 
 ## Setup and playing
 
@@ -30,23 +38,23 @@ What co-op does:
 2. Allow `black.exe` on **private** networks when Windows Firewall asks (UDP ports 44100, 44000 and 44001).
 3. **Host:** title menu > CO-OP > HOST GAME > LAN. The lobby shows a 6-character code.
 4. **Joiner:** title menu > CO-OP > JOIN GAME > LAN, type the code, CONNECT, set READY to YES.
-5. **Host:** set DIFFICULTY and SPECIAL WEAPONS in the lobby, then START MISSION and pick the mission and difficulty. The joiner follows automatically.
+5. **Host:** set DIFFICULTY, ENEMY MULTIPLIERS, SPRINT, SPECIAL WEAPONS and REVIVE COST in the lobby, then START MISSION and pick the mission and difficulty. The joiner follows automatically.
 
-README-COOP.txt in the zip has the details (the revive, the lobby options, the level exit, sprint, the hit marker).
+README-COOP.txt in the zip has the details (the revive, the lobby options, the level exit, sprint, the hit marker, LIGHTING).
 
 ## Known limits
 
 - LAN only for now (no internet play).
-- The game allows at most 16 live characters, and co-op uses 2 of them for the partner. If you run past enemies instead of fighting them, the remaining enemies keep their places and later enemies may not spawn. The CO-OP enemy copies use the same 16 places, so they only come while both PCs have room (3 places are always kept for the mission's own enemies).
+- The game allows at most 16 live characters, and co-op uses 2 of them for the players' own characters. If you run past enemies instead of fighting them, or the two players are far apart, the remaining enemies keep their places and later enemies may wait to spawn. The ENEMY MULTIPLIERS copies use the same 16 places, so they only come while both PCs have room (3 places are always kept for the mission's own enemies).
 - The partner's grenade-launcher rounds hit for both players, but the flying round itself is only drawn on the shooter's screen.
-- The joiner's pause menu has been seen to freeze once; if it happens, please report it with a screenshot.
 - Report problems with `port\black.log` from **both** PCs.
 
 ## Credits
 
 - **Spark198rus** - [black-pc](https://github.com/Spark198rus/black-pc), the PC port this co-op mode is built on (GPL-2.0).
 - **cranebeaker** - [coop-anything](https://github.com/cranebeaker/coop-anything), whose playbook for adding co-op to single-player games contributed to this project.
-- Co-op mode by **Volverine-Dude**.
+- Co-op mode by **Volverine-Dude**: idea, design, direction and two-PC playtesting.
+- **The code was written by Claude** (Anthropic's AI model, working through Claude Code): the co-op mode, the lighting and the fixes, with Volverine-Dude directing and testing every change. Commits carry a `Co-Authored-By: Claude` line.
 
 This project is not affiliated with Criterion Games or Electronic Arts. BLACK is a trademark of Electronic Arts Inc.; Xbox is a trademark of Microsoft Corporation.
 
