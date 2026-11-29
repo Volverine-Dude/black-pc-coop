@@ -28,6 +28,9 @@ volatile uint32_t g_ppl_shot_weapon;
 volatile uint32_t g_ppl_player_shot_frame = 0x80000000u; // the frame of the player's last round
 const void *g_glow_vs; // the sprite draw's vertex program (near-sprite log)
 volatile uint32_t g_ppl_enemy_shot[16];
+volatile uint32_t g_ppl_enemy_shot_w[16]; // the weapon of each (its type byte is logged per new shooter)
+volatile uint32_t g_ppl_enemy_shot_pel[16]; // pellets a round (the weapon's stats: ctx+0xC -> [0]); more than 1 = a shotgun
+volatile uint8_t g_ppl_enemy_shot_path[16]; // 0 the shot routine (FUN_001dbd50), 1 the bullet routine (FUN_001e2b90)
 volatile uint32_t g_ppl_enemy_shot_n;
 
 namespace xd3d {
@@ -331,6 +334,8 @@ struct WorldLight {
     float gain, reach, r, g, b, rise_ms, decay_ms, life_ms, hold_ms; // hold_ms: full strength after the rise (sparks)
     float vis; // wall check: share of the light reaching the camera's side, smoothed (-1 = not tested yet)
     bool spark; // a ricochet flash: no wall check (it sits on the wall it hit; the test budget delayed it)
+    int wtype;  // an enemy round's weapon type (-1: not a round) - the per-light report below
+    uint16_t shown, waited; bool reported;
 };
 WorldLight g_wl[32]; // 0-15 explosions, 16-31 gunfire
 uint32_t g_wl_blast_n, g_wl_shot_n;
@@ -421,7 +426,10 @@ uint32_t g_ppl_shot_resume;
 
 volatile uint32_t g_ppl_last_shot_frame = 0x80000000u; // the frame of the last round fired by anyone (spark flashes)
 
-extern "C" void __cdecl ppl_on_shot(uint32_t ctx)
+extern "C" void __cdecl ppl_on_shot_path(uint32_t ctx, uint32_t path);
+extern "C" void __cdecl ppl_on_shot(uint32_t ctx) { ppl_on_shot_path(ctx, 0); }
+extern "C" void __cdecl ppl_on_bullet(uint32_t ctx) { ppl_on_shot_path(ctx, 1); }
+extern "C" void __cdecl ppl_on_shot_path(uint32_t ctx, uint32_t path)
 {
     if (!g_ppl_count_shots) return;
     uint32_t W = 0, owner = 0;
@@ -435,6 +443,11 @@ extern "C" void __cdecl ppl_on_shot(uint32_t ctx)
         g_ppl_player_shots++;
     } else {
         g_ppl_enemy_shot[g_ppl_enemy_shot_n & 15] = owner;
+        g_ppl_enemy_shot_w[g_ppl_enemy_shot_n & 15] = W;
+        g_ppl_enemy_shot_path[g_ppl_enemy_shot_n & 15] = (uint8_t)path;
+        uint32_t stats = 0, pel = 1;
+        if (safe_read(&stats, ctx + 0xC, 4) && stats >= 0x80000000 && stats < 0x84000000 && safe_read(&pel, stats, 4) && (pel < 1 || pel > 64)) pel = 1;
+        g_ppl_enemy_shot_pel[g_ppl_enemy_shot_n & 15] = pel;
         g_ppl_enemy_shot_n++;
     }
 }
@@ -472,8 +485,73 @@ __declspec(naked) void ppl_thunk_shot()
     }
 }
 
+// owner: "shotgunners doesnt produce ppl light while firing their shotgun": the weapon state machine (FUN_001eefd0)
+// fires by the weapon's fire type - 0 through FUN_001dbd50 (hooked above), 1 / 2 through FUN_001e2b90, the bullet
+// routine (3 sites: 0x1efba7, and 0x1efeaa / 0x1efec1 for the secondary), 3 projectiles. (The shotgunners turned out to
+// fire through FUN_001dbd50 too - their flash was just too short, see collect_world_lights; this hook covers any weapon
+// of fire type 1 / 2, none seen in missions 4 / 5 so far.) It gets the ammo context in EBX (ctx+4 = the weapon, as for the shot routine); its first 6 bytes
+// (push ebp; mov ebp, esp; and esp, -16) are replaced by a jump here and run in the thunk.
+uint32_t g_ppl_bullet_resume;
+
+__declspec(naked) void ppl_thunk_bullet()
+{
+    __asm {
+        pushfd
+        pushad
+        sub esp, 128
+        movups [esp], xmm0
+        movups [esp + 16], xmm1
+        movups [esp + 32], xmm2
+        movups [esp + 48], xmm3
+        movups [esp + 64], xmm4
+        movups [esp + 80], xmm5
+        movups [esp + 96], xmm6
+        movups [esp + 112], xmm7
+        push ebx                        // the ammo context
+        call ppl_on_bullet
+        add esp, 4
+        movups xmm0, [esp]
+        movups xmm1, [esp + 16]
+        movups xmm2, [esp + 32]
+        movups xmm3, [esp + 48]
+        movups xmm4, [esp + 64]
+        movups xmm5, [esp + 80]
+        movups xmm6, [esp + 96]
+        movups xmm7, [esp + 112]
+        add esp, 128
+        popad
+        popfd
+        push ebp
+        mov ebp, esp
+        and esp, 0xFFFFFFF0
+        jmp dword ptr [g_ppl_bullet_resume]
+    }
+}
+
+static void install_bullet_hook()
+{
+    uint32_t site = xbe_va(0x001E2B90);
+    auto *code = (uint8_t *)(uintptr_t)site;
+    static const uint8_t kExpect[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0};
+    if (memcmp(code, kExpect, 6) != 0) {
+        logf("[ppl] bullet hook: code at 0x%08x does not match - bullet-weapon flashes not lit", site);
+        return;
+    }
+    g_ppl_bullet_resume = site + 6;
+    DWORD old;
+    VirtualProtect(code, 6, PAGE_EXECUTE_READWRITE, &old);
+    code[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)ppl_thunk_bullet - (site + 5));
+    memcpy(code + 1, &rel, 4);
+    code[5] = 0x90;
+    VirtualProtect(code, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), code, 6);
+    logf("[ppl] bullet hook installed at 0x%08x", site);
+}
+
 void install_shot_hook()
 {
+    install_bullet_hook();
     uint32_t site = xbe_va(0x001DBD56);
     auto *code = (uint8_t *)(uintptr_t)site;
     static const uint8_t kExpect[6] = {0x81, 0xEC, 0xE4, 0x02, 0x00, 0x00};
@@ -632,13 +710,37 @@ void collect_world_lights(double now)
         l.reach = 4.5f;
         l.r = 1.6f, l.g = 1.15f, l.b = 0.65f;
         l.rise_ms = 0, l.decay_ms = 35, l.life_ms = 200;
+        // owner: "shotgunners doesnt produce ppl light while firing their shotgun": they did (mission 4, BLACK_PPL_ROUNDLOG=1:
+        // 58 of 63 rounds shown 11 frames), but one round a second with the rifles' 35 ms fade is a blip, where an SMG's 10
+        // a second read as a lasting flicker. A pellet weapon (the round's stats: more than 1 pellet) gets a blast like the
+        // player's own shotgun: full for 2 frames, a slower fade, 7 m, 1.5x
+        static const float sg_gain = env_f("BLACK_PPL_SHOTGUN_GAIN", 1.5f);
+        if (g_ppl_enemy_shot_pel[shot_seen % 16] > 1) {
+            l.gain *= sg_gain, l.reach = 7.0f;
+            l.r = 1.7f, l.g = 1.2f, l.b = 0.6f;
+            l.hold_ms = 33, l.decay_ms = 70, l.life_ms = 380;
+        }
+        {
+            uint8_t wt = 0xFF;
+            const uint32_t w = g_ppl_enemy_shot_w[shot_seen % 16];
+            if (w >= 0x80000000 && w < 0x84000000) safe_read(&wt, w, 1);
+            l.wtype = wt;
+        }
         add_world_light(l, false);
-        static uint32_t shooters[32], nshooters;   // each shooter named once (the partner's clone among them)
+        static uint32_t shooters[64], shooter_w[64], nshooters;   // each shooter + weapon named once (bodies are reused)
+        const uint32_t sw = g_ppl_enemy_shot_w[shot_seen % 16];
         bool known = false;
-        for (uint32_t s = 0; s < nshooters; s++) known |= shooters[s] == body;
-        if (!known && nshooters < 32) {
+        for (uint32_t s = 0; s < nshooters; s++) known |= shooters[s] == body && shooter_w[s] == sw;
+        if (!known && nshooters < 64) {
+            shooter_w[nshooters] = sw;
             shooters[nshooters++] = body;
-            logf("[ppl] new shooter %08x at %.1f %.1f %.1f (rounds by others so far %u)", body, pos[0], pos[1], pos[2], sh_n);
+        {
+            uint8_t wt = 0xFF;
+            const uint32_t w = g_ppl_enemy_shot_w[shot_seen % 16];
+            if (w >= 0x80000000 && w < 0x84000000) safe_read(&wt, w, 1);
+            logf("[ppl] new shooter %08x at %.1f %.1f %.1f (rounds by others so far %u): weapon %08x type %u, %u pellets, %s routine", body, pos[0], pos[1], pos[2], sh_n, w, wt,
+                 (unsigned)g_ppl_enemy_shot_pel[shot_seen % 16], g_ppl_enemy_shot_path[shot_seen % 16] ? "bullet" : "shot");
+        }
         }
         if (logged_shots++ < 60)
             logf("[ppl] enemy round: shooter %08x at %.1f %.1f %.1f", body, pos[0], pos[1], pos[2]);
@@ -3002,7 +3104,16 @@ void frame_world_lights()
     for (int i = 0; i < 32; i++) {
         WorldLight &l = g_wl[i];
         float lv = world_light_level(l, now);
-        if (lv <= 0.01f) continue;
+        if (lv <= 0.01f) {
+            // BLACK_PPL_ROUNDLOG=<weapon type> (tests; -1 all): each enemy round's light, when it has died - frames shown, frames waited for its wall check
+            static const int rlog = getenv("BLACK_PPL_ROUNDLOG") ? atoi(getenv("BLACK_PPL_ROUNDLOG")) : 0; // a weapon type (-1: every one)
+            if (rlog && i >= 16 && l.wtype > 0 && (rlog < 0 || rlog == l.wtype) && !l.reported && l.life_ms > 0 && now - l.at > l.life_ms) {
+                l.reported = true;
+                static uint32_t nr;
+                if (nr++ < 400) logf("[ppl] round light (weapon type %d) at %.1f %.1f %.1f: shown %u frames, waited %u for its wall check (vis %.2f)", l.wtype, l.pos[0], l.pos[1], l.pos[2], l.shown, l.waited, l.vis);
+            }
+            continue;
+        }
         live++;
         float v[3];
         if (!world_to_view(l.pos, v)) { unplaced++; continue; }
@@ -3011,9 +3122,11 @@ void frame_world_lights()
         if (walls && !l.spark) {
             float t = vis_for(l.pos, f, budget);
             if (t >= 0.0f) l.vis = l.vis < 0.0f ? t : l.vis + (t - l.vis) * 0.35f;
+            if (l.vis < 0.0f) l.waited++;
             if (l.vis <= 0.02f) continue; // behind a wall, or not tested yet
             lv *= l.vis;
         }
+        l.shown++;
         Cand &k = c[n++];
         memcpy(k.v.pos, v, 12);
         memcpy(k.v.wpos, l.pos, 12);
