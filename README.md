@@ -24,7 +24,8 @@ What co-op does:
   - On the CO-OP page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
 - Silencers are synced: the joiner's silenced shots stay quiet for the enemies, as the host's do, and each player's silencer shows on the partner's character.
-- The partner's character follows their moves: it walks backward when they backpedal and crouches when they crouch (it keeps the standing walk while crouch-moving).
+- The partner's character follows their moves: it walks backward when they backpedal, crouches when they crouch (it keeps the standing walk while crouch-moving) and its legs follow a sideways strafe. It aims where the partner looks, reloads like the enemy soldiers, swings its gun when the partner changes weapons and works the shotgun's pump when they fire it.
+- The partner's guns sound at their character, including the player-only ones: the Remington, the sniper rifle, the rocket launcher and the Glock.
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
 - Co-op sprint, a hit marker, and shared cinematic skips.
 - The pause key only opens the menu: the game keeps running for both players, nothing is paused.
