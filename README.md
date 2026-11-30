@@ -19,7 +19,7 @@ What co-op does:
 - Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
 - Host lobby options:
   - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
-  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x1.5 on Normal, x2 on Hard, x2.5 on Black Ops), while both PCs have room for them.
+  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them.
   - SPRINT, SPECIAL WEAPONS (silver / gold weapons on or off) and REVIVE COST.
   - On the CO-OP page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.

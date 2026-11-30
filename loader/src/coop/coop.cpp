@@ -345,6 +345,7 @@ static EnemyRay g_enray_out[64]; static int g_enray_out_n;          // host: thi
 static EnemyRay g_enray_in[128]; static uint64_t g_enray_ms[128]; static int g_enray_r, g_enray_w;   // joiner
 static uint32_t g_enray_stats[5];   // sent, received, used by puppets, puppet pellets without a ray, rays shifted onto us
 static bool is_enemy(uint32_t b, uint32_t pobj);
+extern volatile uint64_t g_cp_forced_enter_ms;   // coop_part_step: our own enter request (+0x5AE8 = 2)
 static uint32_t enemy_slots(uint32_t out[16]);
 static uint32_t g_kill_dbg_victim; static int g_kill_dbg_dmg;
 static ShotRay g_kill_ray; static int g_kill_ray_on;   // enemy sync: one forced pellet (see coop_enemy_tick)
@@ -1009,7 +1010,7 @@ static void coop_loco_body(uint32_t body, float vx, float vz)
             // the twist allows: |aim - legs - blade| <= COOP_TWIST_ROOM (default 85, under the 90 cap).
             extern volatile int g_hold_ok; extern volatile float g_hold_blade;
             static float room = -1.0f;
-            if (room < 0.0f) { char e[16] = {0}; room = GetEnvironmentVariableA("COOP_TWIST_ROOM", e, sizeof e) ? (float)atof(e) : 85.0f; }
+            if (room < 0.0f) { char e[16] = {0}; room = GetEnvironmentVariableA("COOP_TWIST_ROOM", e, sizeof e) ? (float)atof(e) : 112.0f; }   // was 85 (under the old 90 cap)
             if (g_hold_ok && room > 0.0f) {
                 float need = aim - body_yaw - g_hold_blade;
                 while (need > 180.0f) need -= 360.0f;
@@ -1407,6 +1408,131 @@ static void coop_clone_gunmodel(uint32_t body, uint32_t W)
 }
 // Make the clone carry + equip a weapon of type `want` (equip if owned, else create it
 // into slot 1 once per type, then equip). Called every frame; cheap when already equal.
+namespace xd3d { void request_screenshot(const char *tag); }   // d3d/device.cpp: taken at the next Swap into the --screenshot folder
+// WATCH CAM (test; owner 20261129: "Record SMG enemies", "mission 4 is a good candidate"). COOP_WATCH_ENEMY=<weapon type> on
+// the DOWNED joiner: the spectator camera watches the enemy holding that weapon type nearest the host, from COOP_WATCH_DIST
+// (2.4) m in front of it (toward the host it fights), 0.6 m to the side, eye at 1.4 m. When its magazine drops to half or less,
+// a screenshot every 100 ms until 1.5 s after the refill (max 12 s, 8 bursts): rl<burst>_<ms into the burst>.png.
+static volatile int g_watch_host_on;   // COOP_WATCH_HOST: the host's camera is on the watched enemy (the route waits)
+static bool coop_watch_enemy_cam(uint32_t ctrl, uint32_t mo)
+{
+    // the reference point: the joiner films toward the host it watches over; the HOST (owner 20261129: "redo the test but on
+    // the host side, the reload animation is probably not synced for the joiner") is the camera itself
+    float ref[3] = {g_coop_host_pawnmat[12], g_coop_host_pawnmat[13], g_coop_host_pawnmat[14]};
+    if (g_cfg.coop_role == 1) for (int k = 0; k < 3; k++) ref[k] = *(volatile float *)(uintptr_t)(mo + 0xA0 + 4 * k);
+    static int want = -2; static float dist = 2.4f;
+    if (want == -2) {
+        char e[8] = {0}; want = GetEnvironmentVariableA("COOP_WATCH_ENEMY", e, sizeof e) ? atoi(e) : -1;
+        char e2[16] = {0}; if (GetEnvironmentVariableA("COOP_WATCH_DIST", e2, sizeof e2)) dist = (float)atof(e2);
+    }
+    if (want < 0) return false;
+    static uint32_t tgt; static int last_clip = -1, max_clip, bursts; static bool in_burst;
+    static uint64_t burst_ms, refill_ms, shot_ms, pick_ms;
+    uint64_t now = GetTickCount64();
+    auto wt_of = [](uint32_t b) -> int { uint32_t W = 0; if (!coop_safe_copy(&W, b + 0x278 + 0x28, 4)) return -1; return weapon_type(W); };
+    uint32_t s[16]; uint32_t ns = enemy_slots(s);
+    bool alive = false;
+    for (uint32_t i = 0; i < ns; i++) if (tgt && s[i] == tgt) alive = true;
+    if (!alive || wt_of(tgt) != want || (!in_burst && now - pick_ms > 15000)) {   // re-pick the nearest every 15 s (a drained soldier gets time to reload)
+        pick_ms = now;
+        uint32_t best = 0; float bd = 1e18f;
+        for (uint32_t i = 0; i < ns; i++) {
+            uint32_t b = s[i]; float p[3];
+            if (!b || b == g_p10_gdst || coop_is_self(b) || wt_of(b) != want || !coop_safe_copy(p, b + 0xA0, 12)) continue;
+            float dx = p[0] - ref[0], dz = p[2] - ref[2], d = dx * dx + dz * dz;
+            if (d < bd) { bd = d; best = b; }
+        }
+        {   // COOP_WATCH_BODY=<hex> (test): that soldier first whenever it is alive (the mission 4 SMG soldier is 801e48a0 every run)
+            static uint32_t pref = 1;
+            if (pref == 1) { char e[16] = {0}; pref = GetEnvironmentVariableA("COOP_WATCH_BODY", e, sizeof e) ? strtoul(e, nullptr, 16) : 0; }
+            for (uint32_t i = 0; pref && i < ns; i++) if (s[i] == pref && wt_of(pref) == want) { best = pref; bd = 0.0f; }
+        }
+        if (best != tgt) {
+            if (in_burst) logf("coop: watch: burst %d ended - the soldier is gone", bursts);
+            tgt = best; last_clip = -1; max_clip = 0; in_burst = false;
+            if (best) logf("coop: watch: watching soldier %08x (weapon type %d), %.0f m from the host", best, want, sqrtf(bd));
+        }
+    }
+    if (!tgt) return false;
+    float p[3];
+    if (!coop_safe_copy(p, tgt + 0xA0, 12)) return false;
+    static int nocam = -1; if (nocam < 0) { char e[8] = {0}; nocam = GetEnvironmentVariableA("COOP_WATCH_HOST", e, sizeof e) && e[0] == '2' && g_cfg.coop_role == 1; }
+    float hx = ref[0] - p[0], hz = ref[2] - p[2], hl = sqrtf(hx * hx + hz * hz);
+    if (hl < 0.1f) { hx = 0.0f; hz = 1.0f; hl = 1.0f; }
+    hx /= hl; hz /= hl;
+    float eyeh = *(volatile float *)(uintptr_t)(mo + 0x104) - *(volatile float *)(uintptr_t)(mo + 0xA4);
+    if (!(eyeh > 0.5f && eyeh < 2.5f)) eyeh = 1.5f;
+    float tx = p[0] + dist * hx + 0.6f * hz, tz = p[2] + dist * hz - 0.6f * hx, ty = p[1] + 1.4f - eyeh;
+    volatile float *f = (volatile float *)(uintptr_t)(mo + 0xA0);
+    volatile float *snap = (volatile float *)(uintptr_t)(mo + 0x190);
+    float dx = tx - f[0], dy = ty - f[1], dz = tz - f[2];
+    float lx = p[0] - tx, lz = p[2] - tz;
+    if (!nocam) {   // COOP_WATCH_HOST=2: the host only drains (its camera stays on the route; the downed joiner films)
+        f[0] += dx; f[1] += dy; f[2] += dz; snap[0] += dx; snap[1] += dy; snap[2] += dz;
+        *(volatile float *)(uintptr_t)(ctrl + 0x18) = 57.2957795f * atan2f(lx, lz);
+        *(volatile float *)(uintptr_t)(ctrl + 0x1C) = 57.2957795f * atan2f(0.5f, sqrtf(lx * lx + lz * lz));   // + = down, at the chest
+    }
+    // the magazine: W +0xF4 ammo ctx, +0x18 rounds in the clip. The refill comes at the END of the reload, so the shots roll:
+    // one every 100 ms (w_<ms since the first>.png), kept when 4.5 s before .. 1.5 s after a refill, else deleted 6 s later.
+    uint32_t W = 0, ctx = 0; int16_t c16 = -1;
+    if (coop_safe_copy(&W, tgt + 0x278 + 0x28, 4) && coop_safe_copy(&ctx, W + 0xF4, 4) && ctx >= 0x80000000 && ctx < 0x84000000) coop_safe_copy(&c16, ctx + 0x18, 2);
+    int clip = c16;
+    struct Shot { char tag[16]; uint64_t ms; bool keep; };
+    static Shot ring[96]; static uint32_t rh, rn; static uint64_t t0, keep_until; static int refills;
+    {   // COOP_WATCH_DRAIN=1 (test): every 10 s (not within 4 s of a refill) the watched soldier's magazine is set to 2 rounds,
+        // so it empties it and reloads in front of the camera (SMG soldiers seldom reload on their own)
+        static int drain = -1; static uint64_t drain_ms;
+        if (drain < 0) { char e[8] = {0}; drain = GetEnvironmentVariableA("COOP_WATCH_DRAIN", e, sizeof e) && e[0] == '1'; }
+        if (drain && clip > 2 && now - drain_ms > 10000 && now > keep_until + 2500) {
+            drain_ms = now; int16_t two = 2; *(volatile int16_t *)(uintptr_t)(ctx + 0x18) = two;
+            logf("coop: watch: soldier %08x magazine %d -> 2 (test drain) at w_%06u", tgt, clip, (unsigned)(now - (t0 ? t0 : now)));
+            clip = 2;
+        }
+    }
+    if (!t0) t0 = now;
+    if (clip >= 0) {
+        if (last_clip >= 0 && clip > last_clip && refills < 12) {
+            refills++; keep_until = now + 1500;
+            for (uint32_t k = 0; k < rn; k++) { Shot &q = ring[(rh + 96 - rn + k) % 96]; if (q.ms + 4500 >= now) q.keep = true; }
+            logf("coop: watch: soldier %08x REFILL %d -> %d (#%d) at w_%06u - shots w_%06u .. w_%06u kept", tgt, last_clip, clip, refills,
+                 (unsigned)(now - t0), (unsigned)(now - t0 > 4500 ? now - t0 - 4500 : 0), (unsigned)(now - t0 + 1500));
+        }
+        last_clip = clip;
+    }
+    {   // the watched soldier's hands (bones 23 / 24) more than 45 cm apart = a reload (or the swing): keep 2.5 s before .. 4 s after
+        uint32_t blk = coop_anim_blk(tgt), arr = 0; float h[2][16];
+        if (blk && coop_safe_copy(&arr, blk + 0x50, 4) && arr >= 0x80000000 && arr < 0x84000000 && coop_safe_copy(h, arr + 23 * 64, sizeof h)) {
+            float ax = h[0][12] - h[1][12], ay = h[0][13] - h[1][13], az = h[0][14] - h[1][14], hd = sqrtf(ax * ax + ay * ay + az * az);
+            static uint64_t apart_ms; static int napart;
+            if (hd > 0.45f && hd < 3.0f && now > keep_until) {
+                keep_until = now + 4000;
+                for (uint32_t k = 0; k < rn; k++) { Shot &q = ring[(rh + 96 - rn + k) % 96]; if (q.ms + 2500 >= now) q.keep = true; }
+                if (napart++ < 30) logf("coop: watch: soldier %08x HANDS APART %.0f cm at w_%06u - shots w_%06u .. w_%06u kept", tgt, hd * 100.0f,
+                                        (unsigned)(now - t0), (unsigned)(now - t0 > 2500 ? now - t0 - 2500 : 0), (unsigned)(now - t0 + 4000));
+                apart_ms = now;
+            }
+            (void)apart_ms;
+        }
+    }
+    if (nocam) return false;   // the host takes no shots (and its route goes on)
+    if (now - shot_ms >= 100) {
+        shot_ms = now;
+        if (rn == 96) {   // full: drop the oldest
+            Shot &q = ring[(rh + 96 - rn) % 96]; rn--;
+            if (!q.keep) DeleteFileW((g_cfg.screenshot_dir + L"\\" + std::wstring(q.tag, q.tag + strlen(q.tag)) + L".png").c_str());
+        }
+        while (rn && ring[(rh + 96 - rn) % 96].ms + 6000 < now) {
+            Shot &q = ring[(rh + 96 - rn) % 96]; rn--;
+            if (!q.keep) DeleteFileW((g_cfg.screenshot_dir + L"\\" + std::wstring(q.tag, q.tag + strlen(q.tag)) + L".png").c_str());
+        }
+        Shot &q = ring[rh]; rh = (rh + 1) % 96; rn++;
+        snprintf(q.tag, sizeof q.tag, "w_%06u", (unsigned)(now - t0)); q.ms = now; q.keep = now <= keep_until;
+        xd3d::request_screenshot(q.tag);
+    }
+    (void)max_clip; (void)bursts; (void)burst_ms; (void)refill_ms; (void)in_burst;
+    return true;
+}
+static void coop_switch_anim_start(int from, int to);
 static void coop_clone_weapon(uint32_t body, int want)
 {
     // play (Naszran): the owner's switch went to weapon TYPE 0 (15-round clip) and the clone
@@ -1416,9 +1542,30 @@ static void coop_clone_weapon(uint32_t body, int want)
         if (fw == -2) { char e[8] = {0}; fw = GetEnvironmentVariableA("COOP_CLONE_WTYPE", e, sizeof e) ? atoi(e) : -1; }
         if (fw >= 0) want = fw;
     }
+    {   // COOP_FAKE_SWITCH=<ms>:<type> (test): from <ms> after the first call on, the clone wants weapon <type> (a gun change)
+        static int fs_ms = -2, fs_t = -1; static uint64_t fs_t0;
+        if (fs_ms == -2) { char e[24] = {0}; fs_ms = -1; if (GetEnvironmentVariableA("COOP_FAKE_SWITCH", e, sizeof e) && sscanf(e, "%d:%d", &fs_ms, &fs_t) != 2) fs_ms = -1; fs_t0 = GetTickCount64(); }
+        if (fs_ms >= 0 && GetTickCount64() - fs_t0 >= (uint64_t)fs_ms) want = fs_t;
+    }
     if (want < 0 || want > 63 || body < 0x80000000 || body >= 0x84000000) return;
     uint32_t inv = body + 0x278;
-    if (weapon_type(*(volatile uint32_t *)(uintptr_t)(inv + 0x28)) == want) return;
+    // owner (two-PC play 20261129 on -125): "the weapon switch animation is right, add a 0.5s delay between gun model change".
+    // A gun change on the same body (more than 3 s old, holding a gun, not downed) starts the switch swing NOW and equips the
+    // new gun COOP_SWITCH_DELAY_MS later (default 500; 0 = at once, the swing then starts on the weapon object's change).
+    static uint32_t sw_body; static int sw_want = -1; static uint64_t sw_ms, sw_body_ms;
+    uint64_t sw_now = GetTickCount64();
+    if (body != sw_body) { sw_body = body; sw_want = -1; sw_body_ms = sw_now; }
+    int cur = weapon_type(*(volatile uint32_t *)(uintptr_t)(inv + 0x28));
+    if (cur == want) { sw_want = -1; return; }
+    {
+        static int dly = -1;
+        if (dly < 0) { char e[12] = {0}; dly = GetEnvironmentVariableA("COOP_SWITCH_DELAY_MS", e, sizeof e) ? atoi(e) : 500; if (dly < 0) dly = 0; }
+        extern volatile uint32_t g_coop_peer_downed;
+        if (dly > 0 && cur >= 0 && sw_now - sw_body_ms > 3000 && !g_coop_peer_downed) {
+            if (sw_want != want) { sw_want = want; sw_ms = sw_now; coop_switch_anim_start(cur, want); return; }
+            if (sw_now - sw_ms < (uint64_t)dly) return;
+        }
+    }
     uint32_t arr = *(volatile uint32_t *)(uintptr_t)(body + 0x298);
     if (arr < 0x80000000 || arr >= 0x84000000) return;
     if (!g_eq_fn) { g_eq_fn = xbe_va(0x001C2690); g_wf_fn = xbe_va(0x001CEE10); }
@@ -2408,8 +2555,8 @@ static void coop_spawn_force(void)
     }
 }
 // ENEMY COPIES (owner 20261119: "the enemy multiplier again" -> "extra copies at spawn"). With the host's DIFFICULTY =
-// CO-OP, every enemy a spawner makes on the HOST gets extra copies from the SAME spawner: Normal x1.5 (a copy every 2nd
-// spawn), Hard x2 (one per spawn), Black Ops x2.5 (one, then two, alternating); Easy none. The copy is the game's own
+// CO-OP, every enemy a spawner makes on the HOST gets extra copies from the SAME spawner: Normal x2 (one per spawn; was
+// x1.5 = a copy every 2nd spawn), Hard x2 (one per spawn), Black Ops x2.5 (one, then two, alternating); Easy none. The copy is the game's own
 // spawn FUN_001b3030 (ESI = spawner) - it does not touch the spawner's spawns-left (+0x2C, only its tick FUN_001b3070
 // counts down), so the mission's own enemies are unchanged; +0x24 then points at the copy. A copy waits until the enemy
 // before it has left the spawn point (1.5 m, at least 1.5 s; given up after 8 s if it stays) and until the entity pool
@@ -2431,12 +2578,13 @@ static float coop_copy_mul(void)
     if (!on || !g_cfg.coop_role) return 1.0f;
     if (force >= 1.0f) return force;
     // owner 20261121: "an ENEMY MULTIPLIERS on / off toggle ... for both VANILLA and CO-OP difficulties" - the host's option
-    // (synced) decides the copies alone: Normal x1.5, Hard x2, Black Ops x2.5 in either difficulty, none when OFF
+    // (synced) decides the copies alone: Normal x2, Hard x2, Black Ops x2.5 in either difficulty, none when OFF
     if (g_coop_vmult_on) {
         uint32_t game = *(volatile uint32_t *)(uintptr_t)0x002D45F0;
         if (game < 0x80000000 || game >= 0x84000000) return 1.0f;
         int d = *(volatile int *)(uintptr_t)(game + 0x2014C);
-        static const float mul[4] = {1.0f, 1.5f, 2.0f, 2.5f};
+        // owner 20261130: "lets put the enemy multiplier to 2x for Normal difficulty" (was 1.5)
+        static const float mul[4] = {1.0f, 2.0f, 2.0f, 2.5f};
         return d >= 0 && d < 4 ? mul[d] : 1.0f;
     }
     return 1.0f;
@@ -3834,6 +3982,7 @@ static void coop_route_step(uint32_t ctrl, uint32_t obj)
         }
     }
     if (npts < 2 || !g_coop_t0 || (float)(now - g_coop_t0) * 0.001f < at) { last_ms = now; return; }
+    if (g_watch_host_on) { last_ms = now; return; }   // COOP_WATCH_HOST: the camera is on an enemy - the ride waits
     // the level must be the route's: start only when we stand within 30 m of its first point
     static int started = 0;
     if (!started) {
@@ -4427,7 +4576,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
     if (g_coop_downed && g_coop_host_pawn_ok && g_coop_host_ms != 0 &&
         GetTickCount64() - g_coop_host_ms <= 400) {
         uint32_t mo = *(volatile uint32_t *)(uintptr_t)(ctrl + 0x8C);
-        if (mo >= 0x80000000 && mo < 0x84000000) {
+        if (mo >= 0x80000000 && mo < 0x84000000 && !coop_watch_enemy_cam(ctrl, mo)) {
             float hf[3] = {g_coop_host_pawnmat[0], g_coop_host_pawnmat[1], g_coop_host_pawnmat[2]}; // survivor view fwd
             float hl = sqrtf(hf[0] * hf[0] + hf[2] * hf[2]);
             if (hl > 1e-3f) {
@@ -4930,6 +5079,11 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
         coop_spawn_own(at, "first play tick");
     }
     coop_route_step(ctrl, obj);   // route recorder / ghost run (env COOP_ROUTE_REC / COOP_ROUTE)
+    {   // COOP_WATCH_HOST=1 (test): the HOST films the watched enemy (its AI runs here; the joiner's enemies copy the host's bones)
+        static int wh = -1;
+        if (wh < 0) { char e[8] = {0}; wh = GetEnvironmentVariableA("COOP_WATCH_HOST", e, sizeof e) && (e[0] == '1' || e[0] == '2'); }
+        if (wh && g_cfg.coop_role == 1) g_watch_host_on = coop_watch_enemy_cam(ctrl, obj);   // =2: drain only (returns false)
+    }
     if (g_cfg.coop_role) coop_enid_update(obj);   // enemy identity table (both roles; before the send below)
     {   // LEVEL END probe (day 15): the game object *0x2D45F0 +0x21088 = the mode request (1 / 2 = leave the level)
         static uint32_t last_req = 0xFFFFFFFF, gobj_logged;
@@ -5410,8 +5564,14 @@ volatile float g_hand_world[3]; volatile int g_hand_ok; volatile uint64_t g_hand
 // clone side: the remote crosshair point -> yaw/pitch from the clone's gun height
 static bool coop_converged_aim(float *yaw, float *pitch)
 {
+    // OFF by default (owner two-PC play 20261129: "player aim seems to affect the self model when the aim distance changes,
+    // creating a jittering effect especially when there is a window; the self model aim shouldn't depend on the aim
+    // distance of the player but only the player direction"): aiming the gun from the hand at the crosshair POINT made it
+    // jump whenever that point jumped between near and far (a window frame, then the room behind). The partner's model
+    // now aims along the partner's look direction only (its bullets fly the partner's real rays anyway).
+    // COOP_AIM_POINT=1 = the crosshair-point aim again.
     static int off = -1;
-    if (off < 0) { char e[8] = {0}; off = GetEnvironmentVariableA("COOP_AIM_POINT", e, sizeof e) && e[0] == '0'; }
+    if (off < 0) { char e[8] = {0}; off = !(GetEnvironmentVariableA("COOP_AIM_POINT", e, sizeof e) && e[0] == '1'); }
     if (off || g_coop_host_pawnmat[7] != 1.0f || !g_coop_host_ms || GetTickCount64() - g_coop_host_ms > 400) return false;
     uint32_t c = g_p10_gdst;
     if (c < 0x80000000 || c >= 0x84000000) return false;
@@ -6452,7 +6612,16 @@ static void coop_part_step()
                         }
                     }
                 }
-                if ((g_cp_peer_sec > g_cp_sec || now - switch_ms > 10000) && now - g_cp_moved_ms > 500) {
+                // DOUBLE DOOR (owner two-PC plays 20261129, mission 6, both PCs: "two doors spawn at the same spot ... a part
+                // switch that triggered twice"): in both sessions the player AHEAD made the enter request itself 10 s after its
+                // own advance (host 286.2 -> 296.3, 568 -> 578), before its own enter trigger at the doorway had run, and the
+                // partner then followed by the same forced request - neither copy entered section 2 through the game's trigger,
+                // and the door at that boundary stood twice. The player ahead now waits for the game's own trigger; the request
+                // is made for it only after COOP_ENTER_WAIT_MS (45000: the Naszran Foundry deadlock, where neither copy's trigger
+                // ever passed). The player BEHIND still follows as soon as the partner's section is ahead.
+                static int enter_wait_ms = -1;
+                if (enter_wait_ms < 0) { char e[16] = {0}; enter_wait_ms = GetEnvironmentVariableA("COOP_ENTER_WAIT_MS", e, sizeof e) ? atoi(e) : 10000; if (enter_wait_ms < 0) enter_wait_ms = 0; }   // owner's solo test: the double door is in the game itself (not this) -> the playtested 10 s again
+                if ((g_cp_peer_sec > g_cp_sec || now - switch_ms > (uint64_t)enter_wait_ms) && now - g_cp_moved_ms > 500) {
                     // The ENTER request no longer needs the partner a SECTION ahead: Naszran Foundry part 3
                     // (20261115 #10) sat BOTH copies in the switching state for ~480 s - the game's own ENTER
                     // area trigger never passed on either copy, the sections stayed equal, the checkpoint /
@@ -6491,7 +6660,7 @@ static void coop_part_step()
                         // is AHEAD (a section further, or the partner advanced first) is moved; the leader is never pulled
                         // back - it gets the ENTER request in place after 30 s if its own enter trigger has not fired.
                         bool partner_ahead0 = g_cp_peer_sec > g_cp_sec || g_adv_lag;
-                        bool leader_wait0 = !partner_ahead0 && now - switch_ms > 30000;
+                        bool leader_wait0 = !partner_ahead0 && now - switch_ms > 30000;   // the playtested rule (restored after the door test)
                         if (!adjacent0 && !moved0 && partner_ahead0 && !g_coop_downed && g_coop_host_pawn_ok) {
                             logf("coop: level part: part %d here (our section %u), the partner is at section %u and we are far - teleported to the partner", cur0, g_cp_sec, g_cp_peer_sec);
                             coop_respawn_at(pf, g_coop_host_yaw, false);
@@ -6503,6 +6672,7 @@ static void coop_part_step()
                         static uint64_t t_enter;
                         if ((is_near0 || moved0 || leader_wait0) && now - t_enter > 5000) {
                             t_enter = now;
+                            extern volatile uint64_t g_cp_forced_enter_ms; g_cp_forced_enter_ms = now;
                             *(volatile uint32_t *)(uintptr_t)(W0 + 0x5AE8) = 2;
                             logf("coop: level part: part %d here, part %d loaded (slot %d) - entering it as the partner did (+0x5AE8 = 2)", cur0, cur0 + 1, nx);
                         }
@@ -6621,6 +6791,7 @@ static void coop_part_step()
     if (state == 0x1C && flag == 0 && ready >= 0 && !adjacent && !moved_recently && !g_coop_downed && g_coop_host_pawn_ok) {
         logf("coop: level part: the partner is at section %u, we at %u and far from them - teleported to the partner, switching to part %d (+0x5AE8 = %u)",
              g_cp_peer_sec, g_cp_sec, cur + 1, req);
+        if (req == 2) g_cp_forced_enter_ms = GetTickCount64();   // for the "section N here" line: OUR request, not the game's trigger
         coop_respawn_at(pfeet, g_coop_host_yaw, false);
         g_cp_moved_ms = now;
         strncpy(g_coop_info_msg, "GETTING TOO FAR - TELEPORTED TO YOUR PARTNER", sizeof g_coop_info_msg - 1);
@@ -6792,7 +6963,8 @@ static void coop_checkpoint_section()
         uint32_t W = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
         if (W >= 0x80000000 && W < 0x84000000) g_cp_part = *(volatile int32_t *)(uintptr_t)(W + 0x5AF0);
         if (W >= 0x80000000 && W < 0x84000000)
-            logf("coop: level part: section %u here - world part %d, request %u", g_cp_sec + 0, *(volatile int32_t *)(uintptr_t)(W + 0x5AF0), *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8));
+            logf("coop: level part: section %u here - world part %d, request %u (%s)", g_cp_sec + 0, *(volatile int32_t *)(uintptr_t)(W + 0x5AF0), *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8),
+                 g_cp_forced_enter_ms && GetTickCount64() - g_cp_forced_enter_ms < 3000 ? "OUR forced enter request" : "the game's own enter trigger");
     }
     coop_cp_send(g_cp_peer_sec >= g_cp_sec ? "the partner is there already" : "first");   // the partner learns our section
 }
@@ -7410,6 +7582,303 @@ volatile float g_hold_blade;            // its gun yaw in model space (constant)
 volatile uint64_t g_need_twist_ms;      // when it was measured
 extern volatile int g_reload_donor_on; extern volatile uint32_t g_reload_donor_frames;
 static uint32_t coop_reload_donor_array(uint32_t rb);
+// SHOTGUN FIRE MOTION (owner 20261129: "the shotgunner upper body firing animation for the upper body rig of the self
+// models each time a player fire any type of shotgun"; "it uses its firing animation to handle the pump as well, it's a
+// whole animation"). Recorded with the arm survey on mission 4 (a shotgunner's first shot, local\survey\arm_m4_host.bin):
+// at the shot the gun is level; it kicks up, stays up, the pump comes at 0.63 - 0.72 s; the next shot starts from the
+// level gun again. clone_sgfire.inc holds bones 14-24 (neck, head, arms, hands) as JOINT ROTATIONS against their
+// parent (the 25-bone soldier rig, found from the recording: chest 11 > neck 14; 14 > 15 > 18 head; 14 > 16 > 19 > 21 >
+// 23 and 14 > 17 > 20 > 22 > 24 arms), 0 - 0.80 s at 30 a second. Every round of the partner's gun with more than one
+// pellet (any shotgun: the round's stats [ctx+0xC] -> [0]) restarts it on the clone; it is laid on AFTER the hold pose
+// and the aim bend: each joint of the clone turns by the clip's turn and the bones are rebuilt parent-first from the
+// clone's own chest, so every joint stays on its parent (owner screenshot 20261129: the first version moved each bone
+// on its own against the chest and the forearm skin tore open at the hands). From 0.80 s it blends back to the aim
+// (1.05 s); a shot during it cross-fades into the new one (80 ms).
+// COOP_SG_ANIM=0 = off; COOP_SG_ANIM_SCALE=<x> scales it (default 1); COOP_SG_ANIM_ANY=1 (tests) = every round counts.
+static const float kSgFire[25][11][4] = {
+#include "clone_sgfire.inc"
+};
+static const int kSgParent[11] = {11, 14, 14, 14, 15, 16, 17, 19, 20, 21, 22};   // parents of bones 14..24
+static volatile uint64_t g_sg_fire_ms, g_sg_fire_prev_ms;
+static volatile uint32_t g_sg_fire_n, g_sg_fire_frames;
+static int coop_sg_env(int which)   // 0 = on, 1 = any round counts
+{
+    static int on = -1, any = -1;
+    if (on < 0) {
+        char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_SG_ANIM", e, sizeof e) && e[0] == '0');
+        char a[8] = {0}; any = GetEnvironmentVariableA("COOP_SG_ANIM_ANY", a, sizeof a) && a[0] == '1';
+    }
+    return which ? any : on;
+}
+static void coop_sg_fire_shot(uint64_t now, uint32_t pel)
+{
+    if (!coop_sg_env(0)) return;
+    if (g_sg_fire_ms && now - g_sg_fire_ms < 150) return;   // the other pellets of the same round
+    g_sg_fire_prev_ms = (g_sg_fire_ms && now - g_sg_fire_ms < 1050) ? g_sg_fire_ms : 0;
+    g_sg_fire_ms = now; g_sg_fire_n++;
+    if (g_sg_fire_n <= 20 || (g_sg_fire_n % 200) == 0)
+        logf("coop: shotgun anim: the partner fired a %u-pellet round (#%u) - their model plays the shotgunner's fire motion%s",
+             pel, g_sg_fire_n, g_sg_fire_prev_ms ? " (cut into the last one)" : "");
+}
+static void sg_q_slerp(const float *a, const float *b0, float t, float *o)
+{
+    float b[4] = {b0[0], b0[1], b0[2], b0[3]};
+    float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if (d < 0.0f) { d = -d; for (int i = 0; i < 4; i++) b[i] = -b[i]; }
+    float wa, wb;
+    if (d > 0.9995f) { wa = 1.0f - t; wb = t; }
+    else { float th = acosf(d), sn = sinf(th); wa = sinf((1.0f - t) * th) / sn; wb = sinf(t * th) / sn; }
+    float n = 0.0f;
+    for (int i = 0; i < 4; i++) { o[i] = wa * a[i] + wb * b[i]; n += o[i] * o[i]; }
+    n = n > 1e-12f ? 1.0f / sqrtf(n) : 1.0f;
+    for (int i = 0; i < 4; i++) o[i] *= n;
+}
+// the clip's joint turns at tt seconds (identity outside 0 - 1.05 s), already scaled and faded
+static void sg_sample(float tt, float scale, float q[11][4])
+{
+    static const float I[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float T1 = 0.80f, T2 = 1.05f;
+    float w = 0.0f, f = 0.0f; int k0 = 0, k1 = 0;
+    if (tt >= 0.0f && tt < T2) {
+        float x = tt < T1 ? tt * 30.0f : T1 * 30.0f;
+        k0 = (int)x; if (k0 > 24) k0 = 24;
+        k1 = k0 < 24 ? k0 + 1 : 24; f = x - (float)k0;
+        w = 1.0f;
+        if (tt > T1) { float u = (tt - T1) / (T2 - T1); w = 1.0f - u * u * (3.0f - 2.0f * u); }
+        w *= scale;
+    }
+    for (int b = 0; b < 11; b++) {
+        if (w <= 0.0f) { for (int i = 0; i < 4; i++) q[b][i] = I[i]; continue; }
+        float qs[4];
+        sg_q_slerp(kSgFire[k0][b], kSgFire[k1][b], f, qs);
+        sg_q_slerp(I, qs, w, q[b]);
+    }
+}
+static void sg_mul(const float *a, const float *b, float *o)   // o = a * b, AFFINE (row vectors: rows 0-2 axes, row 3 position)
+{   // sg_aff: the game's bone matrices keep other data in column 3 ([15] is 0.9 on some bones) - never multiplied in
+    float r[16];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) {
+        float v = i == 3 ? b[12 + j] : 0.0f;
+        for (int k = 0; k < 3; k++) v += a[i * 4 + k] * b[k * 4 + j];
+        r[i * 4 + j] = v;
+    }
+    r[3] = r[7] = r[11] = 0.0f; r[15] = 1.0f;
+    memcpy(o, r, sizeof r);
+}
+static void sg_inv(const float *m, float *o)   // rigid inverse (orthonormal rows)
+{
+    float r[16] = {m[0], m[4], m[8], 0.0f, m[1], m[5], m[9], 0.0f, m[2], m[6], m[10], 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    for (int j = 0; j < 3; j++) r[12 + j] = -(m[12] * r[j] + m[13] * r[4 + j] + m[14] * r[8 + j]);
+    memcpy(o, r, sizeof r);
+}
+static void coop_sg_fire_apply(float (*bent)[16])
+{
+    if (!coop_sg_env(0) || !g_sg_fire_ms) return;
+    static float scale = -1.0f;
+    if (scale < 0.0f) {
+        char e[16] = {0}; scale = GetEnvironmentVariableA("COOP_SG_ANIM_SCALE", e, sizeof e) ? (float)atof(e) : 1.0f;
+        if (!(scale >= 0.0f)) scale = 0.0f;
+        if (scale > 2.0f) scale = 2.0f;
+    }
+    uint64_t now = GetTickCount64();
+    float t = (float)(now - g_sg_fire_ms) / 1000.0f;
+    if (t >= 1.05f || t < 0.0f) return;
+    float q[11][4];
+    sg_sample(t, scale, q);
+    if (g_sg_fire_prev_ms && t < 0.08f) {   // a shot during the last one: cross-fade from where that one was
+        float qp[11][4];
+        sg_sample((float)(now - g_sg_fire_prev_ms) / 1000.0f, scale, qp);
+        for (int b = 0; b < 11; b++) { float o[4]; sg_q_slerp(qp[b], q[b], t / 0.08f, o); for (int i = 0; i < 4; i++) q[b][i] = o[i]; }
+    }
+    auto sg_gun_dir = [&](float *pt, float *yw) {   // the gun hand's barrel axis (row 0), model space; + pitch = up
+        const float *h = bent[24]; float gh = sqrtf(h[0] * h[0] + h[2] * h[2]);
+        *pt = 57.2957795f * atan2f(h[1], gh); *yw = 57.2957795f * atan2f(h[0], h[2]);
+    };
+    float p0, y0; sg_gun_dir(&p0, &y0);
+    // the clone's own joints (each bone against its parent), then rebuilt parent-first: B' = Q * Local * B'(parent)
+    float loc[11][16];
+    for (int b = 0; b < 11; b++) { float pi[16]; sg_inv(bent[kSgParent[b]], pi); sg_mul(bent[14 + b], pi, loc[b]); }
+    for (int b = 0; b < 11; b++) {
+        const float x = q[b][0], y = q[b][1], z = q[b][2], w = q[b][3];
+        const float Q[16] = {
+            1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - z * w), 2.0f * (x * z + y * w), 0.0f,
+            2.0f * (x * y + z * w), 1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - x * w), 0.0f,
+            2.0f * (x * z - y * w), 2.0f * (y * z + x * w), 1.0f - 2.0f * (x * x + y * y), 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
+        float tmp[16];
+        sg_mul(Q, loc[b], tmp); sg_mul(tmp, bent[kSgParent[b]], tmp);   // the parent is already rebuilt (lower index)
+        float *B = bent[14 + b];
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) B[i * 4 + j] = tmp[i * 4 + j];   // column 3 stays the game's
+    }
+    g_sg_fire_frames++;
+    {   // log: the first 3 shots, every 0.1 s - the gun's pitch / yaw before -> after, the hands' gap (the pump)
+        static uint32_t ln_n; static int ln_k = -1;
+        int k = (int)(t * 10.0f);
+        if (g_sg_fire_n <= 3 && (g_sg_fire_n != ln_n || k != ln_k)) {
+            ln_n = g_sg_fire_n; ln_k = k;
+            float p1, y1; sg_gun_dir(&p1, &y1);
+            float dx = bent[24][12] - bent[23][12], dy = bent[24][13] - bent[23][13], dz = bent[24][14] - bent[23][14];
+            logf("coop: shotgun anim #%u t %.2f: gun pitch %+.0f -> %+.0f, yaw %+.0f -> %+.0f, hands %.0f cm apart", g_sg_fire_n, t, p0, p1, y0, y1,
+                 100.0f * sqrtf(dx * dx + dy * dy + dz * dz));
+        }
+    }
+}
+// PARTNER RELOAD MOTION (owner 20261129: "the enemy do reload when crouched but you recorded no arm animation, perhaps we
+// should just take the upper body animation and work from there"). The reload survey (3.2 s before each magazine refill)
+// caught a clean standing reload (mission 4, an SMG soldier): from 0.9 s before the refill the gun drops and turns, the
+// left hand goes down to the pouch (-0.65 s), swings up and over (-0.15 s, 1.9 m) while the chest straightens, and all is
+// back by +0.45 s. clone_reload.inc = -950 .. +500 ms at 30/s as joint rotations against their parent for the spine and
+// upper body (8 < 5, 11 < 8, 14 < 11, 15/16/17 < 14, 18 < 15, 19 < 16, 20 < 17, 21 < 19, 22 < 20, 23 < 21, 24 < 22); the
+// pelvis rise of the recording is not taken (the partner's own legs and hips stay). It starts when the partner's reload
+// bit (packet anim bit 2) rises, rebuilds the bones parent-first after the hold pose / aim bend (as the shotgun motion),
+// fades out over its last 0.15 s. COOP_RELOAD_ANIM=0 = off.
+static const float kReloadClip[44][13][4] = {
+#include "clone_reload.inc"
+};
+// SMG RELOAD (owner 20261129 on -125: "the reload animation is still the weapon switch while it should be the smg reload animation
+// from the enemy"; "redo the test but on the host side ... the reload animation is probably not synced for the joiner"). The AI
+// refills its magazine at the START of its reload, so the earlier windows (before the refill) held the switch-like swing, not the
+// reload. Host-side watch (COOP_WATCH_HOST=1, the drained SMG soldier filmed at 3.5 m, 3 s after the refill): the gun comes in
+// low against the body and rolls, the left hand goes out to the side (60 cm from the right) for ~1.5 s (the magazine), the
+// right hand comes up, then back to aim from ~2.4 s. clone_smgreload.inc = mission 4, soldier 801e62e0 (type 3), -100 .. +2950
+// ms (survey/reload7_m4_host.bin ev 1); the last 0.5 s fade back to the aim pose. The reload bit plays it; a gun change plays
+// kReloadClip (the swing).
+static const float kSmgReload[92][13][4] = {
+#include "clone_smgreload.inc"
+};
+// The clone's chest (14) is turned and pitched unlike the soldier's (its hold pose), so the soldier's arm rotations hung off
+// bone 14 put the gun hand above the neck. The clavicles (15, 16, 17) are therefore placed against the PELVIS as the
+// soldier's were (clone_smgclav.inc), turned by the clone's own chest yaw against its pelvis (minus the soldier's, kSmgYaw0)
+// so the reload follows the upper body's aim; the arm bones below keep the soldier's own local rotations (clone_smgreload.inc).
+static const float kSmgClav[92][3][4] = {
+#include "clone_smgclav.inc"
+};
+static const float kSmgYaw0 = -0.06636f;
+static volatile int g_rl_kind;   // 0 = the switch swing (kReloadClip), 1 = the SMG reload (kSmgReload)
+static const int kRlBone[13] = {8, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+static const int kRlParent[13] = {5, 8, 11, 14, 14, 14, 15, 16, 17, 19, 20, 21, 22};
+static volatile uint64_t g_rl_start_ms; static volatile uint32_t g_rl_n;
+static volatile uint64_t g_sw_req_ms;   // the switch swing was started by the delayed gun change (coop_clone_weapon)
+static void coop_switch_anim_start(int from, int to)
+{
+    uint64_t now = GetTickCount64();
+    g_sw_req_ms = now;
+    if (g_rl_start_ms && now - g_rl_start_ms <= 600) return;
+    g_rl_start_ms = now; g_rl_n++; g_rl_kind = 0;
+    if (g_rl_n <= 20) logf("coop: switch anim: the partner switches weapons (#%u, weapon type %d -> %d) - their model plays the weapon switch motion, the new gun appears 0.5 s in", g_rl_n, from, to);
+}
+static void coop_reload_anim_step(void)   // the partner's reload bit -> start
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_RELOAD_ANIM", e, sizeof e) && e[0] == '0'); }
+    if (!on) return;
+    extern volatile uint32_t g_coop_peer_anim; extern volatile uint64_t g_coop_peer_anim_ms; extern volatile uint32_t g_coop_peer_downed;
+    uint64_t now = GetTickCount64();
+    // owner two-PC play 20261129 on -123: "the animation you put is a weapon switch animation, we can use that one for weapon
+    // switch" - the survey took a gun change for a refill (the new gun's magazine is fuller). It now plays when the partner's
+    // model CHANGES GUN (its weapon object changes; the first gun after a (re)spawn does not count).
+    static uint32_t last_W, last_body; static uint64_t body_ms;
+    uint32_t c = g_p10_gdst, W = 0;
+    if (c >= 0x80000000 && c < 0x84000000) coop_safe_copy(&W, c + 0x278 + 0x28, 4);
+    if (c != last_body) { last_body = c; last_W = W; body_ms = now; return; }
+    if (W && last_W && W != last_W && now - body_ms > 3000 && !g_coop_peer_downed && (!g_rl_start_ms || now - g_rl_start_ms > 600)
+        && (!g_sw_req_ms || now - g_sw_req_ms > 1500)) {   // not when the delayed gun change already started it
+        g_rl_start_ms = now; g_rl_n++; g_rl_kind = 0;
+        if (g_rl_n <= 20) logf("coop: switch anim: the partner switches weapons (#%u, weapon type %d -> %d) - their model plays the weapon switch motion", g_rl_n, weapon_type(last_W), weapon_type(W));
+    }
+    if (W) last_W = W;
+    // owner (20261129, choosing between the SMG swing and an upper-body crouch for the reload): "SMG swing" - the same motion
+    // (the SMG soldiers' real reload) also plays when the partner's reload bit (packet anim bit 2) rises, for every gun
+    bool fresh = g_coop_peer_anim_ms && now - g_coop_peer_anim_ms < 500;
+    bool rl = fresh && (g_coop_peer_anim & 2) && !g_coop_peer_downed;
+    static bool rl_was;
+    if (rl && !rl_was && (!g_rl_start_ms || now - g_rl_start_ms > 600)) {
+        g_rl_start_ms = now; g_rl_n++; g_rl_kind = 1;
+        if (g_rl_n <= 20) logf("coop: reload anim: the partner reloads (#%u) - their model plays the enemy SMG reload", g_rl_n);
+    }
+    rl_was = rl;
+}
+static void coop_reload_apply(float (*bent)[16])
+{
+    if (!g_rl_start_ms) return;
+    extern volatile uint32_t g_coop_peer_downed;
+    float t = (float)(GetTickCount64() - g_rl_start_ms) / 1000.0f;
+    const bool smg = g_rl_kind == 1;
+    // owner (play on -127): the reload "still feels a bit slow, maybe a shorter duration like 2.2s" - the 3.03 s clip plays
+    // in COOP_RELOAD_SEC (default 2.2) seconds; the ease in stays 0.2 s real time
+    static float rl_sec = -1.0f;
+    if (rl_sec < 0.0f) { char e[16] = {0}; rl_sec = GetEnvironmentVariableA("COOP_RELOAD_SEC", e, sizeof e) ? (float)atof(e) : 2.2f; if (rl_sec < 0.5f) rl_sec = 0.5f; }
+    const float treal = t;
+    if (smg) t *= (91.0f / 30.0f) / rl_sec;   // clip time
+    const int last = smg ? 91 : 43;
+    const float (*clip)[13][4] = smg ? kSmgReload : kReloadClip;
+    const float T = (float)last / 30.0f, fade = smg ? 0.5f : 0.15f;   // 3.03 s / 1.433 s
+    if (t < 0.0f || t >= T || g_coop_peer_downed) return;
+    float x = t * 30.0f; int k0 = (int)x; if (k0 > last) k0 = last; int k1 = k0 < last ? k0 + 1 : last; float f = x - (float)k0;
+    float w = 1.0f; if (t > T - fade) { float u = (t - (T - fade)) / fade; w = 1.0f - u * u * (3.0f - 2.0f * u); }
+    float win = 1.0f; if (smg && treal < 0.2f) { float u = treal / 0.2f; win = u * u * (3.0f - 2.0f * u); }   // the SMG reload eases in (absolute arms)
+    static const float I[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    auto rot3 = [](const float *M, float *o) {   // the rotation rows of a bone matrix, normalized
+        for (int j = 0; j < 3; j++) {
+            float n = sqrtf(M[j * 4] * M[j * 4] + M[j * 4 + 1] * M[j * 4 + 1] + M[j * 4 + 2] * M[j * 4 + 2]); if (n < 1e-6f) n = 1.0f;
+            for (int k = 0; k < 3; k++) o[j * 3 + k] = M[j * 4 + k] / n;
+        }
+    };
+    auto q2m = [](const float *q, float *T) {
+        const float x = q[0], y = q[1], z = q[2], ww = q[3];
+        T[0] = 1.0f - 2.0f * (y * y + z * z); T[1] = 2.0f * (x * y - z * ww); T[2] = 2.0f * (x * z + y * ww);
+        T[3] = 2.0f * (x * y + z * ww); T[4] = 1.0f - 2.0f * (x * x + z * z); T[5] = 2.0f * (y * z - x * ww);
+        T[6] = 2.0f * (x * z - y * ww); T[7] = 2.0f * (y * z + x * ww); T[8] = 1.0f - 2.0f * (x * x + y * y);
+    };
+    auto mm3 = [](const float *A, const float *B, float *o) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) o[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j]; };
+    auto mt3 = [](const float *A, const float *B, float *o) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) o[i * 3 + j] = A[i * 3] * B[j * 3] + A[i * 3 + 1] * B[j * 3 + 1] + A[i * 3 + 2] * B[j * 3 + 2]; };   // A * B^T
+    float Ycl[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, R1[9];
+    if (smg) {   // the clone's chest yaw against its pelvis, minus the soldier's at t0: the turn the reload follows
+        float R14[9], rel[9]; rot3(bent[14], R14); rot3(bent[1], R1); mt3(R14, R1, rel);
+        float dl = atan2f(rel[2], rel[0]) - kSmgYaw0, cd = cosf(dl), sd = sinf(dl);
+        Ycl[0] = cd; Ycl[2] = sd; Ycl[6] = -sd; Ycl[8] = cd;
+    }
+    float loc[13][16];
+    for (int b = 0; b < 13; b++) { float pi[16]; sg_inv(bent[kRlParent[b]], pi); sg_mul(bent[kRlBone[b]], pi, loc[b]); }
+    for (int b = 0; b < 13; b++) {
+        float qs[4], q[4];
+        sg_q_slerp(clip[k0][b], clip[k1][b], f, qs);
+        if (smg && b >= 3) {   // the arms (15..24): the ENEMY's own local rotation T -> the turn from the clone's C: D = T * C^T
+            float T[9];
+            if (b <= 5) {   // a clavicle: against the pelvis, turned with the chest -> its local target under the (rebuilt) bone 14
+                float qc[4], Qc[9], A[9], Tm[9], P14[9];
+                sg_q_slerp(kSmgClav[k0][b - 3], kSmgClav[k1][b - 3], f, qc); q2m(qc, Qc);
+                mm3(Qc, Ycl, A); mm3(A, R1, Tm); rot3(bent[14], P14); mt3(Tm, P14, T);
+            } else q2m(qs, T);
+            float C[9];
+            for (int j = 0; j < 3; j++) {
+                float n = sqrtf(loc[b][j * 4] * loc[b][j * 4] + loc[b][j * 4 + 1] * loc[b][j * 4 + 1] + loc[b][j * 4 + 2] * loc[b][j * 4 + 2]);
+                if (n < 1e-6f) n = 1.0f;
+                for (int k = 0; k < 3; k++) C[j * 3 + k] = loc[b][j * 4 + k] / n;
+            }
+            float D[9];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) D[i * 3 + j] = T[i * 3] * C[j * 3] + T[i * 3 + 1] * C[j * 3 + 1] + T[i * 3 + 2] * C[j * 3 + 2];
+            const float *a = D, *bb = D + 3, *c = D + 6; float tr = a[0] + bb[1] + c[2], qx, qy, qz, qw;
+            if (tr > 0.0f) { float s = sqrtf(tr + 1.0f) * 2.0f; qw = 0.25f * s; qx = (c[1] - bb[2]) / s; qy = (a[2] - c[0]) / s; qz = (bb[0] - a[1]) / s; }
+            else if (a[0] > bb[1] && a[0] > c[2]) { float s = sqrtf(1.0f + a[0] - bb[1] - c[2]) * 2.0f; qw = (c[1] - bb[2]) / s; qx = 0.25f * s; qy = (a[1] + bb[0]) / s; qz = (a[2] + c[0]) / s; }
+            else if (bb[1] > c[2]) { float s = sqrtf(1.0f + bb[1] - a[0] - c[2]) * 2.0f; qw = (a[2] - c[0]) / s; qx = (a[1] + bb[0]) / s; qy = 0.25f * s; qz = (bb[2] + c[1]) / s; }
+            else { float s = sqrtf(1.0f + c[2] - a[0] - bb[1]) * 2.0f; qw = (bb[0] - a[1]) / s; qx = (a[2] + c[0]) / s; qy = (bb[2] + c[1]) / s; qz = 0.25f * s; }
+            float n = sqrtf(qx * qx + qy * qy + qz * qz + qw * qw); if (n < 1e-6f) n = 1.0f;
+            qs[0] = qx / n; qs[1] = qy / n; qs[2] = qz / n; qs[3] = qw / n;
+        }
+        sg_q_slerp(I, qs, w * win, q);
+        const float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+        const float Q[16] = {
+            1.0f - 2.0f * (qy * qy + qz * qz), 2.0f * (qx * qy - qz * qw), 2.0f * (qx * qz + qy * qw), 0.0f,
+            2.0f * (qx * qy + qz * qw), 1.0f - 2.0f * (qx * qx + qz * qz), 2.0f * (qy * qz - qx * qw), 0.0f,
+            2.0f * (qx * qz - qy * qw), 2.0f * (qy * qz + qx * qw), 1.0f - 2.0f * (qx * qx + qy * qy), 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f};
+        float tmp[16];
+        sg_mul(Q, loc[b], tmp); sg_mul(tmp, bent[kRlParent[b]], tmp);   // parents come first in kRlBone
+        float *B = bent[kRlBone[b]];
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) B[i * 4 + j] = tmp[i * 4 + j];
+    }
+}
 static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_yaw = 1000.0f)
 {
     if (rb < 0x80000000 || rb >= 0x84000000 || ix < 0x80000000 || ix >= 0x84000000 || nb <= 0 || nb > 64) return false;
@@ -7540,9 +8009,20 @@ static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim
     if (hold_env && !cap_env && maxb == 24) {
         uint32_t Wp = (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_p10_gdst + 0x278 + 0x28) : 0;
         int wtp = weapon_type(Wp);
-        bool handgun = wtp == 0 || wtp == 13 || wtp == 14;   // 14 = the mission-1 Glock (two-PC play 20261114: "the Glock doesn't align" - it took the rifle pose)
+        // a SHOTGUN by its pellets, not its number (owner two-PC play 20261129, mission 6: "the remington shotgun isn't
+        // aligned with the arms" - the Remington is weapon type 13 there, which the list below takes for the mission-1
+        // pistol, so it got the handgun pose). Weapon numbers change per mission; a round with more than one pellet is a
+        // shotgun in any of them -> the shotgun's native pose (T1, the enemies' shotgun grip in missions 0 and 4).
+        auto coop_weapon_pellets = [](uint32_t W) -> uint32_t {
+            uint32_t ctx = 0, st = 0, pel = 1;
+            if (W < 0x80000000 || W >= 0x84000000 || !coop_safe_copy(&ctx, W + 0xF4, 4) || ctx < 0x80000000 || ctx >= 0x84000000) return 1;
+            if (!coop_safe_copy(&st, ctx + 0xC, 4) || st < 0x80000000 || st >= 0x84000000 || !coop_safe_copy(&pel, st, 4) || pel < 1 || pel > 64) return 1;
+            return pel;
+        };
+        const bool shotgun = coop_weapon_pellets(Wp) > 1;
+        bool handgun = !shotgun && (wtp == 0 || wtp == 13 || wtp == 14);   // 14 = the mission-1 Glock (two-PC play 20261114: "the Glock doesn't align" - it took the rifle pose)
         const float (*want)[16] = handgun ? kHoldPosePistol : (wtp == 4 ? kHoldPoseRifle4 : kHoldPose);
-        if (wtp == 1) want = kHoldPoseT1; else if (wtp == 5) want = kHoldPoseT5; else if (wtp == 6) want = kHoldPoseT6;
+        if (shotgun || wtp == 1) want = kHoldPoseT1; else if (wtp == 5) want = kHoldPoseT5; else if (wtp == 6) want = kHoldPoseT6;
         else if (wtp == 3) want = kHoldPoseT3;
         static const void *cur_pose;
         if (cur_pose != (const void *)want) {
@@ -7561,18 +8041,56 @@ static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim
                 float b0 = 57.2957795f * atan2f(cap[24][0], cap[24][2]);
                 float d = 0.0f - b0, a = d * 0.0174532925f, c = cosf(a), sn = sinf(a), pz = cap[1][14];
                 const float Y[3] = {0.0f, 1.0f, 0.0f};
-                for (int bb = 0; bb <= 24; bb++) {
-                    float *m = cap[bb];
-                    if (bend_h(bb, want[bb][13]) <= 1.0f || fabsf(want[bb][12]) > 1.5f || fabsf(want[bb][14]) > 1.5f) continue;
-                    for (int r = 0; r < 3; r++) rot_about(m + 4 * r, Y, c, sn);
-                    float t[3] = {m[12], m[13], m[14] - pz};
-                    rot_about(t, Y, c, sn);
-                    m[12] = t[0]; m[13] = t[1]; m[14] = pz + t[2];
+                // DE-BLADE SPREAD (owner two-PC play 20261129 on -105, handgun: "the torso is twisted too much on the right
+                // side of the model when it's faced forward, the backpack too much on the left side"): the whole upper body
+                // (lower spine 8 and up) was turned in ONE block (-54 deg for the handgun) against hips that stay - the chest
+                // and the backpack ended 54 deg off the hips. Now staged up the spine, each stage about the vertical through
+                // its own joint (the joints stay together): lower spine 8 20 %, chest 11 40 %, neck 60 %, the arms and the
+                // head 100 % as one group about the neck (both hands stay on the gun, the gun still ends straight ahead; owner
+                // 20261129: the head points "where they aim" - in the native poses it looks along the gun).
+                // COOP_DEBLADE_SPREAD=<f8>,<f11>,<f14> sets the shares, =0 = the old single block.
+                static float fsp[3] = {-1.0f, 0.0f, 0.0f};
+                if (fsp[0] < 0.0f) {
+                    char e[64] = {0}; fsp[0] = 0.2f; fsp[1] = 0.4f; fsp[2] = 0.6f;
+                    if (GetEnvironmentVariableA("COOP_DEBLADE_SPREAD", e, sizeof e)) {
+                        if (e[0] == '0' && e[1] == 0) fsp[0] = fsp[1] = fsp[2] = 1.0f;
+                        else sscanf(e, "%f,%f,%f", &fsp[0], &fsp[1], &fsp[2]);
+                    }
                 }
-                logf("coop: hold pose: type %d pose de-bladed %.1f -> %.1f (upper body turned %.1f)", wtp, b0, 57.2957795f * atan2f(cap[24][0], cap[24][2]), d);
+                auto turn_set = [&](const int *set, int n, int pivot, float deg) {   // about the vertical through cap[pivot]
+                    float aa = deg * 0.0174532925f, cc2 = cosf(aa), ss2 = sinf(aa), px = cap[pivot][12], pzz = cap[pivot][14];
+                    for (int k = 0; k < n; k++) {
+                        float *m = cap[set[k]];
+                        for (int r = 0; r < 3; r++) rot_about(m + 4 * r, Y, cc2, ss2);
+                        float t[3] = {m[12] - px, m[13], m[14] - pzz};
+                        rot_about(t, Y, cc2, ss2);
+                        m[12] = px + t[0]; m[13] = t[1]; m[14] = pzz + t[2];
+                    }
+                };
+                if (fsp[0] >= 1.0f && fsp[1] >= 1.0f && fsp[2] >= 1.0f) {
+                    for (int bb = 0; bb <= 24; bb++) {
+                        float *m = cap[bb];
+                        if (bend_h(bb, want[bb][13]) <= 1.0f || fabsf(want[bb][12]) > 1.5f || fabsf(want[bb][14]) > 1.5f) continue;
+                        for (int r = 0; r < 3; r++) rot_about(m + 4 * r, Y, c, sn);
+                        float t[3] = {m[12], m[13], m[14] - pz};
+                        rot_about(t, Y, c, sn);
+                        m[12] = t[0]; m[13] = t[1]; m[14] = pz + t[2];
+                    }
+                } else {
+                    static const int s8[] = {8, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+                    static const int s11[] = {11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+                    static const int s14[] = {14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+                    static const int sarm[] = {15, 16, 17, 18, 19, 20, 21, 22, 23, 24};   // the head (15, 18) too: it looks where they aim
+                    turn_set(s8, 13, 8, d * fsp[0]);
+                    turn_set(s11, 12, 11, d * (fsp[1] - fsp[0]));
+                    turn_set(s14, 11, 14, d * (fsp[2] - fsp[1]));
+                    turn_set(sarm, 10, 14, d * (1.0f - fsp[2]));
+                }
+                logf("coop: hold pose: type %d pose de-bladed %.1f -> %.1f (upper body turned %.1f; spine shares %.2f / %.2f / %.2f, arms + head 1)",
+                     wtp, b0, 57.2957795f * atan2f(cap[24][0], cap[24][2]), d, fsp[0], fsp[1], fsp[2]);
             }
             g_hold_blade = 57.2957795f * atan2f(cap[24][0], cap[24][2]); g_hold_ok = 1;
-            logf("coop: hold pose = BUILT-IN %s pose for weapon type %d (gun yaw (model) %.1f)", handgun ? "HANDGUN" : ((wtp == 4 || wtp == 1 || wtp == 3 || wtp == 5 || wtp == 6) ? "native" : "rifle"), wtp, g_hold_blade);
+            logf("coop: hold pose = BUILT-IN %s pose for weapon type %d (gun yaw (model) %.1f)", shotgun ? "SHOTGUN (pellets)" : (handgun ? "HANDGUN" : ((wtp == 4 || wtp == 1 || wtp == 3 || wtp == 5 || wtp == 6) ? "native" : "rifle")), wtp, g_hold_blade);
         }
     }
     static float best[65][16]; static float best_score = -1e9f, best_gp, best_h, best_reach, best_yaw;
@@ -7810,7 +8328,13 @@ static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim
             }
             // a spine can only twist so far; past ~60 deg the legs turn in place
             // (coop_loco_body), so the twist stays small in play
-            float tcap = held ? 90.0f : 80.0f;
+            // owner (two-PC play 20261129 on -127): "the legs don't follow movement direction totally while strafing to the
+            // right". A sideways strafe asks 90 + the pose's blade (-20 for the shotgun / type 5 / SMG poses): 110 one way,
+            // over the old 90 cap, so the legs stopped ~25 deg short (the handgun, blade 0, 5 short). COOP_TWIST_CAP (held,
+            // default 115) with COOP_TWIST_ROOM (112) under it lets the legs take the whole move.
+            static float tcap_h = -1.0f;
+            if (tcap_h < 0.0f) { char e[16] = {0}; tcap_h = GetEnvironmentVariableA("COOP_TWIST_CAP", e, sizeof e) ? (float)atof(e) : 115.0f; }
+            float tcap = held ? tcap_h : 80.0f;
             if (yaw_twist > tcap) yaw_twist = tcap;
             if (yaw_twist < -tcap) yaw_twist = -tcap;
         }
@@ -7823,17 +8347,34 @@ static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim
     static float cls[65][16];          // heights for the classification (before any rotation)
     memcpy(cls, P, sz);
     if (yaw_twist != 0.0f) {
-        float a = yaw_twist * 0.0174532925f, c = cosf(a), s = sinf(a);
+        // TWIST SPREAD (owner two-PC play 20261129 on -104: "the self model torso seems to drag different vertex while
+        // strafing"): the whole twist (up to 90 deg on a strafe) turned every bone above 1.0 m (lower spine 8 and up) while
+        // the spine base (5, 0.90 m) and the hips stayed - the belly skin, shared by 5 and 8, was wrung by the full angle.
+        // On the 25-bone soldier rig it is now spread up the spine like the pitch bend: spine base 5 20 %, lower spine 8
+        // 50 %, chest 11 80 %, neck / head / arms (14-24) 100 % (the gun still ends on the aim). All turns share the same
+        // vertical axis, so each bone simply gets its share. COOP_TWIST_SPREAD=0 = the old single-step twist.
+        static int spread = -1;
+        if (spread < 0) { char e[8] = {0}; spread = !(GetEnvironmentVariableA("COOP_TWIST_SPREAD", e, sizeof e) && e[0] == '0'); }
+        const bool sp = spread && maxb == 24;
         const float Y[3] = {0.0f, 1.0f, 0.0f};
-        for (int j = 0; j < nu; j++) {
-            int b = ub[j];
-            const float *o = cls[b];
-            if (bend_h(b, o[13]) <= 1.0f || fabsf(o[12]) > 1.5f || fabsf(o[14]) > 1.5f) continue;
-            float *m = cc->bent[b];
+        auto twist_bone = [&](float *m, float frac) {
+            float a = yaw_twist * frac * 0.0174532925f, c = cosf(a), s = sinf(a);
             for (int r = 0; r < 3; r++) rot_about(m + 4 * r, Y, c, s);
             float t[3] = {m[12], m[13], m[14] - pz};
             rot_about(t, Y, c, s);
             m[12] = t[0]; m[13] = t[1]; m[14] = pz + t[2];
+        };
+        for (int j = 0; j < nu; j++) {
+            int b = ub[j];
+            const float *o = cls[b];
+            if (bend_h(b, o[13]) <= 1.0f || fabsf(o[12]) > 1.5f || fabsf(o[14]) > 1.5f) continue;
+            twist_bone(cc->bent[b], !sp ? 1.0f : (b == 8 ? 0.5f : (b == 11 ? 0.8f : (b == 5 ? 0.2f : 1.0f))));
+        }
+        if (sp) {   // the spine base (0.90 m) is below the upper-body line: its share here
+            bool used = false;
+            for (int j = 0; j < nu; j++) if (ub[j] == 5) used = true;
+            const float *o = cls[5];
+            if (used && !(bend_h(5, o[13]) > 1.0f) && fabsf(o[12]) <= 1.5f && fabsf(o[14]) <= 1.5f) twist_bone(cc->bent[5], 0.2f);
         }
     }
     if (aim_model_yaw < 999.0f) {
@@ -7874,6 +8415,24 @@ static bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim
     static int dry = -1;
     if (dry < 0) { char e[8] = {0}; dry = GetEnvironmentVariableA("COOP_BEND_DRY", e, sizeof e) && e[0] == '1'; if (dry) logf("coop: bend: DRY (measure only)"); }
     if (dry) { memcpy(cc->bent, cur, sz); return fresh; }   // bent == what the buffer holds -> next anim write re-saves
+    if (maxb == 24) coop_reload_apply(cc->bent);    // the partner reloads: the enemy reload motion on top of the aim
+    if (maxb == 24) coop_sg_fire_apply(cc->bent);   // the partner's shotgun: the shotgunner's fire motion on top of the aim
+    if (maxb == 24) {   // log: the final pose's facings (model space, 0 = +Z): hips (3-4), shoulders (19-20), the gun - every 2 s, 60 lines
+        static uint64_t fl_ms; static int fl_n;
+        uint64_t nowf = GetTickCount64();
+        if (fl_n < 60 && nowf - fl_ms >= 2000) {
+            fl_ms = nowf; fl_n++;
+            auto face = [&](int a, int b) { float dx = cc->bent[b][12] - cc->bent[a][12], dz = cc->bent[b][14] - cc->bent[a][14];
+                                            float y = 57.2957795f * atan2f(dx, dz) - 90.0f; while (y > 180.0f) y -= 360.0f; while (y < -180.0f) y += 360.0f; return y; };
+            (void)face;
+            // the spine / head bones share the pelvis's axes (row 0 across, row 1 up): row 0's yaw against the pelvis's = the turn
+            auto ry = [&](int k) { return 57.2957795f * atan2f(cc->bent[k][0], cc->bent[k][2]); };
+            auto rel = [&](float y) { while (y > 180.0f) y -= 360.0f; while (y < -180.0f) y += 360.0f; return y; };
+            float p0 = ry(1), gy = 57.2957795f * atan2f(cc->bent[24][0], cc->bent[24][2]);
+            logf("coop: torso: turned vs the pelvis - spine base %+.0f, lower spine %+.0f, chest %+.0f, neck %+.0f, head %+.0f | pelvis row0 %+.0f, gun %+.0f (model), head vs gun %+.0f",
+                 rel(ry(5) - p0), rel(ry(8) - p0), rel(ry(11) - p0), rel(ry(14) - p0), rel(ry(18) - p0), p0, gy, rel(ry(18) - gy));
+        }
+    }
     memcpy((void *)(uintptr_t)rb, cc->bent, sz);
     return fresh;
 }
@@ -7883,7 +8442,16 @@ static volatile float g_bend_p, g_bend_tw = 1000.0f;
 static volatile uint32_t g_clone_ix;   // the clone rig's bone index table (learned in the skin hook)
 static volatile int g_clone_nb;        // its used-bone count (25 for the soldier rig)
 static volatile float g_conv_pitch; static volatile bool g_conv_ok;   // crosshair-point aim (coop_converged_aim)
-static float coop_bend_pitch(void) { return g_cfg.aim_test_deg != 0.0f ? g_cfg.aim_test_deg : (g_conv_ok ? g_conv_pitch : g_aim_pitch_deg); }
+// owner two-PC play 20261129 on -108 (aim by look direction only): "the pitch is slightly low, making the pitch a bit higher
+// will be better" - the model's gun sits below the eye, so a barrel parallel to the look reads low. COOP_AIM_PITCH_UP=<deg>
+// (default 4) raises it (+ pitch = down).
+static float coop_aim_pitch_up(void)
+{
+    static float up = -1000.0f;
+    if (up < -999.0f) { char e[16] = {0}; up = GetEnvironmentVariableA("COOP_AIM_PITCH_UP", e, sizeof e) ? (float)atof(e) : 8.0f; }   // -109: 4 "still low"
+    return up;
+}
+static float coop_bend_pitch(void) { return g_cfg.aim_test_deg != 0.0f ? g_cfg.aim_test_deg : (g_conv_ok ? g_conv_pitch : g_aim_pitch_deg - coop_aim_pitch_up()); }
 static uint32_t coop_clone_anim_block(void)
 {
     uint32_t A = (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000)
@@ -7900,8 +8468,136 @@ static uint32_t coop_clone_anim_block(void)
 // run the original, then bend BOTH of the clone's double-buffered arrays ([blk+0x50],
 // [blk+0x54]) - the cache makes an unchanged buffer a no-op. Everything downstream
 // (attachments, skin upload) then sees the bent pose.
+// ARM SURVEY (owner 20261129: "add the upper body rig reload animation from the enemies ... and the shotgunner upper
+// body firing animation each time a player fires any type of shotgun"). Earlier clip hunts (NOTES "PARTNER MODEL
+// ANIMATIONS") found no reload or pump CLIP: soldiers duck to reload (7bfe8a91, a still pose) and no anim call follows a
+// shotgun shot. Before building, measure whether the soldiers' ARMS move at all: each frame after the bone pass, every
+// soldier's magazine ([W+0xF4]+0x18) is watched; a drop = a shot, a rise = a reload. For 1.5 s after the event the hand
+// bones (23, 24 of the 25-bone rig, model space) are compared with their place at the event; the summary is logged and
+// the first shotgun shots / reloads are saved to port\arm_survey.bin ({u32 tag, u32 body, u32 wtype, u32 frame,
+// 25 x 16 floats} per frame; tag 1 = shot, 2 = reload) for a possible replay on the partner's upper body. Log only;
+// OFF by default (the shotgun clip is recorded: clone_sgfire.inc); COOP_ARM_SURVEY=1 = on.
+struct ArmWin { uint32_t body, wtype, frames; int tag; uint64_t t0; float base[2][3], maxd[2]; int16_t last_clip; uint8_t on, saving; };
+static ArmWin g_arm[16];
+static void coop_arm_survey()
+{
+    static int on = -1; static FILE *af; static int saved_shot, saved_rel, nlog;
+    if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_ARM_SURVEY", e, sizeof e) && e[0] == '1'; }   // tests only
+    if (!on || !g_cfg.coop_role) return;
+    uint32_t s[16]; uint32_t ns = enemy_slots(s);
+    uint64_t now = GetTickCount64();
+    for (uint32_t i = 0; i < 16; i++) {
+        ArmWin &a = g_arm[i];
+        uint32_t b = i < ns ? s[i] : 0;
+        if (a.body != b) { memset(&a, 0, sizeof a); a.body = b; a.last_clip = -1; }
+        if (!b || b == g_p10_gdst || coop_is_self(b)) continue;
+        uint32_t W = 0, ctx = 0; int16_t clip = -1;
+        if (!coop_safe_copy(&W, b + 0x278 + 0x28, 4) || W < 0x80000000 || W >= 0x84000000) continue;
+        if (!coop_safe_copy(&ctx, W + 0xF4, 4) || ctx < 0x80000000 || ctx >= 0x84000000 || !coop_safe_copy(&clip, ctx + 0x18, 2)) continue;
+        uint32_t blk = coop_anim_blk(b), arr = 0;
+        float m[25][16];
+        bool have = blk && coop_safe_copy(&arr, blk + 0x50, 4) && arr >= 0x80000000 && arr < 0x84000000 && coop_safe_copy(m, arr, sizeof m);
+        if (have) for (int k = 0; k < 25 && have; k++) for (int q = 12; q < 15; q++) if (!(fabsf(m[k][q]) < 10.0f)) have = false;
+        int ev = 0;
+        if (a.last_clip >= 0 && clip >= 0 && clip != a.last_clip) ev = clip < a.last_clip ? 1 : 2;
+        a.last_clip = clip;
+        if (ev && have && !a.on) {
+            a.on = 1; a.tag = ev; a.t0 = now; a.frames = 0; a.wtype = (uint32_t)weapon_type(W); a.maxd[0] = a.maxd[1] = 0;
+            for (int h = 0; h < 2; h++) for (int q = 0; q < 3; q++) a.base[h][q] = m[23 + h][12 + q];
+            bool shotgun = a.wtype == 1 || a.wtype == 13;
+            a.saving = 0;
+            if ((ev == 1 && shotgun && saved_shot < 6) || (ev == 2 && saved_rel < 6)) {
+                if (!af) af = fopen("arm_survey.bin", "wb");
+                if (af) { a.saving = 1; if (ev == 1) saved_shot++; else saved_rel++; }
+            }
+        }
+        if (!a.on) continue;
+        if (have) {
+            for (int h = 0; h < 2; h++) {
+                float dx = m[23 + h][12] - a.base[h][0], dy = m[23 + h][13] - a.base[h][1], dz = m[23 + h][14] - a.base[h][2];
+                float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (d > a.maxd[h]) a.maxd[h] = d;
+            }
+            if (a.saving && af) { uint32_t hd[4] = {(uint32_t)a.tag, b, a.wtype, a.frames}; fwrite(hd, 4, 4, af); fwrite(m, 64, 25, af); fflush(af); }
+            a.frames++;
+        }
+        if (now - a.t0 >= 1500) {
+            a.on = 0;
+            if (nlog++ < 300)
+                logf("coop: arm survey: soldier %08x weapon type %u %s: hands moved up to %.0f / %.0f cm in 1.5 s (%u frames%s)",
+                     b, a.wtype, a.tag == 1 ? "SHOT" : "RELOAD", a.maxd[0] * 100.0f, a.maxd[1] * 100.0f, a.frames, a.saving ? ", saved" : "");
+        }
+    }
+}
+// RELOAD SURVEY (owner 20261129: "the enemy do reload when crouched but you recorded no arm animation, perhaps we should
+// just take the upper body animation and work from there"). The arm survey started its 1.5 s window when the magazine
+// count ROSE - but the magazine refills at the END of the reload animation, so the window began after the arms had moved.
+// Now each soldier keeps a rolling buffer of its last 3.2 s of bones (30 a second, the 25-bone rig, model space); when its
+// magazine refills, the 3.2 s before and 0.6 s after are written to reload_survey.bin (first 8 reloads): per frame
+// {u32 tag 'RLD1', u32 body, u32 wtype, i32 ms from the refill, 25 x 16 floats}. Log only; COOP_RELOAD_SURVEY=1 = on.
+struct RlRing { uint32_t body, W; int16_t last_clip; uint8_t armed; uint32_t head, n; uint64_t last_ms, refill_ms; uint32_t wtype; float fr[135][25][16]; int32_t ms[135]; };
+static RlRing *g_rl;
+static void coop_reload_survey()
+{
+    static int on = -1; static FILE *f; static int saved, nlog;
+    if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_RELOAD_SURVEY", e, sizeof e) && e[0] == '1'; }
+    static int smax = -1; if (smax < 0) { char e[8] = {0}; smax = GetEnvironmentVariableA("COOP_RELOAD_SURVEY_MAX", e, sizeof e) ? atoi(e) : 8; }
+    if (!on || !g_cfg.coop_role || saved >= smax) return;
+    if (!g_rl) { g_rl = (RlRing *)calloc(16, sizeof(RlRing)); if (!g_rl) { on = 0; return; } for (int i = 0; i < 16; i++) g_rl[i].last_clip = -1; }
+    uint32_t s[16]; uint32_t ns = enemy_slots(s);
+    uint64_t now = GetTickCount64();
+    for (uint32_t i = 0; i < 16; i++) {
+        RlRing &r = g_rl[i];
+        uint32_t b = i < ns ? s[i] : 0;
+        if (r.body != b) { r.body = b; r.last_clip = -1; r.armed = 0; r.head = 0; r.n = 0; r.last_ms = 0; }
+        if (!b || b == g_p10_gdst || coop_is_self(b)) continue;
+        uint32_t W = 0, ctx = 0; int16_t clip = -1;
+        if (!coop_safe_copy(&W, b + 0x278 + 0x28, 4) || W < 0x80000000 || W >= 0x84000000) continue;
+        if (!coop_safe_copy(&ctx, W + 0xF4, 4) || ctx < 0x80000000 || ctx >= 0x84000000 || !coop_safe_copy(&clip, ctx + 0x18, 2)) continue;
+        // owner on -123: a gun CHANGE also raised the count (the new gun's magazine) - only the same gun's refill is a reload
+        bool refill = r.last_clip >= 0 && clip > r.last_clip && W == r.W;
+        r.last_clip = clip; r.W = W;
+        if (refill && !r.armed && r.n >= 30) { r.armed = 1; r.refill_ms = now; r.wtype = (uint32_t)weapon_type(W); }
+        if (now - r.last_ms < 33) continue;   // 30 a second
+        uint32_t blk = coop_anim_blk(b), arr = 0;
+        if (!blk || !coop_safe_copy(&arr, blk + 0x50, 4) || arr < 0x80000000 || arr >= 0x84000000) continue;
+        if (!coop_safe_copy(r.fr[r.head], arr, sizeof r.fr[0])) continue;
+        r.ms[r.head] = (int32_t)(now & 0x7FFFFFFF);
+        r.head = (r.head + 1) % 135; if (r.n < 135) r.n++;
+        r.last_ms = now;
+        static int post = -1; if (post < 0) { char e[12] = {0}; post = GetEnvironmentVariableA("COOP_RELOAD_SURVEY_POST", e, sizeof e) ? atoi(e) : 600; }
+        if (r.armed && now - r.refill_ms >= (uint64_t)post) {   // COOP_RELOAD_SURVEY_POST (0.6 s) after the refill: write the whole ring
+            if (!f) f = fopen("reload_survey.bin", "wb");
+            if (f) {
+                uint32_t start = (r.head + 135 - r.n) % 135;
+                for (uint32_t k = 0; k < r.n; k++) {
+                    uint32_t q = (start + k) % 135;
+                    uint32_t hd[4] = {0x31444C52u, b, r.wtype, (uint32_t)(r.ms[q] - (int32_t)(r.refill_ms & 0x7FFFFFFF))};
+                    fwrite(hd, 4, 4, f); fwrite(r.fr[q], 64, 25, f);
+                }
+                fflush(f);
+                saved++;
+                // quick measure: the hands (23, 24) against the neck (14), most movement in the window
+                float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+                for (uint32_t k = 0; k < r.n; k++) {
+                    uint32_t q = (start + k) % 135;
+                    for (int h = 0; h < 2; h++) {
+                        float dx = r.fr[q][23 + h][12] - r.fr[q][14][12], dy = r.fr[q][23 + h][13] - r.fr[q][14][13], dz = r.fr[q][23 + h][14] - r.fr[q][14][14];
+                        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                        if (d < lo[h]) lo[h] = d; if (d > hi[h]) hi[h] = d;
+                    }
+                }
+                if (nlog++ < 20) logf("coop: reload survey: soldier %08x weapon type %u - %u frames saved (%.1f s before the refill); hands to the neck vary %.0f / %.0f cm, pelvis height %.2f m",
+                                      b, r.wtype, r.n, (float)(r.n - 18) / 30.0f, (hi[0] - lo[0]) * 100.0f, (hi[1] - lo[1]) * 100.0f, r.fr[(r.head + 134) % 135][1][13]);
+            }
+            r.armed = 0;
+        }
+    }
+}
 extern "C" void coop_after_bonepass(void)
 {
+    coop_reload_survey();
+    coop_arm_survey();
     // --rec4-test (drawn-gun hunt): recprobe showed the gun is a separate RIGID object
     // (the body floated, the gun stayed). rec4 (A+0x40; hand height, yawed 90 deg) is the
     // candidate gun frame: lift its WORLD translation (+0x70..+0x78) by 0.5 m right after
@@ -8356,6 +9052,689 @@ static void coop_hr_hit(int k, uint32_t attacker, uint32_t pobj)
         if (r.shooter == attacker && GetTickCount64() - r.ms < 300 && hl[k & 1]++ < 150)
             logf("coop: hitbox: %s hit by %08x - its ray passed %.2f m from the axis at %.2f m height", k ? "JOINER clone" : "HOST", attacker, r.horiz, r.height); }
 }
+// PARTNER GUN SOUND (owner two-PC play 20261129, mission 6: "the remington doesn't play sound on the self model";
+// "perhaps use the glock sound that plays on the player's first-person firing and do the same for the remington").
+// Each gun's sound block (def [W+0xE8] -> [+0x10]) holds two sound pairs: +0x8 / +0xC = the ENEMY (third-person) shot
+// (FUN_001db860, the enemies' fire code; loaded with the level's enemy weapon bank, i.e. only for guns an enemy of the
+// level carries) and +0x10 / +0x14 = the PLAYER's first-person shot (FUN_001dbd50's player branch; loaded with the gun
+// bank of the gun the LOCAL player holds). The partner's model fires through the enemy code: the Remington in mission 6
+// (and the Glock in mission 1) has neither loaded on the watching PC -> silent. -108 played the first-person pair
+// blindly (log fed6dbbf 9731828c every round, nothing heard: not loaded). Now each pair is looked up first the way
+// FUN_00169960 does (sound system ESI = [0x2D1990] + 0x65690, bank list [+0x3450]: dictionaries +0x8 / +0xC, thiscall
+// FUN_00017fc0(lo, hi), RET 8) and the first LOADED sound plays: (1) the gun's enemy sound - the game plays it itself,
+// nothing added; (2) its first-person sound (both carry the same gun); (3) the enemy sound of another gun of this level
+// (an enemy-carried shotgun first, else any enemy gun) - a partner's shot is never silent. Played with FUN_00169960(lo,
+// hi, emitter = the weapon's owner, 1 = at the emitter, 5), stdcall RET 0x14. COOP_PARTNER_FPSOUND=0 = off.
+volatile uint32_t g_fps_fn, g_fps_lo, g_fps_hi, g_fps_obj, g_fps_esi;
+__declspec(naked) void coop_thunk_fpsound()
+{
+    __asm {
+        pushad
+        mov esi, dword ptr [g_fps_esi]
+        push 0                              // sound class 0 like the enemies' shot (FUN_001db860); -110 used the player's 5: queued, never heard
+        push 1
+        push dword ptr [g_fps_obj]
+        push dword ptr [g_fps_hi]
+        push dword ptr [g_fps_lo]
+        call dword ptr [g_fps_fn]           // RET 0x14
+        popad
+        ret
+    }
+}
+volatile uint32_t g_slk_fn, g_slk_dict, g_slk_lo, g_slk_hi, g_slk_ret;
+__declspec(naked) void coop_thunk_soundlookup()
+{
+    __asm {
+        pushad
+        mov ecx, dword ptr [g_slk_dict]
+        push dword ptr [g_slk_hi]
+        push dword ptr [g_slk_lo]
+        call dword ptr [g_slk_fn]           // thiscall, RET 8
+        mov dword ptr [g_slk_ret], eax
+        popad
+        ret
+    }
+}
+// is this sound loaded on this PC? (both of FUN_00169960's dictionaries)
+static bool coop_sound_loaded(uint32_t sys, uint32_t lo, uint32_t hi)
+{
+    if (!lo && !hi) return false;
+    uint32_t bl = 0;
+    if (!coop_safe_copy(&bl, sys + 0x3450, 4) || bl < 0x80000000 || bl >= 0x84000000) return false;
+    if (!g_slk_fn) g_slk_fn = xbe_va(0x00017FC0);
+    for (int k = 0; k < 2; k++) {
+        uint32_t dict = 0;
+        if (!coop_safe_copy(&dict, bl + (k ? 0xC : 0x8), 4) || dict < 0x80000000 || dict >= 0x84000000) continue;
+        g_slk_dict = dict; g_slk_lo = lo; g_slk_hi = hi; g_slk_ret = 0;
+        coop_thunk_soundlookup();
+        if (g_slk_ret) return true;
+    }
+    return false;
+}
+static bool coop_gun_sounds(uint32_t W, uint32_t out[4])   // {enemy lo, hi, first-person lo, hi}
+{
+    uint32_t def = 0, d10 = 0;
+    if (W < 0x80000000 || W >= 0x84000000 || !coop_safe_copy(&def, W + 0xE8, 4) || def < 0x80000000 || def >= 0x84000000) return false;
+    if (!coop_safe_copy(&d10, def + 0x10, 4) || d10 < 0x80000000 || d10 >= 0x84000000) return false;
+    return coop_safe_copy(out, d10 + 0x8, 16);
+}
+static uint32_t enemy_slots(uint32_t out[16]);
+// SOUND RECORD DUMP (diagnostics, COOP_SND_DUMP=1): the records behind some sound ids (the lookup FUN_00169960 makes) and
+// what their pointers lead to - to see how a record names its audio in the level's AIWpns.awd (entries "Shtg0", ...).
+static void coop_snd_dump(uint32_t sys)
+{
+    static int on = -1, done;
+    if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_SND_DUMP", e, sizeof e) && e[0] == '1'; }
+    if (!on || done) return;
+    done = 1;
+    static const struct { uint32_t lo, hi; const char *n; } ids[] = {
+        {0xCFB00000, 0x97312924, "Remington enemy"}, {0xFED6DBBF, 0x9731828C, "Remington 1st-person"},
+        {0x52742000, 0x97312913, "rifle (types 2 / 4) enemy"}, {0x6EACB000, 0x9731291A, "M60 enemy"},
+        {0xEC38B000, 0x97312924, "type 8 enemy"}, {0xFDD3B000, 0x68C077EB, "wave Shtg0 as a sound id"},
+        {0x5346B000, 0x68C077EC, "wave 5346b000 68c077ec as a sound id"}, {0x052F8000, 0x94615046, "wave Snpr0 as a sound id"}};
+    auto hexdump = [](const char *tag, uint32_t a, int n) {
+        uint32_t v[32]; if (n > 32) n = 32;
+        if (!coop_safe_copy(v, a, n * 4)) { logf("coop: snd dump: %s %08x unreadable", tag, a); return; }
+        char line[512]; int o = 0;
+        for (int i = 0; i < n && o < 480; i++) o += snprintf(line + o, sizeof line - o, "%08x ", v[i]);
+        char asc[132]; int k = 0; const uint8_t *b = (const uint8_t *)v;
+        for (int i = 0; i < n * 4 && k < 128; i++) asc[k++] = (b[i] >= 32 && b[i] < 127) ? (char)b[i] : '.';
+        asc[k] = 0;
+        logf("coop: snd dump: %s @%08x: %s| %s", tag, a, line, asc);
+    };
+    {   // the variant table [bank list +0x20], rows of 0x48 (the records' variant numbers index it)
+        uint32_t bl = 0, tb = 0;
+        if (coop_safe_copy(&bl, sys + 0x3450, 4)) {
+            hexdump("bank list", bl, 16);
+            if (coop_safe_copy(&tb, bl + 0x20, 4)) {
+                static const uint16_t rows[] = {0x16a, 0x16b, 0x16e, 0x16f, 0x170, 0x174, 0x17b, 0x187};
+                for (uint16_t r : rows) { char tag[48]; snprintf(tag, sizeof tag, "variant row %03x", r); hexdump(tag, tb + r * 0x48, 18); }
+            }
+        }
+    }
+    {   // the wave table (32-byte rows {wave ptr, 0, 0x0028C518, 0, hash lo, hi, 0, 0}) around Shtg0's row 801f70b8 (run sd2):
+        // find its start and length, then show the rows the records' variant numbers name
+        uint32_t probe = 0;
+        static uint8_t wb[0x10000];
+        for (uint32_t a = 0x80100000u; a < 0x80400000u && !probe; a += 0x10000) {   // a row whose wave entry is named Shtg0
+            if (!coop_safe_copy(wb, a, 0x10000)) continue;
+            for (int i = 0; i + 32 <= 0x10000; i += 4) {
+                uint32_t r[8]; memcpy(r, wb + i, 32);
+                if (r[2] != 0x0028C518 || r[0] < 0x80000000 || r[0] >= 0x84000000) continue;
+                char nm[8] = {0}; coop_safe_copy(nm, r[0] - 8, 6);
+                if (!memcmp(nm, "Shtg0", 6)) { probe = a + i; break; }
+            }
+        }
+        if (!probe) logf("coop: snd dump: wave table: no row for Shtg0");
+        else {
+            uint32_t base = probe, r[8];
+            while (coop_safe_copy(r, base - 32, 32) && r[2] == 0x0028C518) base -= 32;
+            uint32_t n = 0;
+            while (coop_safe_copy(r, base + n * 32, 32) && r[2] == 0x0028C518 && n < 4096) n++;
+            logf("coop: snd dump: wave table at %08x, %u rows, Shtg0 = row %03x", base, n, (probe - base) / 32);
+            static const uint16_t rows[] = {0x16a, 0x16b, 0x16e, 0x16f, 0x170, 0x174, 0x17b, 0x187};
+            for (uint16_t q : rows) {
+                if (!coop_safe_copy(r, base + q * 32, 32)) continue;
+                char nm[12] = {0}; if (r[0] >= 0x80000000 && r[0] < 0x84000000) coop_safe_copy(nm, r[0] - 8, 10);
+                for (char &c : nm) if (c && (c < 32 || c > 126)) c = '.';
+                logf("coop: snd dump: wave row %03x: ptr %08x hash %08x %08x name '%s'", q, r[0], r[4], r[5], nm);
+            }
+        }
+    }
+    {   // the variant DESCRIPTORS: FUN_0016fdc0 (CX = variant number): table [[EAX + 0x86830] + 0x10], 0x34 B each, +0 = 1 (sample)
+        // / 2 (stream). EAX = the sound base [0x2D1990] (sys = it + 0x65690) - try both
+        uint32_t base0 = *(volatile uint32_t *)(uintptr_t)0x2D1990;
+        static const uint32_t bases[2] = {0, 0x65690};
+        for (int bi = 0; bi < 2; bi++) {
+            uint32_t P = 0, T = 0;
+            if (!coop_safe_copy(&P, base0 + bases[bi] + 0x86830, 4) || P < 0x80000000 || P >= 0x84000000) { logf("coop: snd dump: descr base +%x: no table (%08x)", bases[bi], P); continue; }
+            if (!coop_safe_copy(&T, P + 0x10, 4) || T < 0x80000000 || T >= 0x84000000) { logf("coop: snd dump: descr base +%x: P %08x, no +0x10 (%08x)", bases[bi], P, T); continue; }
+            logf("coop: snd dump: descr base +%x: P %08x table %08x", bases[bi], P, T);
+            hexdump("  P", P, 16);
+            static const uint16_t vs[] = {0x16a, 0x16b, 0x16e, 0x16f, 0x170, 0x174, 0x17b, 0x183, 0x187, 0x0d};
+            for (uint16_t v : vs) { char tag[40]; snprintf(tag, sizeof tag, "  descr %03x", v); hexdump(tag, T + v * 0x34, 13); }
+            uint32_t S = 0; coop_safe_copy(&S, P + 0x28, 4);   // the sample table? (388 entries of 0xE0 up to [P+0x2C])
+            static const uint16_t ss[] = {0x000, 0x00d, 0x161, 0x162, 0x165, 0x166, 0x167, 0x16b};
+            for (uint16_t q : ss) { char tag[40]; snprintf(tag, sizeof tag, "  sample %03x", q); hexdump(tag, S + q * 0xE0, 28); }
+            for (uint16_t q : ss) {   // the sample's wave list (+0x60 ptr, +0x64 count): dump it, and look each dword pair up in the wave table
+                uint32_t L = 0, n = 0; coop_safe_copy(&L, S + q * 0xE0 + 0x60, 4); coop_safe_copy(&n, S + q * 0xE0 + 0x64, 4);
+                if (L < 0x80000000 || L >= 0x84000000 || n > 16) continue;
+                char tag[48]; snprintf(tag, sizeof tag, "  sample %03x list (%u)", q, n); hexdump(tag, L, 24);
+                uint32_t w[24] = {0}; coop_safe_copy(w, L, sizeof w);
+                for (int k = 0; k + 1 < 24; k++) {
+                    uint32_t r[8];
+                    for (int row = 0; row < 127; row++) {
+                        if (!coop_safe_copy(r, 0x801F6F18u + row * 32, 32) || r[2] != 0x0028C518) break;
+                        if (r[4] == w[k] && r[5] == w[k + 1]) { char nm[10] = {0}; coop_safe_copy(nm, r[0] - 8, 8); logf("coop: snd dump:     list dword %d = wave row %02x '%s'", k, row, nm); }
+                    }
+                }
+            }
+        }
+    }
+    {   // who points at the bank entries' AUDIO DATA (entry +0x10: Shtg0 80539580, Distant0 80539180, MCHNGNS0 8057e480)?
+        static uint8_t db[0x10000];
+        uint32_t datas[3] = {0, 0, 0}; static const char *dn[3] = {"Shtg0", "Distant0", "MCHNGNS0"};
+        {   // read them from the bank entries (the names were found at 80325bc0 / 80325b48 / 80326334 in sd2: entry = name - 0x30)
+            static const uint32_t names_at[3] = {0x80325BC0u, 0x80325B48u, 0x80326334u};
+            for (int k = 0; k < 3; k++) { char nm[10] = {0}; coop_safe_copy(nm, names_at[k], 9); if (!strcmp(nm, dn[k])) coop_safe_copy(&datas[k], names_at[k] - 0x30 + 0x10, 4); }
+        }
+        int hits = 0;
+        for (uint32_t a = 0x80000000u; a < 0x84000000u && hits < 30; a += 0x10000) {
+            if (!coop_safe_copy(db, a, 0x10000)) continue;
+            for (int i = 0; i + 4 <= 0x10000 && hits < 30; i += 4) {
+                uint32_t v; memcpy(&v, db + i, 4);
+                for (int k = 0; k < 3; k++) if (datas[k] && v == datas[k] && !(a + i >= 0x80325000u && a + i < 0x80327000u)) {
+                    hits++;
+                    logf("coop: snd dump: audio of %s (%08x) referenced at %08x", dn[k], v, a + i);
+                    hexdump("    around", a + i - 0x20, 20);
+                }
+            }
+        }
+        logf("coop: snd dump: audio refs done (%s %08x, %s %08x, %s %08x)", dn[0], datas[0], dn[1], datas[1], dn[2], datas[2]);
+    }
+    {   // the VARIANT table (named entries 0x180 apart around 82003b00 "Enemy0_Mid": name, then wave hash pairs): walk it
+        auto wave_loaded = [&](uint32_t lo, uint32_t hi) -> int {   // in this level's wave table (801f6f18, 127 rows of 32)
+            uint32_t r[8];
+            for (int q = 0; q < 160; q++) { if (!coop_safe_copy(r, 0x801F6F18u + q * 32, 32) || r[2] != 0x0028C518) break; if (r[4] == lo && r[5] == hi) return q; }
+            return -1;
+        };
+        uint32_t base = 0x82003B00u; uint8_t nm[24];
+        while (coop_safe_copy(nm, base - 0x180, 24) && nm[0] >= 'A' && nm[0] <= 'z') base -= 0x180;
+        int idx = 0;
+        for (uint32_t e = base; idx < 420; e += 0x180, idx++) {
+            uint32_t v[24]; if (!coop_safe_copy(v, e, sizeof v)) break;
+            char name[25]; memcpy(name, v, 24); name[24] = 0;
+            if (!(name[0] >= 'A' && name[0] <= 'z')) { logf("coop: snd dump: variant table at %08x ends at entry %d (%08x)", base, idx, e); break; }
+            char hl[300]; int o = 0;
+            for (int k = 6; k + 1 < 24 && o < 280; k += 2) {
+                if (!v[k] && !v[k + 1]) continue;
+                if ((v[k + 1] & 0xFF000000u) == 0 || v[k + 1] == 0x3F800000u) break;
+                int wr = wave_loaded(v[k], v[k + 1]);
+                o += snprintf(hl + o, sizeof hl - o, " %08x:%08x%s", v[k], v[k + 1], wr >= 0 ? "(loaded)" : "");
+            }
+            hl[o] = 0;
+            if (idx < 8 || (idx >= 0x150 && idx <= 0x190) || strstr(hl, "loaded")) logf("coop: snd dump: variant %03x '%s'%s", idx, name, hl);
+        }
+    }
+    {   // who holds the wave hashes? (Shtg0 fdd3b000 68c077eb, Snpr0 052f8000 94615046 - from the wave table) in the sound area
+        uint32_t bl = 0; coop_safe_copy(&bl, sys + 0x3450, 4);
+        static const uint32_t his[] = {0x68C077EB, 0x94615046, 0x68B86E89};
+        static uint8_t sb[0x10000];
+        int hits = 0;
+        uint32_t lo_a = 0x80000000u, hi_a = 0x84000000u;   // all of it (the first pass, around the bank list, found nothing)
+        for (uint32_t a = lo_a; a < hi_a && hits < 24; a += 0x10000) {
+            if (!coop_safe_copy(sb, a, 0x10000)) continue;
+            for (int i = 4; i + 4 <= 0x10000 && hits < 24; i += 4) {
+                uint32_t v; memcpy(&v, sb + i, 4);
+                for (uint32_t h : his) if (v == h) {
+                    uint32_t lo; memcpy(&lo, sb + i - 4, 4);
+                    if (a + i - 4 >= 0x801F6F18u && a + i - 4 < 0x801F6F18u + 127 * 32) continue;   // the wave table itself
+                    hits++;
+                    logf("coop: snd dump: wave hash %08x %08x at %08x", lo, v, a + i - 4);
+                    hexdump("    around", a + i - 4 - 0x18, 16);
+                }
+            }
+        }
+    }
+    {   // where do the level bank's entries sit, and who points at them? (64 MB scan, once)
+        static const char *names[] = {"Shtg0", "Distant0", "MCHNGNS0", "E_Hvy_S0", "Snpr0"};
+        static uint8_t buf[0x10000 + 16];
+        uint32_t found[5] = {0, 0, 0, 0, 0};
+        for (uint32_t a = 0x80000000u; a < 0x84000000u; a += 0x10000) {
+            if (!coop_safe_copy(buf, a, 0x10000 + 16)) continue;
+            for (int i = 0; i < 0x10000; i++) for (int k = 0; k < 5; k++) {
+                if (found[k]) continue;
+                size_t L = strlen(names[k]);
+                if (buf[i] == (uint8_t)names[k][0] && !memcmp(buf + i, names[k], L + 1)) found[k] = a + i;
+            }
+        }
+        for (int k = 0; k < 5; k++) {
+            if (!found[k]) { logf("coop: snd dump: bank entry %s not in memory", names[k]); continue; }
+            uint32_t ent = found[k] - 0x30;   // the .awd entry starts 0x30 before its name
+            logf("coop: snd dump: bank entry %s name at %08x (entry %08x)", names[k], found[k], ent);
+            hexdump("  entry", ent, 30);
+            int refs = 0;
+            for (uint32_t a = 0x80000000u; a < 0x84000000u && refs < 6; a += 0x10000) {
+                if (!coop_safe_copy(buf, a, 0x10000)) continue;
+                for (int i = 0; i + 4 <= 0x10000 && refs < 6; i += 4) {
+                    uint32_t v; memcpy(&v, buf + i, 4);
+                    if (v == ent || v == found[k] || v == ent + 0x30 - 0x30 + 0x38) {
+                        refs++;
+                        logf("coop: snd dump:   %s referenced at %08x (value %08x)", names[k], a + i, v);
+                        hexdump("    around", a + i - 0x20, 20);
+                    }
+                }
+            }
+        }
+    }
+    for (auto &d : ids) {
+        if (!coop_sound_loaded(sys, d.lo, d.hi)) { logf("coop: snd dump: %s %08x %08x - no record", d.n, d.lo, d.hi); continue; }
+        uint32_t rec = g_slk_ret, r[24] = {0};
+        hexdump(d.n, rec, 24);
+        if (!coop_safe_copy(r, rec, sizeof r)) continue;
+        for (int i = 0; i < 24; i++) if (r[i] >= 0x80000000 && r[i] < 0x84000000) {
+            char tag[96]; snprintf(tag, sizeof tag, "%s +%02x ->", d.n, i * 4);
+            hexdump(tag, r[i], 16);
+        }
+    }
+}
+static void coop_partner_fp_sound(uint32_t W, uint32_t owner, uint64_t now)
+{
+    static int mode = -1;
+    // OFF by default (20261129, the sound RE): FUN_00169960 and the def's "+0x8 / +0xC" pair are the MUZZLE EFFECT (records
+    // MZ_A_*: flash, smoke), not the shot sound - repointing them took the M60's muzzle flash away (owner on -115).
+    if (mode < 0) { char e[8] = {0}; mode = GetEnvironmentVariableA("COOP_PARTNER_FPSOUND", e, sizeof e) ? atoi(e) : 0; }
+    if (!mode) return;
+    {   // -116 (owner two-PC play 20261129 on -115: "the M60 doesn't use its muzzle flash and sound anymore - the recent sound
+        // fix affects other weapons"): the M60 (mission 6 type 10, no enemy carries it) had its enemy sound repointed too,
+        // although it sounded before. Only SHOTGUNS (a round of more than one pellet - the Remington) are touched now.
+        uint32_t ctx = 0, st = 0, pel = 1;
+        if (coop_safe_copy(&ctx, W + 0xF4, 4) && ctx >= 0x80000000 && ctx < 0x84000000 && coop_safe_copy(&st, ctx + 0xC, 4) &&
+            st >= 0x80000000 && st < 0x84000000) coop_safe_copy(&pel, st, 4);
+        if (!(pel > 1 && pel <= 64)) return;
+    }
+    static uint64_t last;
+    if (last && now - last < 40) return;   // the other pellets of the same round
+    last = now;
+    uint32_t sys = *(volatile uint32_t *)(uintptr_t)0x2D1990;
+    if (sys < 0x80000000 || sys >= 0x84000000) return;
+    sys += 0x65690;
+    coop_snd_dump(sys);
+    uint8_t sil = 0;
+    coop_safe_copy(&sil, W + 0x108, 1);
+    uint32_t snd[4] = {0, 0, 0, 0};
+    if (!coop_gun_sounds(W, snd)) return;
+    if (sil && mode != 3) return;   // silenced: the enemies' fire code plays the generic silenced shot (6FFEB760 97319935) for any gun (=3: tests, ignore it)
+    int wt = weapon_type(W);
+    uint32_t lo = 0, hi = 0; const char *what = nullptr;
+    // owner two-PC play 20261129 on -109: still silent, and no line logged - (1) found the Remington's enemy sound loaded.
+    // The enemies' sound routine FUN_001db860 (and the player branch of FUN_001dbd50) leave ONE gun out: def hash
+    // B8230000 54461524 never plays its shot sound there. For that gun the enemy sound is played here.
+    uint32_t defh[2] = {0, 0}, defp = 0;
+    if (coop_safe_copy(&defp, W + 0xE8, 4) && defp >= 0x80000000 && defp < 0x84000000) coop_safe_copy(defh, defp, 8);
+    const bool npc_mute = defh[0] == 0xB8230000u && defh[1] == 0x54461524u;
+    // -110 (owner on -109: still silent; the lookup called the Remington's enemy sound "loaded" - a name the game knows is not
+    // a sound it can play). Decided by what is certain to sound instead: (1) an enemy of this level holds this gun ->
+    // the game plays it; (2) OUR player holds the same gun -> its first-person sound is in memory on this PC; (3) else the
+    // enemy sound of a gun the enemies here carry (a shotgun first) - those are fired all the time, so they are loaded.
+    uint32_t ctrl = g_coop_last_ctrl, me = 0, myW = 0, mydef = 0;
+    if (ctrl >= 0x10000 && ctrl < 0x84000000) coop_safe_copy(&me, ctrl + 0x8C, 4);
+    if (me >= 0x80000000 && me < 0x84000000 && coop_safe_copy(&myW, me + 0x278 + 0x28, 4) && myW >= 0x80000000 && myW < 0x84000000) coop_safe_copy(&mydef, myW + 0xE8, 4);
+    const bool same_gun = mydef && mydef == defp;
+    static uint32_t key, flo, fhi; static bool fsg; static uint64_t scan_ms, seen;
+    if (key != owner) { key = owner; flo = fhi = 0; fsg = false; scan_ms = 0; seen = 0; }
+    if (now - scan_ms > 2000) {
+        scan_ms = now;
+        uint32_t sl[16]; uint32_t n = enemy_slots(sl);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t bb = sl[i], Wb = 0, sb[4];
+            if (!bb || bb == owner || coop_is_self(bb) || !coop_safe_copy(&Wb, bb + 0x278 + 0x28, 4) || !coop_gun_sounds(Wb, sb)) continue;
+            int t = weapon_type(Wb);
+            if (t >= 0 && t < 64) seen |= 1ull << t;
+            // -114 (owner on -113: still silent): the first candidate in mission 6 was weapon type 2 = def B8230000 54461524,
+            // the ONE gun whose enemy shot sound the game never plays (FUN_001db860 skips it) - the Remington got pointed at
+            // a sound nobody plays. That gun never lends its sound.
+            uint32_t dpb = 0, dh[2] = {0, 0};
+            if (coop_safe_copy(&dpb, Wb + 0xE8, 4) && dpb >= 0x80000000 && dpb < 0x84000000) coop_safe_copy(dh, dpb, 8);
+            if (dh[0] == 0xB8230000u && dh[1] == 0x54461524u) continue;
+            uint32_t ctx = 0, st = 0, pel = 1;
+            if (coop_safe_copy(&ctx, Wb + 0xF4, 4) && ctx >= 0x80000000 && ctx < 0x84000000 && coop_safe_copy(&st, ctx + 0xC, 4) &&
+                st >= 0x80000000 && st < 0x84000000) coop_safe_copy(&pel, st, 4);
+            bool sg = pel > 1 && pel <= 64;
+            if ((sb[0] || sb[1]) && (!flo || (sg && !fsg))) {
+                if (flo != sb[0] || fhi != sb[1]) { static uint32_t cl; if (cl++ < 8) logf("coop: partner gun sound: lending candidate - an enemy's weapon type %d (def %08x %08x%s), enemy shot sound %08x %08x", t, dh[0], dh[1], sg ? ", a shotgun" : "", sb[0], sb[1]); }
+                flo = sb[0]; fhi = sb[1]; fsg = sg;
+            }
+        }
+    }
+    {   static uint32_t dl; static int dl_wt = -1000;
+        if (dl < 16 && wt != dl_wt) { dl++; dl_wt = wt;
+            logf("coop: partner gun sound: weapon type %d def %08x %08x | enemy sound %08x %08x | first-person %08x %08x | an enemy here holds it: %s, we hold it: %s%s",
+                 wt, defh[0], defh[1], snd[0], snd[1], snd[2], snd[3], (wt >= 0 && wt < 64 && ((seen >> wt) & 1)) ? "yes" : "no",
+                 same_gun ? "yes" : "no", sil ? " (silenced)" : ""); } }
+    (void)npc_mute;
+    if (wt >= 0 && wt < 64 && ((seen >> wt) & 1) && !npc_mute) return;   // (1)
+    if (same_gun && (snd[2] || snd[3])) { lo = snd[2]; hi = snd[3]; what = "its own first-person"; }   // (2)
+    else if (flo) { lo = flo; hi = fhi; what = fsg ? "an enemy shotgun's" : "an enemy gun's"; }       // (3)
+    else {
+        static uint32_t ln0; if (ln0++ < 6) logf("coop: partner gun sound: weapon type %d - no enemy gun in sight to borrow a sound from yet", wt);
+        return;
+    }
+    // -113 (owner on -112: "the remington still had no sound"; the local test showed our own FUN_00169960 request QUEUED
+    // (+0x3458 0 -> 1) yet nothing was heard): we no longer play anything ourselves. The partner's model fires through the
+    // enemies' fire code, whose FUN_001db860 plays the gun's ENEMY sound pair ([[W+0xE8]+0x10] +0x8 / +0xC) - and that is
+    // heard for every gun an enemy carries. So on this PC the partner's gun's enemy pair is pointed at a sound that is
+    // here: our own copy of the gun's first-person pair (2) or an enemy-carried gun's enemy pair (3); the game then plays
+    // it the way it plays every enemy shot. Our own copy of the same gun shoots through the player branch (+0x10 / +0x14):
+    // unaffected. (The first round may still be silent - the fire code may have played before this pellet.)
+    uint32_t d10 = 0, cur[2] = {0, 0};
+    if (!coop_safe_copy(&d10, defp + 0x10, 4) || d10 < 0x80000000 || d10 >= 0x84000000 || !coop_safe_copy(cur, d10 + 0x8, 8)) return;
+    {   // VOICE WATCH (diagnostics): the sound's record (the lookup FUN_00169960 makes) - coop_voice_watch then looks for a
+        // voice slot that takes it in the next 1.5 s (did the game PLAY it, or never ask / drop it)
+        extern volatile uint32_t g_vw_rec, g_vw_sys, g_vw_round, g_vw_emit; extern volatile uint64_t g_vw_until;
+        if (coop_sound_loaded(sys, lo, hi)) { g_vw_rec = g_slk_ret; g_vw_sys = sys; g_vw_emit = owner; g_vw_until = now + 1500; g_vw_round++; }
+    }
+    if (mode == 4) {   // tests: our own play call (class 0) instead of the slot
+        if (!g_fps_fn) g_fps_fn = xbe_va(0x00169960);
+        g_fps_esi = sys; g_fps_lo = lo; g_fps_hi = hi; g_fps_obj = owner;
+        coop_thunk_fpsound();
+        return;
+    }
+    if (cur[0] == lo && cur[1] == hi) return;
+    *(volatile uint32_t *)(uintptr_t)(d10 + 0x8) = lo;
+    *(volatile uint32_t *)(uintptr_t)(d10 + 0xC) = hi;
+    static uint32_t ln;
+    if (ln++ < 12) logf("coop: partner gun sound: weapon type %d (no enemy here holds it): its enemy shot sound %08x %08x -> %s firing sound %08x %08x (the game plays it)%s",
+                        wt, cur[0], cur[1], what, lo, hi, sil ? " (silenced)" : "");
+}
+// SHOT SOUND PROBE (log only): FUN_001db860 (the enemies' shot) sounds the shot through FUN_0013fc20(EAX = [ctx+0x10] = the
+// shot's sound EMITTER, owner +0xA0, [stats +0x20]) only when ctx+0x10 is set (emitter +0x58 = its sound, +0x5C = state);
+// FUN_00169960 (what -110..-115 called "the gun sound") spawns the MUZZLE EFFECT (records MZ_A_*: flash / smoke). Logged
+// once per weapon type: the partner's model's rounds and the enemies' rounds.
+// AIWEAPON TABLE DUMP (owner 20261129: "we won't settle for a rifle sound ... look at the last mission's table, it will
+// direct us to the real sound"). Once per level, on the first shot: the level's gun sound table [world+0x5B30] (+4 entries
+// of 0x28, +8 count; entry +0x10/+0x14 = the weapon def hash; FUN_0013d530: +0x1C defs by class (+0x24 count), +0x18
+// defs by index (+0x20 count), 0xB0 apart; def +0x88 = 8/0x10/0x20, +0x90 layers, +0xAC looping, +0x94 refire) - each def
+// raw, and every dword pair in it that is a LOADED wave's hash (the loaded-wave table: 32-byte rows {wave entry + 0x38, 0,
+// 0x0028C518, 0, hash lo, hi, 0, 0}, the wave's name 8 bytes before the entry pointer).
+static uint32_t coop_wave_table(int *rows)
+{
+    static uint32_t base, wld_at; static int n;
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4;
+    if (base && wld_at == wld) { *rows = n; return base; }
+    static uint8_t b[0x10000];
+    for (uint32_t a = 0x80100000u; a < 0x80600000u; a += 0x10000) {
+        if (!coop_safe_copy(b, a, 0x10000)) continue;
+        for (int i = 0; i + 64 <= 0x10000; i += 4) {
+            uint32_t r[16]; memcpy(r, b + i, 64);
+            if (r[2] != 0x0028C518 || r[10] != 0x0028C518 || r[0] < 0x80000000 || r[0] >= 0x84000000) continue;
+            uint32_t s0 = a + i, q[8];
+            while (coop_safe_copy(q, s0 - 32, 32) && q[2] == 0x0028C518) s0 -= 32;
+            int k = 0; while (coop_safe_copy(q, s0 + k * 32, 32) && q[2] == 0x0028C518 && k < 2048) k++;
+            if (k >= 8) { base = s0; n = k; wld_at = wld; *rows = n; return base; }
+        }
+    }
+    *rows = 0; return 0;
+}
+static const char *coop_wave_name(uint32_t lo, uint32_t hi, char out[12])
+{
+    int n = 0; uint32_t wt = coop_wave_table(&n), r[8];
+    out[0] = 0;
+    for (int i = 0; wt && i < n; i++) {
+        if (!coop_safe_copy(r, wt + i * 32, 32)) break;
+        if (r[4] == lo && r[5] == hi && (lo || hi)) { coop_safe_copy(out, r[0] - 8, 10); out[10] = 0; for (int c = 0; c < 10; c++) if (out[c] && (out[c] < 32 || out[c] > 126)) out[c] = '.'; return out; }
+    }
+    return out;
+}
+static void coop_aiw_dump(void)
+{
+    static uint32_t done_wld; static int ndump;
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, T = 0, arr = 0; int cnt = 0;
+    if (wld == done_wld || ndump >= 6 || wld < 0x80000000 || wld >= 0x84000000) return;
+    done_wld = wld; ndump++;
+    int lvl = (int)*(volatile char *)(uintptr_t)(wld + 0x5AEC), rows = 0;
+    uint32_t wt = coop_wave_table(&rows);
+    if (!coop_safe_copy(&T, wld + 0x5B30, 4) || T < 0x80000000 || T >= 0x84000000 || !coop_safe_copy(&arr, T + 4, 4) || !coop_safe_copy(&cnt, T + 8, 4)) { logf("coop: aiw dump: level %d - no table", lvl); return; }
+    logf("coop: aiw dump: level %d table %08x, %d gun(s); loaded-wave table %08x, %d rows", lvl, T, cnt, wt, rows);
+    {   // the shotgun shot's wave (23e00000 b778e77a, the Remington's and the enemy shotgun's def in level 8): loaded here?
+        static uint8_t b[0x10000]; int hits = 0;
+        for (uint32_t a = 0x80000000u; a < 0x84000000u && hits < 6; a += 0x10000) {
+            if (!coop_safe_copy(b, a, 0x10000)) continue;
+            for (int i = 0; i + 32 <= 0x10000 && hits < 6; i += 4) {
+                uint32_t r[8]; memcpy(r, b + i, 32);
+                if (r[4] == 0x23E00000u && r[5] == 0xB778E77Au) {
+                    hits++;
+                    char nm[12] = {0}; if (r[0] >= 0x80000000 && r[0] < 0x84000000) coop_safe_copy(nm, r[0] - 8, 10);
+                    for (char &c : nm) if (c && (c < 32 || c > 126)) c = '.';
+                    logf("coop: aiw dump: shotgun wave 23e00000 b778e77a in a row at %08x: %08x %08x %08x %08x | name '%s'", a + i, r[0], r[1], r[2], r[3], nm);
+                }
+            }
+        }
+        if (!hits) logf("coop: aiw dump: shotgun wave 23e00000 b778e77a NOT in any loaded-wave row");
+    }
+    for (int i = 0; i < cnt && i < 40; i++) {
+        uint32_t e[10] = {0};
+        if (!coop_safe_copy(e, arr + i * 0x28, 0x28)) break;
+        logf("coop: aiw dump:  gun %d hash %08x %08x | entry %08x %08x %08x %08x | defs by index %08x x%d, by class %08x x%d",
+             i, e[4], e[5], e[0], e[1], e[2], e[3], e[6], (int)e[8], e[7], (int)e[9]);
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t da = pass ? e[7] : e[6]; int dn = (int)(pass ? e[9] : e[8]);
+            for (int d = 0; d < dn && d < 6 && da >= 0x80000000 && da < 0x84000000; d++) {
+                uint32_t v[44] = {0};
+                if (!coop_safe_copy(v, da + d * 0xB0, 0xB0)) break;
+                char nm[25]; memcpy(nm, v, 24); nm[24] = 0; for (int c = 0; c < 24; c++) if (nm[c] && (nm[c] < 32 || nm[c] > 126)) nm[c] = '.';
+                char hl[400]; int o = 0;
+                for (int k = 6; k + 1 < 34 && o < 380; k++) {
+                    if ((v[k + 1] & 0xFF000000u) == 0 || v[k + 1] == 0x3F800000u || !v[k]) continue;
+                    char wn[12]; coop_wave_name(v[k], v[k + 1], wn);
+                    if (wn[0]) o += snprintf(hl + o, sizeof hl - o, " +%02x:%s", k * 4, wn);
+                }
+                hl[o] = 0;
+                logf("coop: aiw dump:   %s def %d @%08x '%s' kind %u layers %u looping %u refire %.3f | loaded waves:%s",
+                     pass ? "class" : "index", d, da + d * 0xB0, nm, v[0x88 / 4], v[0x90 / 4], v[0xAC / 4] & 0xFF, *(float *)&v[0x94 / 4], o ? hl : " none");
+                if (v[0x90 / 4] == 1) {   // single-layer defs in full (the shotgun's kind)
+                    for (int part = 0; part < 44; part += 11) {
+                        char ln2[160]; int o2 = 0;
+                        for (int k = part; k < part + 11 && k < 44; k++) o2 += snprintf(ln2 + o2, sizeof ln2 - o2, "%08x ", v[k]);
+                        logf("coop: aiw dump:     full def %d +%02x: %s", d, part * 4, ln2);
+                    }
+                }
+                char tag[48]; snprintf(tag, sizeof tag, "    raw def %d", d);
+                uint32_t raw[24]; memcpy(raw, v + 6, sizeof raw);
+                char line[300]; int lo2 = 0; for (int k = 0; k < 24; k++) lo2 += snprintf(line + lo2, sizeof line - lo2, "%08x ", raw[k]);
+                logf("coop: aiw dump: %s +18: %s", tag, line);
+            }
+        }
+    }
+}
+static void coop_shot_sound_probe(uint32_t ctx, uint32_t W, const char *who)
+{
+    coop_aiw_dump();
+    {   // once: the AIWeapon sound definition names around the ones seen (82003B00 .. 82008000)
+        static int named;
+        if (!named) {
+            named = 1;
+            char line[600]; int o = 0;
+            for (uint32_t a = 0x82003000u; a < 0x82008000u && o < 560; a += 0x10) {
+                char nm[20] = {0};
+                if (!coop_safe_copy(nm, a, 19)) continue;
+                int L = 0; while (L < 19 && nm[L] >= 32 && nm[L] < 127) L++;
+                if (L >= 6 && nm[L] == 0 && nm[0] >= 'A' && nm[0] <= 'Z') o += snprintf(line + o, sizeof line - o, " %08x:%s", a, nm);
+            }
+            logf("coop: shot sound: definitions:%s", o ? line : " (none found)");
+        }
+    }
+    static uint64_t seen_p, seen_e; static int nl;
+    int wt = weapon_type(W);
+    uint64_t &seen = who[0] == 'p' ? seen_p : seen_e;
+    if (wt < 0 || wt >= 64 || ((seen >> wt) & 1) || nl >= 40) return;
+    seen |= 1ull << wt; nl++;
+    uint32_t em = 0, st = 0, s20 = 0, s58 = 0, s5c = 0, pel = 0;
+    coop_safe_copy(&em, ctx + 0x10, 4); coop_safe_copy(&st, ctx + 0xC, 4);
+    if (st >= 0x80000000 && st < 0x84000000) { coop_safe_copy(&s20, st + 0x20, 4); coop_safe_copy(&pel, st, 4); }
+    if (em >= 0x80000000 && em < 0x84000000) { coop_safe_copy(&s58, em + 0x58, 4); coop_safe_copy(&s5c, em + 0x5C, 4); }
+    uint32_t def = 0, dh[2] = {0, 0}; coop_safe_copy(&def, W + 0xE8, 4); if (def >= 0x80000000 && def < 0x84000000) coop_safe_copy(dh, def, 8);
+    logf("coop: shot sound: %s weapon type %d (def %08x %08x, %u pellet(s)): ctx %08x emitter [+0x10] %08x (its sound +0x58 %08x, state %u), stats +0x20 %08x",
+         who, wt, dh[0], dh[1], pel, ctx, em, s58, s5c, s20);
+}
+// PARTNER SHOT SOUND (owner 20261129, mission 6: "the remington doesn't play sound on the self model"). Found with the
+// shot sound probe: the enemies' shot sound is FUN_0013fc20 on the shot's EMITTER ([ctx+0x10]), which returns at once when
+// the emitter has no sound definition (+0x58). The partner's model's Remington (a player-only gun) has an emitter with
+// +0x58 = 0 (silent); the M60 has one (82004180), the enemies' rifle too (82003B00 "Enemy0_Mid" - the AIWeapon sound
+// definitions, which layer the level's loaded waves). Writing a definition into the empty emitter CRASHED (an emitter is
+// built for its definition); instead, for one round, the shot's emitter pointer is a LIVE ENEMY's (an enemy shotgun's
+// first): the game sounds it at the partner's model; the pointer goes back on the next tick (coop_partner_shot_restore).
+// COOP_PARTNER_SHOT_SOUND=0 = off.
+// -119 (owner on -118: "now it emits no sound"): LENDING a live enemy's emitter fails - its owner's own weapon logic keeps
+// resetting it every frame (-117's donor was a silenced pistol, one short shot; -118's rifle emitter, a looping definition,
+// never got to play). The emitter is now SET UP properly, once, the way the game builds a non-player shot
+// (FUN_001c2760: emitter = FUN_0013fb70(); FUN_001457c0(emitter, def hash lo, hi, class [[owner+0x320]+4]) with EAX =
+// a variant pick (0): stdcall RET 0x10. FUN_001457c0 finds the AIWeapon sound definition for that weapon hash in the
+// level's table [world+0x5B30] (FUN_0013fd40 / FUN_0013d530 by class 0x1D..0x1F) and allocates the definition's voice
+// handles - what -117's plain +0x58 write skipped and crashed on). The Remington is not in mission 6's table, so the hash
+// given is an enemy-carried gun's (a shotgun first, never a silenced gun or the special pistol B8230000 54461524).
+static volatile uint32_t g_pss_ctx, g_pss_orig; static volatile uint64_t g_pss_ms;
+static volatile uint32_t g_ew_em; static volatile uint64_t g_ew_until;   // EMITTER WATCH (log): the partner gun's emitter after a round
+static volatile uint32_t g_pss_setup_em;   // the emitter coop_partner_shot_sound set up (a borrowed rifle-type definition)
+// ONE SHOT (local watch, -120): the trigger takes its "time left" from the Remington's stats +0x20 = 1.0 s (an enemy rifle:
+// 0.06), so the borrowed rifle definition re-fired every 0.045 s for a whole second - a burst per Remington round. The
+// emitter we set up is held to one shot: time left (+0x64) clamped to 0.02 s while it plays (state 3 / 4).
+static void coop_partner_shot_one(void)
+{
+    uint32_t em = g_pss_setup_em, stt = 0; float tl = 0.0f;
+    if (!em || !coop_safe_copy(&stt, em + 0x5C, 4) || (stt != 3 && stt != 4) || !coop_safe_copy(&tl, em + 0x64, 4)) return;
+    if (tl > 0.02f) *(volatile float *)(uintptr_t)(em + 0x64) = 0.02f;
+}
+static void coop_emitter_watch(void)
+{
+    static uint32_t last[6]; static int nl;
+    if (!g_ew_em || GetTickCount64() > g_ew_until || nl >= 40) return;
+    uint32_t v[6] = {0};   // +0x58 def, +0x5C state, +0x64 time left, +0x68 refire timer, +0x78 (bytes 79 / 7C flags), +0x10 x
+    coop_safe_copy(&v[0], g_ew_em + 0x58, 4); coop_safe_copy(&v[1], g_ew_em + 0x5C, 4); coop_safe_copy(&v[2], g_ew_em + 0x64, 4);
+    coop_safe_copy(&v[3], g_ew_em + 0x68, 4); coop_safe_copy(&v[4], g_ew_em + 0x78, 4); coop_safe_copy(&v[5], g_ew_em + 0x7C, 4);
+    if (!memcmp(v, last, sizeof v)) return;
+    memcpy(last, v, sizeof v); nl++;
+    float tl, rt; memcpy(&tl, &v[2], 4); memcpy(&rt, &v[3], 4);
+    logf("coop: partner shot sound: emitter %08x - def %08x state %u time left %.3f refire %.3f flags79 %02x flag7c %02x",
+         g_ew_em, v[0], v[1], tl, rt, (v[4] >> 8) & 0xFF, v[5] & 0xFF);
+}
+static void coop_reload_anim_step(void);
+static void coop_partner_shot_restore(void)
+{
+    coop_reload_anim_step();
+    // coop_partner_shot_one();   // owner: "put the real second back to the shotgun" - the Remington keeps its own 1 s
+    coop_emitter_watch();
+    if (!g_pss_ctx || GetTickCount64() - g_pss_ms < 1) return;
+    *(volatile uint32_t *)(uintptr_t)(g_pss_ctx + 0x10) = g_pss_orig;
+    g_pss_ctx = 0;
+}
+volatile uint32_t g_esu_fn, g_esu_em, g_esu_lo, g_esu_hi, g_esu_cls, g_esu_ret;
+__declspec(naked) void coop_thunk_emitter_setup()
+{
+    __asm {
+        pushad
+        push dword ptr [g_esu_cls]
+        push dword ptr [g_esu_hi]
+        push dword ptr [g_esu_lo]
+        push dword ptr [g_esu_em]
+        xor eax, eax                       // the variant pick (FUN_0013d530's fallback index)
+        call dword ptr [g_esu_fn]          // FUN_001457c0, RET 0x10
+        mov dword ptr [g_esu_ret], eax
+        popad
+        ret
+    }
+}
+static void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PARTNER_SHOT_SOUND", e, sizeof e) && e[0] == '0'); }
+    if (!on) return;
+    uint32_t em = 0, def = 1;
+    if (!coop_safe_copy(&em, ctx + 0x10, 4) || em < 0x80000000 || em >= 0x84000000 || !coop_safe_copy(&def, em + 0x58, 4)) return;
+    { uint32_t ctx_c = 0, st = 0, pel = 1;   // watch a shotgun's emitter after each round
+      (void)ctx_c; if (coop_safe_copy(&st, ctx + 0xC, 4) && st >= 0x80000000 && st < 0x84000000) coop_safe_copy(&pel, st, 4);
+      if (pel > 1 && pel <= 64) { g_ew_em = em; g_ew_until = GetTickCount64() + 600; } }
+    if (def) return;
+    uint32_t me = *(volatile uint32_t *)(uintptr_t)(W + 0xF0);
+    static uint32_t tried_em; static uint64_t tried_ms;
+    uint64_t now = GetTickCount64();
+    if (tried_em == em && now - tried_ms < 3000) return;   // one try per emitter every 3 s (no enemy gun to copy from yet)
+    tried_em = em; tried_ms = now;
+    // -120 (owner: "we won't settle for a rifle sound, we need a shotgun sound, look at the last mission's table"): the last
+    // mission's gun table lists the Remington (ffae0000 544614fc, "0801_bg1_rm1") and the enemy shotgun (bc278000 5446151e,
+    // "bg1_shg") with ONE single-shot definition each ('Enemy0_None', 1 layer, not looping) playing the SAME wave
+    // 23e00000 b778e77a - the shotgun blast. Mission 6's table keeps that enemy-shotgun definition (82003A00, the wave is
+    // loaded there) although no enemy carries a shotgun. So only SHOTGUNS are set up here, with the table entry whose
+    // definition plays that wave (the Remington's own entry first, then the enemy shotgun's); no other sound is used.
+    // owner (20261129): "can we also put the sound waves for the Glock and Rocket Launcher". The Glock (type 14, def
+    // 79860000 54461357, a player gun) has an empty emitter too and no entry in the levels' tables seen (missions 1 / 4):
+    // HANDGUNS (types 0 / 13 / 14) take their own table entry, else the level's enemy pistol ("bg1_pst", a single shot).
+    // The rocket launcher's emitter is set up by the game (its def is the enemies' "bg1_rpg") - see the sniper fire below.
+    int cat = 0;   // 1 shotgun, 2 handgun, 3 rocket launcher
+    { uint32_t st = 0, pel = 1; if (coop_safe_copy(&st, ctx + 0xC, 4) && st >= 0x80000000 && st < 0x84000000) coop_safe_copy(&pel, st, 4);
+      int wtc = weapon_type(W);
+      if (pel > 1 && pel <= 64) cat = 1; else if (wtc == 0 || wtc == 13 || wtc == 14) cat = 2; else if (wtc == 6) cat = 3; }
+    if (!cat) return;
+    uint32_t plo = 0, phi = 0; bool pick_sg = cat == 1; int pick_wt = -3;
+    {
+        uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, T = 0, arr = 0; int cnt = 0;
+        uint32_t myh[2] = {0, 0}, mydef = 0; if (coop_safe_copy(&mydef, W + 0xE8, 4) && mydef >= 0x80000000 && mydef < 0x84000000) coop_safe_copy(myh, mydef, 8);
+        if (wld >= 0x80000000 && wld < 0x84000000 && coop_safe_copy(&T, wld + 0x5B30, 4) && T >= 0x80000000 && T < 0x84000000 &&
+            coop_safe_copy(&arr, T + 4, 4) && coop_safe_copy(&cnt, T + 8, 4) && arr >= 0x80000000 && arr < 0x84000000 && cnt > 0 && cnt < 64) {
+            int best = 0;   // 2 = the partner gun's own hash, 1 = another gun whose definition plays the shotgun wave
+            for (int i = 0; i < cnt; i++) {
+                uint32_t e[10] = {0};
+                if (!coop_safe_copy(e, arr + i * 0x28, 0x28) || e[6] < 0x80000000 || e[6] >= 0x84000000 || !e[8]) continue;
+                uint32_t wv[2] = {0, 0};
+                const bool own = e[4] == myh[0] && e[5] == myh[1];
+                if (cat == 1) {
+                    if (!coop_safe_copy(wv, e[6] + 0x18, 8) || wv[0] != 0x23E00000u || wv[1] != 0xB778E77Au) continue;   // the shotgun blast
+                } else if (!own) {   // the level's enemy pistol / rocket launcher by its entry name ("bg1_pst" / "bg1_rpg", "<id>_bg1_...")
+                    char en[17] = {0}; memcpy(en, e, 16);
+                    if (!strstr(en, cat == 2 ? "_pst" : "_rpg")) continue;
+                }
+                int score = own ? 2 : 1;
+                if (score > best) { best = score; plo = e[4]; phi = e[5]; }
+            }
+        }
+    }
+    if (!plo) { static uint32_t l0; if (l0++ < 6) logf("coop: partner shot sound: weapon type %d (%s) - this level's gun table has no such sound", weapon_type(W), cat == 1 ? "a shotgun" : cat == 2 ? "a handgun" : "a rocket launcher"); return; }
+    uint32_t ci = 0, cls = 0x1E;
+    if (coop_safe_copy(&ci, me + 0x320, 4) && ci >= 0x80000000 && ci < 0x84000000) coop_safe_copy(&cls, ci + 4, 4);
+    if (!g_esu_fn) g_esu_fn = xbe_va(0x001457C0);
+    g_esu_em = em; g_esu_lo = plo; g_esu_hi = phi; g_esu_cls = cls; g_esu_ret = 0;
+    coop_thunk_emitter_setup();
+    uint32_t nd = 0, nl = 0; coop_safe_copy(&nd, em + 0x58, 4);
+    if (nd) g_pss_setup_em = em; if (nd >= 0x80000000 && nd < 0x84000000) coop_safe_copy(&nl, nd + 0x90, 4);
+    char nm[24] = {0}; if (nd >= 0x80000000 && nd < 0x84000000) coop_safe_copy(nm, nd, 23);
+    for (char &c : nm) if (c && (c < 32 || c > 126)) c = '.';
+    static uint32_t ln;
+    if (ln++ < 12) logf("coop: partner shot sound: weapon type %d had no shot sound - its emitter %08x set up with %s (weapon type %d, def %08x %08x, class %x): sound %08x '%s', %u layer(s)",
+                        weapon_type(W), em, cat == 1 ? "the level's SHOTGUN sound (the wave 23e00000 b778e77a)" : cat == 2 ? "the level's PISTOL sound" : "the level's ROCKET LAUNCHER sound", pick_wt, plo, phi, cls, nd, nm, nl);
+}
+// PARTNER SNIPER SOUND (owner 20261129: "the sniper is silent, add it"). The sniper rifle (def B8230000 54461524, "snr")
+// HAS its sound on the partner model's emitter (mission 6: 82003E00 'Enemy0_None', wave aee00000 b854f3d3 + the distant
+// tail Snpr0), but the enemies' shot code FUN_001db860 skips the sound for exactly this gun (its hash check at the entry).
+// Each partner sniper round now triggers that emitter itself: FUN_0013fc20(EAX = emitter [ctx+0x10], &owner+0xA0, [stats
+// +0x20]), stdcall RET 8 - the call FUN_001db860 makes for every other gun. COOP_PARTNER_SNIPER_SOUND=0 = off.
+volatile uint32_t g_snd_fn, g_snd_em, g_snd_pos, g_snd_par;
+__declspec(naked) void coop_thunk_emitter_fire()
+{
+    __asm {
+        pushad
+        push dword ptr [g_snd_par]
+        push dword ptr [g_snd_pos]
+        mov eax, dword ptr [g_snd_em]
+        call dword ptr [g_snd_fn]          // FUN_0013fc20, RET 8
+        popad
+        ret
+    }
+}
+static void coop_partner_sniper_sound(uint32_t ctx, uint32_t W, uint32_t owner, uint64_t now)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PARTNER_SNIPER_SOUND", e, sizeof e) && e[0] == '0'); }
+    if (!on) return;
+    uint32_t defp = 0, dh[2] = {0, 0};
+    if (!coop_safe_copy(&defp, W + 0xE8, 4) || defp < 0x80000000 || defp >= 0x84000000 || !coop_safe_copy(dh, defp, 8)) return;
+    // + the ROCKET LAUNCHER (owner 20261129, local probe: the partner's type 6 emitter holds the level's "bg1_rpg" sound
+    // 82004000, yet the round is silent - the enemies' shot code does not sound it for the partner's ray)
+    const bool sniper = dh[0] == 0xB8230000u && dh[1] == 0x54461524u, rocket = weapon_type(W) == 6;
+    if (!sniper && !rocket) return;
+    static uint64_t last;
+    if (last && now - last < (rocket ? 300u : 40u)) return;   // one per round (a rocket: the ray and the replay never both)
+    last = now;
+    uint32_t em = 0, sd = 0, st = 0, par = 0;
+    if (!coop_safe_copy(&em, ctx + 0x10, 4) || em < 0x80000000 || em >= 0x84000000 || !coop_safe_copy(&sd, em + 0x58, 4) || !sd) {
+        static uint32_t l0; if (l0++ < 6) logf("coop: partner %s sound: its emitter has no sound here (emitter %08x)", sniper ? "sniper" : "rocket", em); return; }
+    if (coop_safe_copy(&st, ctx + 0xC, 4) && st >= 0x80000000 && st < 0x84000000) coop_safe_copy(&par, st + 0x20, 4);
+    if (!g_snd_fn) g_snd_fn = xbe_va(0x0013FC20);
+    g_snd_em = em; g_snd_pos = owner + 0xA0; g_snd_par = par;
+    coop_thunk_emitter_fire();
+    static uint32_t ln;
+    if (ln++ < 8) { char nm[24] = {0}; coop_safe_copy(nm, sd, 23); for (char &c : nm) if (c && (c < 32 || c > 126)) c = '.';
+        logf("coop: partner %s sound: round sounded through its emitter %08x ('%s')", sniper ? "sniper" : "rocket", em, nm); }
+}
 extern "C" void coop_on_pellet(void)
 {
     uint32_t ctx = g_pel_ctx;
@@ -8371,6 +9750,7 @@ extern "C" void coop_on_pellet(void)
     // PHASE 3: enemy bullets. Host: record every enemy pellet (sent as CLER). Joiner: a
     // puppet's pellet takes the next host ray for that body (fresh < 400 ms), so a host
     // bullet that would hit the joiner's clone hits the joiner's real player here.
+    if (g_cfg.coop_role && owner && owner != g_p10_gdst && is_enemy(owner, pobj)) coop_shot_sound_probe(ctx, W, "enemy");
     if ((g_cfg.coop_role || g_cfg.enemy_test_clone) && owner && is_enemy(owner, pobj)) {
         {   // ENEMY ACCURACY (owner 20261120: "make the enemies slightly more accurate"). FUN_001cef40 aims an NPC pellet at
             // the weapon's aim point (W +0x10, a float4 like the origin) and scatters it by W +0xE4; here the scatter is
@@ -8535,6 +9915,15 @@ extern "C" void coop_on_pellet(void)
         g_kill_ray_on = 0;
     } else if (owner && owner == g_p10_gdst) {
         uint64_t now = GetTickCount64();
+        coop_shot_sound_probe(ctx, W, "partner's model");
+        coop_partner_shot_sound(ctx, W);
+        coop_partner_sniper_sound(ctx, W, owner, now);
+        {   // the partner's shotgun round (more than one pellet) -> the shotgunner's fire motion on their model
+            uint32_t st = *(volatile uint32_t *)(uintptr_t)(ctx + 0xC), pel = 1;
+            if (st >= 0x80000000 && st < 0x84000000) pel = *(volatile uint32_t *)(uintptr_t)st;
+            if ((pel > 1 && pel <= 64) || coop_sg_env(1)) coop_sg_fire_shot(now, pel);
+            coop_partner_fp_sound(W, owner, now);   // a gun no enemy here carries: its own firing sound
+        }
         while (g_shot_in_r != g_shot_in_w && now - g_shot_in_ms[g_shot_in_r & 63] > 400) { g_shot_in_r++; g_shot_stats[3]++; }  // stale
         if (g_shot_in_r != g_shot_in_w && !g_cfg.shot_test_npc) {
             const ShotRay &r = g_shot_in[g_shot_in_r & 63]; g_shot_in_r++;
@@ -11400,8 +12789,27 @@ static void coop_pj_recv(const uint8_t *raw, int len)
         g_pj_in[g_pj_in_n++] = m[i];
     }
 }
+// PARTNER ROCKET SOUND, take 2 (owner two-PC play on -129: "rocket launcher make no sound"). In play the partner's rocket
+// is NOT a ray of the partner's model: the peer's real rocket arrives as CLPJ (kind 3 = a player's) and is replayed here, so
+// -129's ray hook never ran. The replay of a peer PLAYER rocket now sounds the partner model's rocket launcher: its weapon
+// context [W+0xF4] (the pellet path's ctx: [ctx+4] = W), the emitter set up if empty (coop_partner_shot_sound, cat 3), then
+// fired (coop_partner_sniper_sound). COOP_TEST_ROCKET_SND=<sec> (test): once at that time, as if a peer rocket came.
+static void coop_partner_rocket_replay_sound(void)
+{
+    uint32_t c = g_p10_gdst, W = 0, ctx = 0, back = 0;
+    static uint32_t ln;
+    if (c < 0x80000000 || c >= 0x84000000 || !coop_safe_copy(&W, c + 0x278 + 0x28, 4) || W < 0x80000000 || W >= 0x84000000) return;
+    if (weapon_type(W) != 6) { if (ln++ < 8) logf("coop: partner rocket sound: a peer rocket, but the partner's model holds weapon type %d", weapon_type(W)); return; }
+    if (!coop_safe_copy(&ctx, W + 0xF4, 4) || ctx < 0x80000000 || ctx >= 0x84000000 || !coop_safe_copy(&back, ctx + 4, 4) || back != W) {
+        if (ln++ < 8) logf("coop: partner rocket sound: no weapon context (W %08x ctx %08x -> %08x)", W, ctx, back); return; }
+    coop_partner_shot_sound(ctx, W);
+    coop_partner_sniper_sound(ctx, W, c, GetTickCount64());
+}
 static void coop_pj_step(void)   // every frame: send ours, replay the peer's
 {
+    {   static float ts = -2.0f; static bool done;
+        if (ts < -1.0f) { char e[16] = {0}; ts = GetEnvironmentVariableA("COOP_TEST_ROCKET_SND", e, sizeof e) ? (float)atof(e) : -1.0f; }
+        if (ts > 0.0f && !done && g_coop_t0 && (float)(GetTickCount64() - g_coop_t0) / 1000.0f >= ts) { done = true; logf("coop: partner rocket sound: TEST call"); coop_partner_rocket_replay_sound(); } }
     if (g_pj_on != 1 || !g_cfg.coop_role) return;
     if (g_pj_out_n || g_pj_prev_n) {
         struct { uint32_t magic, seq, n; PjMsg m[16]; } pk;
@@ -11437,6 +12845,7 @@ static void coop_pj_step(void)   // every frame: send ours, replay the peer's
             g_pj_rep[slot].obj = obj; g_pj_rep[slot].ms = GetTickCount64();
         }
         g_pj_stats[2]++;
+        if (!gr && m.kind == 3) coop_partner_rocket_replay_sound();   // the peer PLAYER's rocket: its launch sound at the partner's model
         static int rl;
         if (rl++ < 40) logf("coop: projectile sync: replayed the peer's %s (kind %u) at %.1f %.1f %.1f -> %s %08x",
                             gr ? "grenade" : "rocket", gr ? m.w1 : m.kind, m.mat[12], m.mat[13], m.mat[14], obj ? "flying as" : "NO free slot", obj);
@@ -11683,6 +13092,33 @@ extern "C" void coop_puppet_brain_check(void)
     // killed here does not run the AI (the kill shot and the death need none).
     if (g_cfg.coop_role == 2 && coop_enid_is_killing(body)) { g_pb_skip = 1; return; }
     if (*(volatile uint32_t *)(uintptr_t)body != 0x0028C1E8) return;                  // pawns only
+    {   // two-PC play 20261129 on -121 (joiner AV 0x195591, mission 4, 27 s in, right after two enemies spawned from the host's
+        // replayed trigger #2): FUN_001954e0 (the brain step) reads, unchecked, the target the body's roster index names
+        // ([[*0x2D1988 + 0x22C40 + [body+0x39C]*4] + 0x20]) and the brain's +0x1EF0 -> +0x10, then that target's weapon
+        // (+0x29C) - one of them held a float (3f708fb2). A brain whose links do not lead to real objects skips its step for
+        // the frame (a fresh spawn's data arrives a frame later).
+        auto bad = [](uint32_t v) { return v && (v < 0x80000000 || v >= 0x84000000); };
+        const char *why = nullptr; uint32_t badv = 0;
+        uint32_t idx = 0, roster = *(volatile uint32_t *)(uintptr_t)0x2D1988, slot = 0, tgt = 0;
+        if (coop_safe_copy(&idx, body + 0x39C, 4) && roster >= 0x80000000 && roster < 0x84000000) {
+            if (idx >= 0x400) { why = "a roster index out of range"; badv = idx; }
+            else if (coop_safe_copy(&slot, roster + 0x22C40 + idx * 4, 4)) {
+                if (bad(slot)) { why = "a roster slot that is not an object"; badv = slot; }
+                else if (slot && coop_safe_copy(&tgt, slot + 0x20, 4) && bad(tgt)) { why = "a roster target that is not an object"; badv = tgt; }
+            }
+        }
+        uint32_t f = 0, ft = 0;
+        if (!why && coop_safe_copy(&f, br + 0x1EF0, 4)) {
+            if (bad(f)) { why = "a +0x1EF0 link that is not an object"; badv = f; }
+            else if (f && coop_safe_copy(&ft, f + 0x10, 4) && bad(ft)) { why = "a +0x1EF0 target that is not an object"; badv = ft; }
+        }
+        if (why) {
+            g_pb_skip = 1;
+            static uint32_t nl;
+            if (nl++ < 20) logf("coop: brain guard: body %08x (brain %08x) has %s (%08x) - its AI step is skipped this frame", body, br, why, badv);
+            return;
+        }
+    }
     // vb2 (AV 0x19d700) / vb3 (AV 0x18d5de): the brain reads [[brain+0x8C]+0x344]+0x60 with no null
     // check and the joiner's puppet body had +0x344 = 0 -> skip the update on such frames (both roles)
     if (*(volatile uint32_t *)(uintptr_t)(body + 0x344) == 0) {
@@ -12467,8 +13903,77 @@ static uint32_t coop_prop_find(uint32_t addr, const float pos[3])
     }
     return bd < 1.0f ? best : 0;   // within 1 m
 }
+// DOUBLE-OBJECT WATCH (owner two-PC play 20261129, mission 6: "two doors spawn at the same spot preventing the shotgun to
+// smash them but a grenade could ... only in this level ... maybe a part switch that triggered twice and spawned the door
+// twice"; seen on both PCs, not every session). Log only: every 3 s the world's object list (world *0x2D45D4 +0x5CB4,
+// next +0xB0, position +0xA0) is scanned for two objects of the same class (vtable) within 0.2 m of each other; each new
+// pair is logged once with the level part (+0x5AF0) - "coop: double object: ...". COOP_DUP_WATCH=0 = off.
+volatile uint64_t g_cp_forced_enter_ms;   // when coop_part_step last made the enter request (+0x5AE8 = 2) itself
+volatile uint32_t g_vw_rec, g_vw_sys, g_vw_round, g_vw_emit; volatile uint64_t g_vw_until;
+static void coop_voice_watch(void)   // see coop_partner_fp_sound: did a voice slot (sys + k*0x70, record +0x60, live +0x68) take it?
+{
+    static uint32_t round_done, nlog;
+    if (!g_vw_until || g_vw_round == round_done || nlog >= 24) return;
+    uint64_t now = GetTickCount64();
+    uint32_t sys = g_vw_sys;
+    for (int k = 0; k < 0x50; k++) {
+        uint32_t rec = 0, emit = 0; uint8_t live = 0;
+        if (!coop_safe_copy(&rec, sys + k * 0x70 + 0x60, 4)) return;
+        coop_safe_copy(&live, sys + k * 0x70 + 0x68, 1);
+        coop_safe_copy(&emit, sys + 0x2300 + k * 4, 4);   // the voice's emitter (the queue's +0x2704, copied by the processor)
+        if (rec == g_vw_rec && emit == g_vw_emit) {
+            logf("coop: partner gun sound: round #%u - voice %d took the sound FROM THEIR MODEL (record %08x, emitter %08x, live %u)", g_vw_round, k, rec, emit, live);
+            round_done = g_vw_round; nlog++; return;
+        }
+    }
+    if (now > g_vw_until) { logf("coop: partner gun sound: round #%u - NO voice played the sound from their model in 1.5 s (record %08x, emitter %08x)", g_vw_round, g_vw_rec, g_vw_emit); round_done = g_vw_round; nlog++; }
+}
+static void coop_dup_watch(void)
+{
+    coop_voice_watch();
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_DUP_WATCH", e, sizeof e) && e[0] == '0'); }
+    if (!on || !g_cfg.coop_role) return;
+    static uint64_t last; static uint32_t seen[64]; static int nseen, nlog;
+    uint64_t now = GetTickCount64();
+    if (now - last < 3000) return;
+    last = now;
+    uint32_t w = *(volatile uint32_t *)(uintptr_t)0x002D45D4, node = 0;
+    if (w < 0x80000000 || w >= 0x84000000 || !coop_safe_copy(&node, w + 0x5CB4, 4)) return;
+    struct O { uint32_t a, vt; float p[3]; };
+    static O obj[2048]; int n = 0;
+    for (int step = 0; node >= 0x80000000 && node < 0x84000000 && step < 4096 && n < 2048; step++) {
+        O o; o.a = node;
+        if (coop_safe_copy(&o.vt, node, 4) && coop_safe_copy(o.p, node + 0xA0, 12) && o.vt && fabsf(o.p[0]) < 1e5f) obj[n++] = o;
+        uint32_t nx = 0;
+        if (!coop_safe_copy(&nx, node + 0xB0, 4) || nx == node) break;
+        node = nx;
+    }
+    int part = -1; coop_safe_copy(&part, w + 0x5AF0, 4);
+    int pairs = 0;
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+        if (obj[i].vt != obj[j].vt) continue;
+        float dx = obj[i].p[0] - obj[j].p[0], dy = obj[i].p[1] - obj[j].p[1], dz = obj[i].p[2] - obj[j].p[2];
+        if (dx * dx + dy * dy + dz * dz > 0.04f) continue;
+        if (obj[i].p[0] == 0.0f && obj[i].p[1] == 0.0f && obj[i].p[2] == 0.0f) continue;   // parked at the origin
+        pairs++;
+        uint32_t key = obj[i].a ^ (obj[j].a * 2654435761u);
+        bool old = false;
+        for (int k = 0; k < nseen; k++) if (seen[k] == key) old = true;
+        if (old) continue;
+        if (nseen < 64) seen[nseen++] = key;
+        if (nlog++ < 60)
+            logf("coop: double object: %08x and %08x (class %08x) both at %.2f %.2f %.2f (level part %d, %d objects in the world list)",
+                 obj[i].a, obj[j].a, obj[i].vt, obj[i].p[0], obj[i].p[1], obj[i].p[2], part, n);
+    }
+    static int last_pairs = -1;
+    if (pairs != last_pairs && nlog < 60) { last_pairs = pairs; logf("coop: double object watch: %d pair(s) now (level part %d, %d objects)", pairs, part, n); nlog++; }
+}
+static void coop_partner_shot_restore(void);
 static void coop_prop_step(void)
 {
+    coop_partner_shot_restore();
+    coop_dup_watch();
     if (g_pr_on != 1 || !g_cfg.coop_role) return;
     if (g_cfg.coop_role == 1 && g_pr_out_n) {
         struct { uint32_t magic, seq, n; PropMsg m[16]; } pk;
