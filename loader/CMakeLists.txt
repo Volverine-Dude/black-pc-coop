@@ -50,6 +50,13 @@ add_library(blackrt SHARED
   src/input/bindings.cpp
   src/input/movies.cpp
   src/coop/coop.cpp
+  src/coop/coop_partner.cpp
+  src/coop/coop_level.cpp
+  src/coop/coop_enemies.cpp
+  src/coop/coop_combat.cpp
+  src/coop/coop_hooks.cpp
+  src/coop/coop_session.cpp
+  src/coop/coop_tests.cpp
   src/coop/coop_joiner_perception.cpp
   src/audio/reverb.cpp
   src/settings.cpp

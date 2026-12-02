@@ -1006,6 +1006,15 @@ HRESULT __stdcall IDirectSoundBuffer_Play(void *p, uint32_t r1, uint32_t r2, uin
             logf("[dsound] play %p: %s, %s, data %p+%u, play %u+%u, loop %u+%u, cur %u%s", b, fmt_str(&b->fmt).c_str(),
                  voice_str(*b).c_str(), b->data, b->bytes, b->play_start, b->play_len, b->loop_start, b->loop_len, b->cur,
                  b->looping ? ", looping" : "");
+        // COOP_DS_PLAYLOG=1 (test): every play with the first 16 bytes it plays - matched against the sound banks offline
+        static int pl = -1; static int npl;
+        if (pl < 0) { char e[8] = {0}; pl = GetEnvironmentVariableA("COOP_DS_PLAYLOG", e, sizeof e) && e[0] == '1'; }
+        if (pl && npl < 4000 && b->data && b->bytes >= b->play_start + 16) {
+            const uint8_t *q = b->data + b->play_start; npl++;
+            logf("[dsound] playlog %p rate %u bytes %u play %u+%u%s head %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x", b,
+                 b->fmt.nSamplesPerSec, b->bytes, b->play_start, b->play_len, b->looping ? " loop" : "", q[0], q[1], q[2], q[3], q[4], q[5], q[6],
+                 q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+        }
     }
     return S_OK;
 }

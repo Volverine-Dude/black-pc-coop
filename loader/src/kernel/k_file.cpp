@@ -9,7 +9,9 @@
 #include "kernel/nt.h"
 
 #include <intrin.h>
+#include <algorithm>
 #include <cctype>
+#include <cwctype>
 #include <map>
 #include <mutex>
 #include <set>
@@ -231,6 +233,246 @@ void complete(XIO_STATUS_BLOCK *iosb, NTSTATUS s, uint32_t info, HANDLE ev)
     if (ev) SetEvent(ev);
 }
 
+// ---- ENEMY-WEAPON SOUND BANK MERGE (co-op, 20261130) ----
+// A level's enemy-weapon sound bank (levels\level_NN\stg_NNNN\AIWpns.awd) holds only the waves of that level's enemy guns,
+// and the partner's guns are heard through enemy sound emitters. When the game opens such a bank, a copy with two more waves
+// is written to <port>\cache\sound and served instead - built from the user's own files, the game folder is never written:
+//  - 'Pstl0', the enemy pistol shot (from a level bank that has it), where it is missing (missions 1 / 3 / 5 / 6 / 7);
+//  - 'GlockE0', the players' Glock shot (owner 20261130: the Glock should sound like the Glock, "Normal Glock (gk1LF)"):
+//    'bg1_gk1LF' of levels\level_NN\fpguns\bg1_gk1.db / .wdd, Xbox ADPCM there, decoded to the 16-bit PCM of enemy banks
+//    (an ADPCM wave in an enemy emitter crashed, 0xbc898).
+// Checked in game (LevelSelect(1)): the level's own guns play the very same samples, and an added wave is loaded with an
+// id that comes from the wave itself (Pstl0 gets level_00's 48e00000 a79c7446).
+// Bank format (all 8 levels): header 0x809, data start at +8 (and +0x28), data size + 4 at +0x14, wave list head at
+// +0x38 {last node, first node}. A wave = descriptor D (0x50 bytes: name pointer, 0, 0x43CDC0, rate, 1, size, codec
+// 0x120110 (16-bit PCM; 0x120104 = ADPCM in the player gun files), ..., the same four again at +0x28, data offset (from
+// the data start) at +0x48) + node H (6, 0, prev node, next node, D - 4, 0) + its name at H + 0x18 (4-aligned, + 4).
+// In the file: D0 at 0x60, H0, name0, D1, H1, name1 ..., then one zeroed 0x50 slot. COOP_AWD_MERGE=0 = off.
+namespace awd {
+struct Wave { uint32_t H, D, off, size, end; std::string name; };
+uint32_t rd(const std::vector<uint8_t> &d, size_t o) { return o + 4 <= d.size() ? *(const uint32_t *)&d[o] : 0; }
+void wr(std::vector<uint8_t> &d, size_t o, uint32_t v) { *(uint32_t *)&d[o] = v; }
+// data = false: a wave list without its data (the player gun files keep the samples in the .wdd)
+bool parse(const std::vector<uint8_t> &d, uint32_t &ds, std::vector<Wave> &w, bool data = true)
+{
+    w.clear();
+    if (d.size() < 0x100 || rd(d, 0) != 0x809) return false;
+    ds = rd(d, 8);
+    if (ds < 0x100 || ds > d.size() || (data && ds == d.size()) || rd(d, 0x28) != ds) return false;
+    uint32_t node = rd(d, 0x3C);
+    for (int k = 0; node != 0x38; k++) {
+        if (k >= 1000 || node < 0x48 || node + 0x10 > ds) return false; // the node; the name is checked below
+        Wave x;
+        x.H = node - 8;
+        x.D = rd(d, x.H + 0x10) + 4;
+        if (x.D < 0x40 || x.D + 0x50 > ds) return false;
+        uint32_t n = 0;
+        while (n < 64 && x.H + 0x18 + n < ds && d[x.H + 0x18 + n]) n++;
+        if (n == 0 || n == 64) return false;
+        x.name.assign((const char *)&d[x.H + 0x18], n);
+        x.end = x.H + 0x18 + ((n + 4) & ~3u) + 4;
+        x.off = rd(d, x.D + 0x48);
+        x.size = rd(d, x.D + 0x14);
+        if (rd(d, x.D) != x.H + 0x18 || rd(d, x.D + 8) != 0x43CDC0 || (data && (uint64_t)ds + x.off + x.size > d.size())) return false;
+        w.push_back(x);
+        node = rd(d, x.H + 0xC);
+    }
+    return !w.empty();
+}
+// appends a wave (descriptor `desc` 0x50 bytes, its samples) to bank d after its last wave; the old waves keep their places
+bool append(std::vector<uint8_t> &d, const uint8_t *desc, const uint8_t *sample, uint32_t size, const std::string &name)
+{
+    uint32_t ds = 0;
+    std::vector<Wave> dw;
+    if (!size || !parse(d, ds, dw)) return false;
+    for (const Wave &x : dw)
+        if (x.name == name) return false;
+    const Wave last = dw.back();
+    const uint32_t nl = (((uint32_t)name.size() + 4) & ~3u) + 4, D = last.end, H = D + 0x50, E = H + 0x18 + nl;
+    if (E + 0x50 > ds) return false; // no room before the data
+    for (uint32_t i = D; i < D + 0x50; i++)
+        if (d[i]) return false; // not the zeroed slot
+    uint32_t mx = 0;
+    for (const Wave &x : dw) mx = std::max(mx, x.off + x.size);
+    const uint32_t off = (mx + 0xFF) & ~0xFFu;
+    memcpy(&d[D], desc, 0x50);
+    wr(d, D, H + 0x18);
+    wr(d, D + 0x48, off);
+    memset(&d[H], 0, E + 0x50 - H);
+    wr(d, H, 6);
+    wr(d, H + 8, last.H + 8);
+    wr(d, H + 0xC, 0x38);
+    wr(d, H + 0x10, D - 4);
+    memcpy(&d[H + 0x18], name.data(), name.size());
+    wr(d, last.H + 0xC, H + 8); // old last -> new
+    wr(d, 0x38, H + 8);         // list head: the last node
+    const size_t need = (size_t)ds + off + size;
+    if (d.size() < need) d.resize(need, 0);
+    memcpy(&d[(size_t)ds + off], sample, size);
+    wr(d, 0x14, off + size + 4);
+    d.resize((d.size() + 0x7FF) & ~(size_t)0x7FF, 0);
+    std::vector<Wave> v;
+    uint32_t ds2 = 0;
+    return parse(d, ds2, v) && v.size() == dw.size() + 1 && v.back().name == name && v.back().size == size;
+}
+// wave `name` of bank s, appended to d
+bool add(std::vector<uint8_t> &d, const std::vector<uint8_t> &s, const std::string &name)
+{
+    uint32_t ss = 0;
+    std::vector<Wave> sw;
+    if (!parse(s, ss, sw)) return false;
+    for (const Wave &x : sw)
+        if (x.name == name) return append(d, &s[x.D], &s[(size_t)ss + x.off], x.size, name);
+    return false;
+}
+bool read_file(const std::wstring &p, std::vector<uint8_t> &out)
+{
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (64 << 20);
+    DWORD got = 0;
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        ok = ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size();
+    }
+    CloseHandle(h);
+    return ok;
+}
+// Xbox ADPCM (IMA, mono): 36-byte blocks = int16 first sample, step index, 0, then 32 bytes of nibbles (low first)
+std::vector<int16_t> adpcm_mono(const uint8_t *b, uint32_t size)
+{
+    static const int16_t step[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73,
+        80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876,
+        963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+        7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+    static const int adj[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+    std::vector<int16_t> out;
+    for (uint32_t k = 0; k + 36 <= size; k += 36) {
+        int s = *(const int16_t *)(b + k), i = std::min<int>(b[k + 2], 88);
+        out.push_back((int16_t)s);
+        for (int j = 0; j < 32; j++)
+            for (int nib : {b[k + 4 + j] & 15, b[k + 4 + j] >> 4}) {
+                const int st = step[i];
+                int diff = st >> 3;
+                if (nib & 4) diff += st;
+                if (nib & 2) diff += st >> 1;
+                if (nib & 1) diff += st >> 2;
+                s = std::max(-32768, std::min(32767, (nib & 8) ? s - diff : s + diff));
+                i = std::max(0, std::min(88, i + adj[nib & 7]));
+                out.push_back((int16_t)s);
+            }
+    }
+    return out;
+}
+// the players' Glock shot as 16-bit PCM, from any level's fpguns\bg1_gk1.db (its wave list, at the end) + .wdd (the data)
+bool glock_shot(const std::wstring &levels, std::vector<int16_t> &pcm, uint32_t &rate, std::wstring &from)
+{
+    for (int n = 0; n <= 9; n++) {
+        wchar_t lvn[16];
+        swprintf(lvn, 16, L"level_%02d", n);
+        std::vector<uint8_t> db, wdd;
+        const std::wstring p = levels + lvn + L"\\fpguns\\bg1_gk1";
+        if (!read_file(p + L".db", db) || !read_file(p + L".wdd", wdd)) continue;
+        for (size_t b = (db.size() - 0x100) & ~(size_t)3; b > 0 && b + 0x100 <= db.size() && db.size() - b < 0x10000; b -= 4) {
+            if (rd(db, b) != 0x809) continue;
+            std::vector<uint8_t> dict(db.begin() + b, db.end());
+            uint32_t ds = 0;
+            std::vector<Wave> w;
+            if (!parse(dict, ds, w, false)) continue;
+            for (const Wave &x : w)
+                if (x.name == "bg1_gk1LF" && rd(dict, x.D + 0x18) == 0x120104 && (uint64_t)x.off + x.size <= wdd.size()) {
+                    pcm = adpcm_mono(&wdd[x.off], x.size);
+                    rate = rd(dict, x.D + 0xC);
+                    from = lvn;
+                    return pcm.size() > 1000 && rate >= 8000 && rate <= 48000;
+                }
+        }
+    }
+    return false;
+}
+// host path of the game's bank (no \??\) -> the merged copy, or "" (keep the game's); once per bank and run
+std::wstring merged_for(const std::wstring &bank)
+{
+    static std::mutex m;
+    static std::map<std::wstring, std::wstring> done;
+    std::lock_guard<std::mutex> g(m);
+    auto it = done.find(bank);
+    if (it != done.end()) return it->second;
+    std::wstring &res = done[bank];
+    std::wstring lb = bank;
+    for (wchar_t &c : lb) c = (wchar_t)towlower(c);
+    const size_t lv = lb.rfind(L"\\levels\\level_");
+    if (lv == std::wstring::npos || lv + 26 > lb.size()) return res;
+    const std::wstring level = lb.substr(lv + 8, 8), stg = lb.substr(lv + 17, 8), levels = bank.substr(0, lv + 8); // "level_01", "stg_0001"
+    std::vector<uint8_t> d, s;
+    uint32_t ds = 0;
+    std::vector<Wave> w;
+    if (!read_file(bank, d) || !parse(d, ds, w)) {
+        logf("sound banks: %s - not a bank this port knows, kept", narrow(bank).c_str());
+        return res;
+    }
+    const size_t n0 = w.size();
+    std::string added;
+    bool has_pistol = false;
+    for (const Wave &x : w)
+        if (x.name == "Pstl0") has_pistol = true;
+    for (int n = 0; n <= 9 && !has_pistol; n++) {
+        wchar_t lvn[16];
+        swprintf(lvn, 16, L"level_%02d", n);
+        if (level == lvn) continue;
+        std::vector<uint8_t> t = d;
+        if (read_file(levels + lvn + L"\\stg_0001\\AIWpns.awd", s) && add(t, s, "Pstl0")) {
+            d.swap(t);
+            has_pistol = true;
+            added += " + the enemy pistol shot (Pstl0, from " + narrow(lvn) + ")";
+        }
+    }
+    std::vector<int16_t> pcm;
+    uint32_t rate = 0;
+    std::wstring gfrom;
+    if (glock_shot(levels, pcm, rate, gfrom) && parse(d, ds, w)) {
+        uint8_t desc[0x50];
+        memcpy(desc, &d[w.back().D], 0x50); // an enemy wave's descriptor (16-bit PCM, mono), with the Glock's rate and size
+        const uint32_t bytes = (uint32_t)pcm.size() * 2;
+        for (uint32_t o : {0xCu, 0x28u}) {
+            *(uint32_t *)(desc + o) = rate;
+            *(uint32_t *)(desc + o + 8) = bytes;
+        }
+        std::vector<uint8_t> t = d;
+        if (append(t, desc, (const uint8_t *)pcm.data(), bytes, "GlockE0")) {
+            d.swap(t);
+            char b[160];
+            snprintf(b, sizeof b, " + the players' Glock shot (GlockE0 = bg1_gk1LF from %s, %u Hz, %.2f s)", narrow(gfrom).c_str(), rate,
+                     pcm.size() / (double)rate);
+            added += b;
+        }
+    }
+    if (added.empty()) {
+        logf("sound banks: %s - nothing could be added, kept", narrow(level).c_str());
+        return res;
+    }
+    std::wstring dir = g_cfg.port_dir + L"\\cache";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    dir += L"\\sound";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring out = dir + L"\\" + level + L"_" + stg + L"_AIWpns.awd";
+    HANDLE h = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD put = 0;
+    const bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, d.data(), (DWORD)d.size(), &put, nullptr) && put == d.size();
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (!ok) {
+        logf("sound banks: could not write %s - kept the game's", narrow(out).c_str());
+        return res;
+    }
+    parse(d, ds, w);
+    logf("sound banks: %s's enemy-weapon bank%s -> %s (%u + %u waves, %u bytes)", narrow(level).c_str(), added.c_str(),
+         narrow(out).c_str(), (unsigned)n0, (unsigned)(w.size() - n0), (unsigned)d.size());
+    res = out;
+    return res;
+}
+} // namespace awd
+
 NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, XOBJECT_ATTRIBUTES *oa, XIO_STATUS_BLOCK *iosb,
                      LARGE_INTEGER *alloc, uint32_t attrs, uint32_t share, uint32_t disp, uint32_t opts)
 {
@@ -253,6 +495,20 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
             size_t hslash = r.host_nt.rfind(L'\\');
             r.host_nt = r.host_nt.substr(0, hslash + 1) + L"LO_n_US.xmv";
             logf("[k] %s('%s') -> LO_n_US.xmv (--skip-videos)", what, req.c_str());
+        }
+    }
+    // the enemy-weapon sound bank merge (above): a level bank is served from its copy with the pistol / Glock shots
+    if (r.mount->readonly && r.mount->partition < 0) {
+        static int on = -1;
+        if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_AWD_MERGE", e, sizeof e) && e[0] == '0'); }
+        std::string lp = lower(r.rest);
+        if (on && lp.size() > 10 && lp.compare(lp.size() - 10, 10, "aiwpns.awd") == 0 && lp.find("level_") != std::string::npos &&
+            r.host_nt.compare(0, 4, L"\\??\\") == 0) {
+            std::wstring alt = awd::merged_for(r.host_nt.substr(4));
+            if (!alt.empty()) {
+                r.host_nt = L"\\??\\" + alt;
+                logf("[k] %s('%s') -> %s (merged enemy-weapon sound bank)", what, req.c_str(), narrow(alt).c_str());
+            }
         }
     }
     ACCESS_MASK a = access;
