@@ -25,7 +25,10 @@ What co-op does:
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
 - Silencers are synced: the joiner's silenced shots stay quiet for the enemies, as the host's do, and each player's silencer shows on the partner's character.
 - The partner's character follows their moves: it walks backward when they backpedal, crouches when they crouch (it keeps the standing walk while crouch-moving) and its legs follow a sideways strafe. It aims where the partner looks, reloads like the enemy soldiers, swings its gun when the partner changes weapons and works the shotgun's pump when they fire it.
-- The partner's guns sound at their character, including the player-only ones: the Remington, the sniper rifle, the rocket launcher and the Glock.
+- The partner's guns sound at their character, including the player-only ones: the Remington, the sniper rifle, the rocket launcher and the Glock. A silenced gun sounds silenced.
+- The partner's character sprints with the enemy soldiers' run, blending in and out of the aim pose.
+- Squadmates are synced: the host's squad drives the joiner's, so they stand, move and fight the same on both screens and follow the host.
+- Fences and other breakables break for both players. Fog and light changes stay with the player who walks into them.
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
 - Co-op sprint, a hit marker, and shared cinematic skips.
 - The pause key only opens the menu: the game keeps running for both players, nothing is paused.
