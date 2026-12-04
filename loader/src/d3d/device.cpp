@@ -1942,6 +1942,23 @@ uint32_t __stdcall D3DDevice_Swap(uint32_t Flags)
     capture_frame();
     uint32_t frames = ++g_frame_count;
     memdump_frame(frames);
+    {   // test: BLACK_DEBUG_FRAME_KEY=1 - F10 (window in front) describes every draw of the next frame, as --debug-frame
+        // does, its textures and render targets saved into <working folder>\framedump (lighting: the floodlight's beam,
+        // drawn by a path the lighting never sees - an owner-only place a test run cannot reach)
+        static const bool key = getenv("BLACK_DEBUG_FRAME_KEY") && getenv("BLACK_DEBUG_FRAME_KEY")[0] == '1';
+        static bool was;
+        if (key) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F10) & 0x8000);
+            if (down && !was) {
+                g_cfg.debug_frame = frames + 2, g_cfg.debug_frame_end = 0;
+                if (g_cfg.screenshot_dir.empty()) g_cfg.screenshot_dir = L"framedump";
+                logf("[debug] F10: frame %u will be described (its draws, textures and render targets)", frames + 2);
+            }
+            was = down;
+        }
+    }
     if (g_cfg.debug_frame && frames == (g_cfg.debug_frame_end ? g_cfg.debug_frame_end : g_cfg.debug_frame)) {
         dump_render_targets(frames);
         char tag[32];

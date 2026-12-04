@@ -1169,7 +1169,8 @@ GlowAcc g_gacc[kGlowAcc];
 int g_gacc_n;
 uint32_t g_gacc_frame;
 
-struct Glow { float pos[3], col[3], level, reach, vis, lastw, flick, gate, basey; uint32_t seen, born, flash_f, shot_f, kept; bool used, sparky, follow, on, fire, firetex; }; // kept: last frame held while out of view
+struct Glow { float pos[3], col[3], level, reach, vis, lastw, flick, gate, basey; uint32_t seen, born, flash_f, shot_f, kept; bool used, sparky, follow, on, fire, firetex;
+              uint32_t first, lit, kept_n, effect_f; bool effect; }; // first: made; lit / kept_n: frames it gave a light / was held out of view; effect_f: the last frame an effect was at it (effect: ever) // kept: last frame held while out of view
 uint32_t g_spark_stat[2];
 uint32_t g_steady_swaps; // steady lights newly picked (per-second log) // spark flashes made, frames a spark flash held a light slot
 // owner: "lets turn off the ppl on lamps and lamppost ... interior light ... turn them off too": lamps from light
@@ -1193,11 +1194,20 @@ uint32_t g_glow_stat[3]; // sprites caught, glows made, glows alive
 // mesh is split into its cones (vertices within 4 m of a cone's centre) and a lamp is placed at each cone's top
 // (the light hangs where the beam starts), coloured by the cone's vertex colour. A mesh is analysed once (cached
 // by its data); its lamps stay while it is drawn and fade 60 s after it stops (off screen for long, or a new level).
+bool near_blast(const float p[3], double ms, float r); // below (the game's explosions of the last ms within r; this is inside the file's anonymous namespace)
 struct Lamp { float pos[3], col[3], level, reach, vis, gate, hue[3]; uint32_t seen, born; bool used, on, tex, hued; }; // hue: from its bulb's glow // tex: from a textured ray (its texture's colour)
 // owner: "Find the bulb meshes" (v13r): a lamp's bulb is a small opaque mesh with no texture and no normals, lit by
 // nothing - it shows its own vertex colour (mission 5's ceiling lamp: 192 vertices at the top of its cone, the orange
 // disc). Each one is a glint source at its centre in that colour, once drawn in place for 2 s.
-struct Bulb { float pos[3], col[3], level, vis, gate, p0[3]; uint32_t seen, born, retry; uint64_t model; uint32_t tex; bool used, on, col_read; uint8_t tries; }; // retry: next reading not before; p0: its first vertex when found
+struct Bulb { float pos[3], col[3], level, vis, gate, p0[3], aim[3]; uint32_t seen, born, retry; uint64_t model; uint32_t tex; bool used, on, col_read, fixture, aimed; uint8_t tries; }; // fixture: a self-lit tube light (v14v) // retry: next reading not before; p0: its first vertex when found // aim: a floodlight's beam direction (v14w)
+// where a bulb's glint goes: owner "have the glint spawn 2m below the bulb origin", then "1m below instead of 2m"; a
+// floodlight (a head at a beam's lamp end, v14w): 2 m out along its beam, where its light falls (1 m below a head on
+// the floor is under the floor)
+static void bulb_light_pos(const Bulb &B, float lp[3])
+{
+    if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * 2.0f;
+    else lp[0] = B.pos[0], lp[1] = B.pos[1] - 1.0f, lp[2] = B.pos[2];
+}
 // lamps do not move: a mesh model whose "bulb" moved (a squadmate's weapon / gear and its light cone, mission 5's
 // corridor) is never a bulb again, anywhere
 std::unordered_set<uint64_t> g_moving_models;
@@ -1234,7 +1244,21 @@ std::unordered_map<uint64_t, int> g_bulb_of; // a draw (its data + where it stan
 // small mesh at one is that lamp's bulb / head, whatever its texture or lighting
 constexpr int kApex = 4096; // (was 512: mission 5 filled it - the corridor lamps' cones came later and were never kept)
 float g_apex[kApex][3];
+// v14w: a beam's direction at its lamp end (a floodlight: its light goes out along the beam); 0 0 0 for a plain cone top
+float g_apex_dir[kApex][3];
 int g_apex_n, g_apex_gen; // gen: +1 for every top kept (the list stays the same size once full)
+// the beam direction of the cone top a point is at (near_apex's rule); false: none, or a plain top
+static bool apex_dir_at(const float p[3], float dir[3])
+{
+    for (int i = 0; i < g_apex_n; i++) {
+        float dx = g_apex[i][0] - p[0], dy = g_apex[i][1] - p[1], dz = g_apex[i][2] - p[2];
+        if (dx * dx + dz * dz < 2.25f && dy > -0.5f && dy < 1.0f && (g_apex_dir[i][0] != 0.0f || g_apex_dir[i][1] != 0.0f || g_apex_dir[i][2] != 0.0f)) {
+            memcpy(dir, g_apex_dir[i], 12);
+            return true;
+        }
+    }
+    return false;
+}
 static bool near_apex(const float p[3])
 {
     for (int i = 0; i < g_apex_n; i++) {
@@ -1265,6 +1289,41 @@ uint32_t g_map_sent = ~0u;  // the frame on the texture
 IDirect3DTexture9 *g_map_tex;
 bool g_map_failed;
 uint32_t g_map_lights;
+
+// a cone top kept (a lamp's light starts there: bulb_capture takes the small mesh at it); dir: its beam's direction, or null
+static void keep_apex(const float ap[3], const float *dir, uint32_t n)
+{
+    // (v13w skipped cones within 3 m of the camera - each cone mesh is analysed once, so a lamp walked under before
+    // it was seen from further lost its top for good: the owner's corridor. Moving gear is caught by its bulbs
+    // moving; the table makes room for itself.)
+    for (int q = 0; q < g_apex_n; q++) {
+        float dx = g_apex[q][0] - ap[0], dy = g_apex[q][1] - ap[1], dz = g_apex[q][2] - ap[2];
+        if (dx * dx + dy * dy + dz * dz < 1.0f) {
+            if (dir) memcpy(g_apex_dir[q], dir, 12); // known: a beam's lamp end keeps its direction
+            return;
+        }
+    }
+    if (g_apex_n >= kApex) { // full: the cone top farthest from the camera makes room
+        int far_i = 0;
+        float far_d = -1.0f;
+        for (int q = 0; q < g_apex_n; q++) {
+            const float d = (g_apex[q][0] - g_vp_eye[0]) * (g_apex[q][0] - g_vp_eye[0]) + (g_apex[q][2] - g_vp_eye[2]) * (g_apex[q][2] - g_vp_eye[2]);
+            if (d > far_d) far_d = d, far_i = q;
+        }
+        --g_apex_n;
+        memcpy(g_apex[far_i], g_apex[g_apex_n], 12), memcpy(g_apex_dir[far_i], g_apex_dir[g_apex_n], 12);
+    }
+    if (dir) memcpy(g_apex_dir[g_apex_n], dir, 12);
+    else memset(g_apex_dir[g_apex_n], 0, 12);
+    memcpy(g_apex[g_apex_n++], ap, 12);
+    g_apex_gen++;
+    static const bool tr = getenv("BLACK_PPL_TRACE") && getenv("BLACK_PPL_TRACE")[0] == '1';
+    static uint32_t al;
+    if (tr && al++ < 200) {
+        if (dir) logf("[trace] cone top #%d at %.1f %.1f %.1f (a beam's lamp end, aimed %.2f %.2f %.2f; mesh of %u vertices)", g_apex_n, ap[0], ap[1], ap[2], dir[0], dir[1], dir[2], n);
+        else logf("[trace] cone top #%d at %.1f %.1f %.1f (cone of %u vertices)", g_apex_n, ap[0], ap[1], ap[2], n);
+    }
+}
 
 void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n, int pe, int ce, const float *tint = nullptr)
 {
@@ -1323,6 +1382,85 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
         else cc[m][0] = cc[m][1] = cc[m][2] = 1.0f;
         m++;
     }
+    // v14w (owner: "we can add the lightspot too"): a light cone fades away from its lamp - the lamp is at its brightest
+    // vertices, not at its highest point. Mission 4's floodlights (a box on the floor or on crates, a green beam) come as
+    // ONE additive mesh for every beam in view (1085 vertices: white at the lens, alpha 0.05 15 m out), drawn into a
+    // 160 x 120 buffer and blended in after. Their beams point out and up, so their "tops" were the far, faded ends 4-8 m
+    // up in mid-air (13 of them, the 32 clusters full) and no head ever stood at one. In a mesh with such a fade, the
+    // bright vertices grouped (2 m) are the lamps, each aimed at its faded vertices. Beams that all point down (the
+    // ceiling lamps' cones: their top IS the bright end) keep the rule below.
+    if (!tint && ce >= 0 && m >= 12) {
+        float bmax = 0.0f;
+        for (uint32_t v = 0; v < m; v++) bmax = std::fmax(bmax, std::fmax(std::fmax(cc[v][0], cc[v][1]), cc[v][2]));
+        uint32_t nb = 0, nd = 0;
+        for (uint32_t v = 0; v < m; v++) {
+            const float b = std::fmax(std::fmax(cc[v][0], cc[v][1]), cc[v][2]);
+            if (b >= 0.6f * bmax) nb++;
+            else if (b < 0.15f * bmax) nd++;
+        }
+        if (bmax >= 0.5f && nb >= 3 && nd * 5 >= m) {
+            struct Hd { float sum[3], fsum[3]; uint32_t n, fn; };
+            Hd hd[32];
+            int nh = 0;
+            for (uint32_t v = 0; v < m; v++) {
+                if (std::fmax(std::fmax(cc[v][0], cc[v][1]), cc[v][2]) < 0.6f * bmax) continue;
+                int best = -1;
+                for (int i = 0; i < nh && best < 0; i++) {
+                    const float dx = hd[i].sum[0] / hd[i].n - wp[v][0], dy = hd[i].sum[1] / hd[i].n - wp[v][1], dz = hd[i].sum[2] / hd[i].n - wp[v][2];
+                    if (dx * dx + dy * dy + dz * dz < 4.0f) best = i;
+                }
+                if (best < 0) {
+                    if (nh >= 32) continue;
+                    best = nh++;
+                    memset(&hd[best], 0, sizeof hd[best]);
+                }
+                for (int k = 0; k < 3; k++) hd[best].sum[k] += wp[v][k];
+                hd[best].n++;
+            }
+            for (uint32_t v = 0; v < m; v++) { // each faded vertex: the nearest lamp's beam (within 30 m)
+                if (std::fmax(std::fmax(cc[v][0], cc[v][1]), cc[v][2]) >= 0.15f * bmax) continue;
+                int best = -1;
+                float bd = 900.0f;
+                for (int i = 0; i < nh; i++) {
+                    const float dx = hd[i].sum[0] / hd[i].n - wp[v][0], dy = hd[i].sum[1] / hd[i].n - wp[v][1], dz = hd[i].sum[2] / hd[i].n - wp[v][2];
+                    const float d = dx * dx + dy * dy + dz * dz;
+                    if (d < bd) bd = d, best = i;
+                }
+                if (best < 0) continue;
+                for (int k = 0; k < 3; k++) hd[best].fsum[k] += wp[v][k];
+                hd[best].fn++;
+            }
+            float hp[32][3], hdir[32][3];
+            bool aimed[32] = {}, any_out = false;
+            for (int i = 0; i < nh; i++) {
+                for (int k = 0; k < 3; k++) hp[i][k] = hd[i].sum[k] / hd[i].n;
+                if (hd[i].fn < 3) continue;
+                float d[3], len = 0.0f;
+                for (int k = 0; k < 3; k++) d[k] = hd[i].fsum[k] / hd[i].fn - hp[i][k], len += d[k] * d[k];
+                len = sqrtf(len);
+                if (len < 1.0f) continue;
+                for (int k = 0; k < 3; k++) hdir[i][k] = d[k] / len;
+                aimed[i] = true;
+                if (hdir[i][1] > -0.7f) any_out = true;
+            }
+            if (any_out) {
+                static uint32_t bl;
+                int kept = 0;
+                for (int i = 0; i < nh; i++) {
+                    if (!aimed[i] || hd[i].n < 3) continue;
+                    if (near_blast(hp[i], 2000.0, 10.0f)) continue; // (a blast's cone: as below)
+                    // a beam aimed down keeps the old rule's light (1 m under the head): no direction
+                    keep_apex(hp[i], hdir[i][1] > -0.7f ? hdir[i] : nullptr, n);
+                    kept++;
+                    if (bl < 20) bl++, logf("[ppl] beam lamp at %.1f %.1f %.1f, aimed %.2f %.2f %.2f (%u bright / %u faded vertices; mesh of %u)", hp[i][0], hp[i][1], hp[i][2],
+                                            hdir[i][0], hdir[i][1], hdir[i][2], hd[i].n, hd[i].fn, n);
+                }
+                g_lamp_stat[0]++;
+                if (kept) g_cone_lamps[key] = {}; // analysed once (no cone lamps from beams: lamps light through their heads' bulbs)
+                return;
+            }
+        }
+    }
     for (uint32_t v = 0; v < m; v++) {
         int best = -1;
         for (int i = 0; i < ncl; i++) {
@@ -1378,30 +1516,16 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
         if (tint && c.top - c.low < 1.0f) continue;
         if (!tint && c.n >= 12 && c.top - c.low >= 0.5f) { // an untextured cone (a real one: 12+ vertices, 0.5 m+ tall): its top marks a lamp (bulb_capture)
             float ap[3] = {c.apex[0] / c.an, c.apex[1] / c.an, c.apex[2] / c.an};
-            // (v13w skipped cones within 3 m of the camera - each cone mesh is analysed once, so a lamp walked under before
-            // it was seen from further lost its top for good: the owner's corridor. Moving gear is caught by its bulbs
-            // moving; the table makes room for itself.)
-            bool known = false;
-            for (int q = 0; q < g_apex_n && !known; q++) {
-                float dx = g_apex[q][0] - ap[0], dy = g_apex[q][1] - ap[1], dz = g_apex[q][2] - ap[2];
-                known = dx * dx + dy * dy + dz * dz < 1.0f;
+            // owner: "the grenade explosion flash is still taken as a lamp": a grenade's blast draws a cone-shaped mesh (172
+            // vertices; the level's lamp cones are 574) - up to 5 "cone tops" 0.1-0.25 s after the explosion, 0-7 m above
+            // it - and the debris / blast pieces beside them became bulbs (lamps) that stayed (mission 4 trace: bulbs 0-7.6 s
+            // after, still lit). A cone that appears within 2 s and 10 m of one of the game's explosions is the blast.
+            if (near_blast(ap, 2000.0, 10.0f)) {
+                static uint32_t bl;
+                if (bl++ < 20) logf("[ppl] cone at %.1f %.1f %.1f (%u vertices) is an explosion's: not a lamp's light cone", ap[0], ap[1], ap[2], n);
+                continue;
             }
-            if (!known && g_apex_n >= kApex) { // full: the cone top farthest from the camera makes room
-                int far_i = 0;
-                float far_d = -1.0f;
-                for (int q = 0; q < g_apex_n; q++) {
-                    const float d = (g_apex[q][0] - g_vp_eye[0]) * (g_apex[q][0] - g_vp_eye[0]) + (g_apex[q][2] - g_vp_eye[2]) * (g_apex[q][2] - g_vp_eye[2]);
-                    if (d > far_d) far_d = d, far_i = q;
-                }
-                memcpy(g_apex[far_i], g_apex[--g_apex_n], 12);
-            }
-            if (!known && g_apex_n < kApex) {
-                memcpy(g_apex[g_apex_n++], ap, 12);
-                g_apex_gen++;
-                static const bool tr = getenv("BLACK_PPL_TRACE") && getenv("BLACK_PPL_TRACE")[0] == '1';
-                static uint32_t al;
-                if (tr && al++ < 200) logf("[trace] cone top #%d at %.1f %.1f %.1f (cone of %u vertices)", g_apex_n, ap[0], ap[1], ap[2], n);
-            }
+            keep_apex(ap, nullptr, n);
         }
         if (!lamp_glints()) continue; // the cones' own lights: off (v13r)
         // the light halfway down the cone, where its beam lands (floodlights stand 20 m above the ground: a light at
@@ -1486,6 +1610,8 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
 }
 
 } // namespace
+
+bool texture_content_key(Resource *r, uint32_t out[3]); // texture.cpp: its content key, width, height
 
 // pos / col: float4 per vertex at the given strides (in floats); col may be null (white)
 namespace { bool near_blast(const float p[3], double ms, float r); } // below
@@ -1787,7 +1913,19 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
         at[k] = (lo[k] + hi[k]) * 0.5f;
     }
     if (best > (on == 2 ? 100.0f : 36.0f)) return; // within 10 m of the camera, 6 m of a point
+    if (hi[0] - lo[0] > 1000.0f || hi[1] - lo[1] > 1000.0f) return; // the sky (drawn around the camera: a new line every time)
     const uint32_t *rs = render_state();
+    {   // each draw once per 10 s (its texture, program, count, blend and where it stands): the 4000 lines filled with the
+        // same room's draws before the owner reached the thing to look at (the floodlight, v14w)
+        static std::unordered_map<uint64_t, uint32_t> seen;
+        uint64_t k = (uint64_t)(uintptr_t)g_st.textures[0] * 1000003ull ^ (uint64_t)(uintptr_t)vs * 7919ull ^ (uint64_t)n << 40 ^
+                     (uint64_t)rs[XRS_ALPHABLENDENABLE] << 63 ^ (uint64_t)rs[XRS_DESTBLEND] << 50;
+        for (int q = 0; q < 3; q++) k = k * 1000003ull ^ (uint64_t)(int64_t)floorf(at[q]);
+        auto it = seen.find(k);
+        if (it != seen.end() && f - it->second < 600) return;
+        seen[k] = f;
+        if (seen.size() > 20000) seen.clear();
+    }
     float t[3] = {0, 0, 0};
     bool known = texture_average(t);
     char decl[120];
@@ -1825,10 +1963,12 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
             gw += snprintf(gb + gw, sizeof gb - gw, " | %.1f %.1f %.1f low %.1f x%.0f", cg[g][0] / cg[g][3], cg[g][1] / cg[g][3], cg[g][2] / cg[g][3], cg[g][4], cg[g][3]);
         logf("%s", gb);
     }
-    logf("[ppl] spot draw%s f %u: %u verts, box %.1f m away, centre %.1f %.1f %.1f size %.1f | blend %u (%x/%x) zwrite %u ztest %u alphatest %u ref %u | tex %p modes %x avg %s%.2f %.2f %.2f | vs %p %s",
-         immediate ? " (immediate)" : "", f, n, sqrtf(best), at[0], at[1], at[2], std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]), rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND], rs[XRS_ZWRITEENABLE], rs[XRS_ZENABLE],
-         rs[XRS_ALPHATESTENABLE], rs[XRS_ALPHAREF], (const void *)g_st.textures[0], rs[XRS_PSTEXTUREMODES], known ? "" : "?", t[0], t[1], t[2],
-         (const void *)vs, decl);
+    uint32_t tk[3] = {0, 0, 0};
+    texture_content_key(g_st.textures[0], tk);
+    logf("[ppl] spot draw%s f %u: %u verts, box %.1f m away, centre %.1f %.1f %.1f size %.1f (x %.2f y %.2f z %.2f) | blend %u (%x/%x) zwrite %u ztest %u alphatest %u ref %u | tex %p key %08x %ux%u modes %x avg %s%.2f %.2f %.2f | vs %p %u instr %s",
+         immediate ? " (immediate)" : "", f, n, sqrtf(best), at[0], at[1], at[2], std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]), hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND], rs[XRS_ZWRITEENABLE], rs[XRS_ZENABLE],
+         rs[XRS_ALPHATESTENABLE], rs[XRS_ALPHAREF], (const void *)g_st.textures[0], tk[0], tk[1], tk[2], rs[XRS_PSTEXTUREMODES], known ? "" : "?", t[0], t[1], t[2],
+         (const void *)vs, vs->program_insts, decl);
 }
 
 namespace { void fire_site_from_draw(const float p[3]); } // the fire sites (below)
@@ -1858,6 +1998,8 @@ static void env_fire_capture(const VertexShader *vs, const float *conv, uint32_t
     fire_site_from_draw(p);
 }
 
+namespace { static bool near_effect_emitter(const float p[3], uint32_t f); static bool near_burst_emitter(const float p[3], uint32_t f); } // below, by the emitters (in the file's anonymous namespace)
+
 static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n)
 {
     if (!vs || !vs->program || n < 6 || n > 2048 || g_fov_viewmodel || !g_vp_ok || g_frame_count.load() - g_vp_frame > 1) return;
@@ -1873,6 +2015,11 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     if (pe < 0) return;
     // an emissive bulb (untextured, unlit, vertex-coloured: mission 5's), or any small mesh at a cone top (below)
     const bool emissive = !g_st.textures[0] && !normals && ce >= 0;
+    // owner: "can we add these type of bulb, there not too bright" (mission 4's ceiling tube lights): a self-lit piece of the
+    // level - textured, vertex-coloured, no normals, the game's short unlit program (9 instructions), small - with a bright
+    // texture is a light fixture, cone or not (the tubes: 48 vertices, tex 82CBFA80, -302.1 27.4 -5.3)
+    static const bool fixtures_off = getenv("BLACK_PPL_FIXTURES") && getenv("BLACK_PPL_FIXTURES")[0] == '0'; // tests: no tube lights
+    const bool fixture_draw = !fixtures_off && g_st.textures[0] && !normals && ce >= 0 && vs->program_insts <= 12 && n <= 200;
     if (!emissive && (n > 600 || !g_apex_n)) return; // a lamp's head is small (192 / 378 vertices); no cone top known yet
     // owner: "lets stop treating pickups as bulb": weapons / ammo lying about (and squadmates' gear) are game objects,
     // drawn with the objects' lit vertex program (32 instructions: its own world matrix); every lamp head is level
@@ -1977,6 +2124,27 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
                     if (gl++ < 10) logf("[ppl] bulb at %.1f %.1f %.1f moved with %d others at once: the camera's reading - not banned", B.pos[0], B.pos[1], B.pos[2], no);
                 }
             }
+            {   // BLACK_PPL_TEST_BULBMOVE=<frame> (tests): the first bulb drawn at that frame or later counts as moving
+                static const uint32_t tmove = getenv("BLACK_PPL_TEST_BULBMOVE") ? (uint32_t)atoi(getenv("BLACK_PPL_TEST_BULBMOVE")) : 0u;
+                static bool tdone;
+                if (tmove && !tdone && f >= tmove) tdone = true, q.moves = 10, logf("[ppl] test: bulb at %.1f %.1f %.1f made to move", B.pos[0], B.pos[1], B.pos[2]);
+            }
+            // owner: "seems like some bulb didnt get picket up for ppl": one ceiling lamp head that moved (shot, swinging,
+            // broken - 347.9 s in the owner's mission 4) banned its model and texture, and with them its 7 still copies. A
+            // model with copies that have stayed put for 10 s is a lamp: only the one that moved is dropped.
+            if (q.moves >= 10) {
+                int still = 0;
+                for (int k = 0; k < kBulbs; k++)
+                    if (k != it->second && g_bulb[k].used && f - g_bulb[k].born >= 600 && (g_bulb[k].model == B.model || (B.tex && g_bulb[k].tex == B.tex))) still++;
+                if (still) {
+                    static uint32_t sl;
+                    if (sl++ < 20)
+                        logf("[ppl] bulb at %.1f %.1f %.1f keeps moving: dropped - %d still copies of its model / texture %08X stay lamps", B.pos[0], B.pos[1], B.pos[2], still, B.tex);
+                    B.used = false;
+                    it->second = -1;
+                    return;
+                }
+            }
             if (q.moves >= 10) {
                 g_moving_models.insert(B.model);
                 if (B.tex) { // every bulb with its texture goes too (another detail level of the same head)
@@ -2010,12 +2178,27 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
                 float dx = g_apex[i][0] - w0[0], dy = g_apex[i][1] - w0[1], dz = g_apex[i][2] - w0[2];
                 best = std::fmin(best, sqrtf(dx * dx + dy * dy + dz * dz));
             }
-            logf("[trace] bulb candidate at %.1f %.1f %.1f: %u vertices, tex %08X normals %d colour %d, emissive %d, nearest cone top %.1f m (%d known)", w0[0], w0[1],
-                 w0[2], n, (uint32_t)(uintptr_t)g_st.textures[0], (int)normals, ce >= 0, (int)emissive, best, g_apex_n);
+            logf("[trace] bulb candidate at %.1f %.1f %.1f: %u vertices, tex %08X normals %d colour %d, emissive %d, nearest cone top %.1f m (%d known), world space %d, vs %u instr", w0[0], w0[1],
+                 w0[2], n, (uint32_t)(uintptr_t)g_st.textures[0], (int)normals, ce >= 0, (int)emissive, best, g_apex_n, (int)ppl_draw_in_world_space(), vs->program_insts);
         }
     }
     if (g_moving_models.count(model) || (g_st.textures[0] && g_moving_tex.count((uint32_t)(uintptr_t)g_st.textures[0]))) { g_bulb_of[key] = -1; return; } // a model / texture seen moving: not a lamp
-    if (!emissive && !near_apex(w0) && !near_spot(w0, model)) { g_bulb_of[key] = -(g_apex_gen + 2); return; } // not at a lamp (with the cone tops known now)
+    float tex_avg[3] = {1, 1, 1};
+    // the tubes' texture is a cool white (0.68 0.75 0.74: fluorescent); neutral and warm greys (mission 5's 82B59100 0.79, mission
+    // 4's 82D35600 0.58 0.56 0.52 - small pieces high up, not known to be lamps) are not taken
+    const bool fixture = fixture_draw && texture_average(tex_avg) && 0.299f * tex_avg[0] + 0.587f * tex_avg[1] + 0.114f * tex_avg[2] >= 0.5f &&
+                         tex_avg[1] >= tex_avg[0] + 0.03f && tex_avg[2] >= tex_avg[0] + 0.03f;
+    if (!emissive && !fixture && !near_apex(w0) && !near_spot(w0, model)) { g_bulb_of[key] = -(g_apex_gen + 2); return; } // not at a lamp (with the cone tops known now)
+    // owner: "i still noticed one lamp created maybe by an enemy muzzle flash": the pieces of a shot lamp (EX_G_ELEC, an
+    // electrical burst) and of blasts appeared at cone tops mid-fight and became bulbs; one that came to rest stayed lit. A
+    // new bulb at a live effect (impacts, bursts, explosions: the game's effect list) or at a recent blast is that effect's
+    // debris - never a lamp (this draw, for good)
+    if (near_burst_emitter(w0, f) || near_blast(w0, 3000.0, 8.0f)) { // (bursts only: impacts by a lamp are not its debris - a lamp head first seen while shots hit by it was taken)
+        g_bulb_of[key] = -1;
+        static uint32_t dl;
+        if (dl++ < 20) logf("[ppl] bulb candidate at %.1f %.1f %.1f (%u vertices, tex %08X) is at a burst or blast: debris, not a lamp", w0[0], w0[1], w0[2], n, (uint32_t)(uintptr_t)g_st.textures[0]);
+        return;
+    }
     { // nothing right at the camera: the player's own model / weapon (a lamp is found from further away first)
         const float ex = w0[0] - g_vp_eye[0], ey = w0[1] - g_vp_eye[1], ez = w0[2] - g_vp_eye[2];
         if (ex * ex + ey * ey + ez * ez < 6.25f) return; // (not cached: looked at again from further away)
@@ -2038,8 +2221,13 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
         const float size = std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]);
         for (int k = 0; k < 3; k++) sum[k] /= m, col[k] /= m;
         const float bright = std::fmax(std::fmax(col[0], col[1]), col[2]);
-        // emissive: under 3 m and bright; at a cone top: under 1.5 m (its colour comes from the screen anyway)
-        if (size > 0.05f && (emissive ? size < 3.0f && bright >= 0.3f : size < 1.5f)) {
+        // emissive: under 3 m and bright; at a cone top: under 1.5 m (its colour comes from the screen anyway); a fixture under 2 m.
+        // An emissive bulb has a body: 12+ vertices and 4 cm+ across its second extent - the tracers (8 vertices, a 0.78 m line
+        // 1 cm thick: "a lamp created maybe by an enemy muzzle flash") are not one.
+        float ext[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
+        std::sort(ext, ext + 3);
+        const bool body = n >= 12 && ext[1] >= 0.04f;
+        if (size > 0.05f && (emissive ? size < 3.0f && bright >= 0.3f && body : fixture ? size >= 0.8f && size < 2.2f : size < 1.5f)) { // (a tube: long)
             for (int k = 0; k < kBulbs && idx < 0; k++) { // the same bulb (another piece / draw): within 1.5 m
                 if (!g_bulb[k].used) continue;
                 float dx = g_bulb[k].pos[0] - sum[0], dy = g_bulb[k].pos[1] - sum[1], dz = g_bulb[k].pos[2] - sum[2];
@@ -2073,20 +2261,34 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
                     B.used = true, B.born = f, B.vis = -1.0f, B.model = model, B.tex = (uint32_t)(uintptr_t)g_st.textures[0];
                     memcpy(B.p0, w0, 12);
                     memcpy(B.pos, sum, 12);
+                    if (!emissive && !fixture && apex_dir_at(w0, B.aim)) { // a floodlight's head (at a beam's lamp end)
+                        B.aimed = true;
+                        static uint32_t fl;
+                        if (fl++ < 20) logf("[ppl] floodlight at %.1f %.1f %.1f: %u vertices, %.1f m, tex %08X, aimed %.2f %.2f %.2f", sum[0], sum[1], sum[2], n, size,
+                                            (uint32_t)(uintptr_t)g_st.textures[0], B.aim[0], B.aim[1], B.aim[2]);
+                    }
                     if (!emissive && !near_spot(w0, model)) { // remembered (2048, the oldest goes)
                         LampSpot &q = g_spot[g_spot_n++ % 2048];
                         memcpy(q.p, w0, 12), q.model = model;
                     }
                     for (int k = 0; k < 3; k++) B.col[k] = bright > 0 ? col[k] / bright : 1.0f;
                     B.level = emissive ? std::fmin(bright, 1.0f) : 1.0f;
+                    if (fixture && !near_apex(w0)) { // a tube light: its texture's colour, half a lamp's level ("not too bright")
+                        const float tm = std::fmax(std::fmax(tex_avg[0], tex_avg[1]), std::fmax(tex_avg[2], 1e-3f));
+                        for (int k = 0; k < 3; k++) B.col[k] = tex_avg[k] / tm;
+                        B.level = 0.5f, B.fixture = true, B.col_read = true;
+                        static uint32_t fl;
+                        if (fl++ < 40) logf("[ppl] light fixture at %.1f %.1f %.1f: %u vertices, %.1f m, tex %08X (texture %.2f %.2f %.2f)", sum[0], sum[1], sum[2], n, size,
+                                            (uint32_t)(uintptr_t)g_st.textures[0], tex_avg[0], tex_avg[1], tex_avg[2]);
+                    }
                     static uint32_t bl; // (short and few: a log write can stall the game - 555 / 655 ms frames)
                     static const bool all = getenv("BLACK_PPL_BULBLOG") && getenv("BLACK_PPL_BULBLOG")[0] == '1';
                     if (all) {
                         const uint32_t *rs = render_state();
-                        logf("[bulblog] %s at %.2f %.2f %.2f: %u verts, size %.2f (%.2f x %.2f x %.2f), tex %08X normals %d colour %.2f %.2f %.2f, blend %u zwrite %u, vs %p, model %016llX",
+                        logf("[bulblog] %s at %.2f %.2f %.2f: %u verts, size %.2f (%.2f x %.2f x %.2f), tex %08X normals %d colour %.2f %.2f %.2f, blend %u zwrite %u, vs %p, model %016llX, world space %d",
                              emissive ? "emissive" : "cone-top", sum[0], sum[1], sum[2], n, size, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2],
                              (uint32_t)(uintptr_t)g_st.textures[0], (int)normals, col[0], col[1], col[2], rs[XRS_ALPHABLENDENABLE], rs[XRS_ZWRITEENABLE],
-                             (const void *)vs, (unsigned long long)model);
+                             (const void *)vs, (unsigned long long)model, (int)ppl_draw_in_world_space());
                         char e[200];
                         int w = snprintf(e, sizeof e, "[bulblog]   vs: %u instructions, %u inputs:", vs->program_insts, vs->num_elements);
                         for (uint32_t q = 0; q < vs->num_elements && w < 180; q++) w += snprintf(e + w, sizeof e - w, " r%u/%02X", vs->elements[q].reg, vs->elements[q].xtype);
@@ -2207,6 +2409,8 @@ bool near_effect_light(const float p[3])
     return false;
 }
 
+static bool near_effect_emitter(const float p[3], uint32_t f); // below, by the emitters
+
 void update_glows(uint32_t f)
 {
     static uint32_t done;
@@ -2252,6 +2456,7 @@ void update_glows(uint32_t f)
                 Glow &g = g_glow[best];
                 g.used = true, g.born = f, g.kept = 0, g.level = level, g.vis = -1.0f, g.on = false, g.gate = 0.0f, g.basey = a.lo[1];
                 g.lastw = 0, g.flash_f = 0, g.shot_f = f, g.sparky = recent_shot, g.flick = 0, g.follow = a.by_cam, g.fire = false, g.firetex = false;
+                g.first = f, g.lit = 0, g.kept_n = 0, g.effect = recent_shot, g.effect_f = recent_shot ? f : 0;
                 memcpy(g.pos, p, 12);
                 g_glow_stat[1]++;
                 burst = true;
@@ -2266,6 +2471,18 @@ void update_glows(uint32_t f)
             // (fire textures too: muzzle flashes use one - mission 0: a "fire" at an enemy shooter, -74 -3 36)
             const bool at_effect = near_effect_light(p);
             if (at_effect) g_glow[best].sparky = true, g_glow[best].shot_f = f;
+            // owner: "some explosions and bullet sparks flash leave lights open when it shouldnt" ("the new ppl light borrow
+            // colors from nearby glow might be the cause"): their sprites (sparks, debris, smoke, embers) made glows that
+            // outlived the "sparky" guess (1 s without a shot, or 2 s on screen) and got a light in their own colour after
+            // the flash - lit while the debris faded, and held on for up to 60 s once out of view. The game's own effect
+            // list says what they are: a glow at a live effect that is not a flame (IM_ impacts, MZ_ muzzle flashes, EX_
+            // explosions, smoke ...) is that effect's sprites. It gives no light and is not held out of view until no
+            // effect has been at it for 10 s (lamp halos never meet one; fires are the flame emitters' sites).
+            static const bool eg_off = getenv("BLACK_PPL_EFFECTGLOW") && getenv("BLACK_PPL_EFFECTGLOW")[0] == '0';
+            if (!eg_off && (at_effect || (burst && recent_shot) || near_effect_emitter(p, f))) {
+                g_glow[best].effect_f = f;
+                g_glow[best].effect = true;
+            }
             if (burst && recent_shot) g_glow[best].shot_f = f;
             // owner: "sparks doesnt produce flash anymore" - the spark texture IS the fire texture (81F2B100), so the
             // texture cannot tell them apart - and "fire particle effect ... spawn after a car explosion": a glow born
@@ -2343,13 +2560,22 @@ void update_glows(uint32_t f)
         if (!g.used) continue;
         // a lasting glow (2 s, not sparky) out of view is kept as it was (the game draws no sprites off screen: it died
         // when the player looked away and came back seconds later); it fades only when on screen and not drawn
-        if (!g.sparky && !g.follow && f - g.born >= 120 && f - g.seen > 2 && f - g.seen < 3600) {
+        const bool effect_now = g.effect_f && f - g.effect_f < 600; // an effect's sprites (10 s): not held out of view
+        if (!g.sparky && !g.follow && !effect_now && f - g.born >= 120 && f - g.seen > 2 && f - g.seen < 3600) {
             float v[3];
             const bool in_view = world_to_view(g.pos, v) && v[2] > 0.5f && fabsf(v[0]) < v[2] * g_inv_p00 * 1.05f && fabsf(v[1]) < v[2] * g_inv_p11 * 1.05f;
-            if (!in_view) { g.kept = f; alive++; continue; } // (60 s at most since last drawn: then a new level)
+            if (!in_view) { g.kept = f; g.kept_n++; alive++; continue; } // (60 s at most since last drawn: then a new level)
         }
         if (f - g.seen > 2) g.level *= 0.7f; // its sprites stopped: fade out
-        if (f - g.seen > 30 || g.level < 0.01f) { g.used = false; continue; }
+        if (f - g.seen > 30 || g.level < 0.01f) {
+            static const bool glog = getenv("BLACK_PPL_GLOWLOG") != nullptr; // tests: each lit glow's life when it ends
+            static uint32_t ng;
+            if (glog && (g.lit || f - g.first >= 60) && ng++ < 400)
+                logf("[ppl] glow ended at %.1f %.1f %.1f: %.1f s, lit %u frames, kept out of view %u, %s%s%s hue %.2f %.2f %.2f", g.pos[0], g.pos[1], g.pos[2], (f - g.first) / 60.0f, g.lit,
+                     g.kept_n, g.effect ? "made by an effect" : "steady from the start", g.fire ? " fire" : "", g.firetex ? "(blast)" : "", g.col[0], g.col[1], g.col[2]);
+            g.used = false;
+            continue;
+        }
         alive++;
     }
     g_glow_stat[2] = alive;
@@ -2383,6 +2609,33 @@ static float wall_gate(float t, float &vis, bool &on, float &gate)
 struct Emitter { uint32_t inst, def, born, seen, obj; float pos[3], score, maxscore, vis, gate; bool used, on, fire, impact, flame; char name[16]; };
 Emitter g_em[128];
 uint32_t g_em_live, g_em_fires, g_em_attached; // (g_em_ok: above, by g_glow_now)
+
+// A live effect emitter (this frame's or the last) that is not a flame near p: within 6 m of an explosion (EX_*: its
+// debris flies), 3 m of any other (impacts, muzzle flashes, smoke ...). Flames are fires (their sites give the light).
+// A live explosion / burst effect (EX_*: grenades, a shot lamp's electrical burst EX_G_ELEC ...) within 6 m of p
+static bool near_burst_emitter(const float p[3], uint32_t f)
+{
+    if (!g_em_ok) return false;
+    for (const Emitter &e : g_em) {
+        if (!e.used || f - e.seen > 1 || !(e.name[0] == 'E' && e.name[1] == 'X' && e.name[2] == '_')) continue;
+        const float dx = e.pos[0] - p[0], dy = e.pos[1] - p[1], dz = e.pos[2] - p[2];
+        if (dx * dx + dy * dy + dz * dz < 36.0f) return true;
+    }
+    return false;
+}
+
+static bool near_effect_emitter(const float p[3], uint32_t f)
+{
+    static const bool off = getenv("BLACK_PPL_EFFECTGLOW") && getenv("BLACK_PPL_EFFECTGLOW")[0] == '0'; // tests: the old rule (sparky only)
+    if (!g_em_ok || off) return false;
+    for (const Emitter &e : g_em) {
+        if (!e.used || e.flame || f - e.seen > 1) continue;
+        const float r = e.name[0] == 'E' && e.name[1] == 'X' && e.name[2] == '_' ? 6.0f : 3.0f;
+        const float dx = e.pos[0] - p[0], dy = e.pos[1] - p[1], dz = e.pos[2] - p[2];
+        if (dx * dx + dy * dy + dz * dz < r * r) return true;
+    }
+    return false;
+}
 // Effect instances live only a few seconds (mission 0: all under 5 s) - a burning fire is effects respawned at one spot.
 // A fire SITE is a place where orange-rising emitters keep appearing: it burns from 0.5 s after it starts, and fades
 // out over 2 s after the last one (the light: 4 m above it, strobing).
@@ -3159,6 +3412,7 @@ void frame_world_lights()
         // second of continuous presence - fires and lamps; spark bursts (and the muzzle / explosion sprites, which
         // have lights of their own) never get there
         if (f - g.born < (g.firetex ? 10u : 30u) || g.sparky || g.follow) continue;
+        if (g.effect_f && f - g.effect_f < 600 && !(g.fire && !g_em_ok)) continue; // an effect's sprites: no light of their own (the effect has its flash)
         if (g.fire && g_em_ok) continue; // the emitter fires below replace the particle-cluster guess
         if (!g.fire && !ppl_high()) continue; // a lamp halo: a reflect-only light (its glint) - LIGHTING HIGH only
         live++;
@@ -3181,6 +3435,7 @@ void frame_world_lights()
         // owner: "the light source should stay on at all times to prevent diming and flashing bugs": lamps and lasting
         // glows are not dimmed by the wall check (its share moved with the camera); the shadow cube still darkens
         // what the strongest light cannot see
+        g.lit++;
         Cand &k = c[n++];
         memcpy(k.v.pos, v, 12);
         memcpy(k.v.wpos, lp, 12);
@@ -3244,7 +3499,8 @@ void frame_world_lights()
         for (int t = 0; t < kBulbs && bulb_budget > 0; t++) {
             Bulb &B = g_bulb[bcur++ % kBulbs];
             if (!B.used || f - B.born < 60) continue;
-            const float lp[3] = {B.pos[0], B.pos[1] - 1.0f, B.pos[2]};
+            float lp[3];
+            bulb_light_pos(B, lp);
             vis_for(lp, f, bulb_budget);
         }
     }
@@ -3260,11 +3516,13 @@ void frame_world_lights()
         if (f - B.born < 60 || n >= 512) continue; // in place for 1 s first (was 2)
         if (!ppl_high()) continue; // a bulb: a reflect-only light (its glint) - LIGHTING HIGH only
         live++;
-        // owner: "have the glint spawn 2m below the bulb origin", then "1m below instead of 2m"
-        const float lp[3] = {B.pos[0], B.pos[1] - 1.0f, B.pos[2]};
+        float lp[3];
+        bulb_light_pos(B, lp);
         float v[3];
         if (!world_to_view(lp, v)) { dg_bunpl++; continue; }
-        const float reach = 8.0f;
+        // a tube light: 4 m (owner: "had some fps drops" - 40 tubes in mission 4's hall, 8 m each, put most pixels in reach of 10+
+        // lights: 16.7 ms a frame there on ULTRA vs 7.2 without them); a floodlight: 10 m (its beam is 15 m long)
+        const float reach = B.fixture ? 4.0f : B.aimed ? 10.0f : 8.0f;
         float d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
         if (!(d2 <= 400.0f * 400.0f)) { dg_bfar++; continue; } // (NaN too; 400 m: owner "much futher draw distance", was 200) // owner: "extend the drawing distance of the ppl glint by a far greater distance" (was 48 m)
         float lv = B.level * glow_gain;
@@ -3277,7 +3535,8 @@ void frame_world_lights()
         // its model's colour; not read yet: a neutral warm white meanwhile (it was no glint at all)
         auto mi = g_bulb_model.find(B.model);
         float mcol[3] = {1.0f, 0.85f, 0.65f}, mm = 1.0f;
-        if (mi != g_bulb_model.end() && mi->second.n > 0) {
+        if (B.fixture) memcpy(mcol, B.col, 12); // a tube light: its texture's colour (never read from the screen)
+        else if (mi != g_bulb_model.end() && mi->second.n > 0) {
             mm = 0;
             for (int q = 0; q < 3; q++) mcol[q] = mi->second.acc[q] / mi->second.n, mm = std::fmax(mm, mcol[q]);
         }

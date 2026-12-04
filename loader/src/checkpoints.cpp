@@ -25,6 +25,7 @@
 #include "xbe.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -210,10 +211,20 @@ extern "C" void __cdecl cpt_taken(uint8_t *record)
 extern "C" void __cdecl cpt_world_init(uint8_t *g)
 {
     const Snapshot &s = g_snap;
-    bool asked = g_requested;
+    // test: BLACK_TEST_CHECKPOINT=1 - the first mission start (a scripted one, COOP_FORCE_LEVEL) begins at the kept
+    // checkpoint, whatever difficulty the script picked (scripted runs reaching a place a ghost route cannot: its
+    // level parts load with the mission's scripts)
+    static bool test_once = getenv("BLACK_TEST_CHECKPOINT") && getenv("BLACK_TEST_CHECKPOINT")[0] == '1';
+    const bool test = test_once && s.have && g[0x2020C] == s.level;
+    test_once = false;
+    bool asked = g_requested || test;
     g_requested = g_pending = false;
     if (!asked) return;
     bool own = at<uint8_t>(0x002F3BF8) != 0;
+    if (test && *(int32_t *)(g + 0x2014C) != s.difficulty) {
+        logf("checkpoints: test: difficulty %d -> the checkpoint's %d", *(int32_t *)(g + 0x2014C), s.difficulty);
+        *(int32_t *)(g + 0x2014C) = s.difficulty;
+    }
     if (!s.have || own || g[0x2020C] != s.level || *(int32_t *)(g + 0x2014C) != s.difficulty) {
         logf("checkpoints: CONTINUE LAST GAME, but this start is not its mission (level %d / %d, difficulty %d / %d, own %d)",
              g[0x2020C], s.level, *(int32_t *)(g + 0x2014C), s.difficulty, (int)own);

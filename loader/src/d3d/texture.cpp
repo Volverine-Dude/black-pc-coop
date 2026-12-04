@@ -9,6 +9,7 @@
 #include "perf.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <utility>
 #include <cstring>
@@ -479,6 +480,29 @@ IDirect3DBaseTexture9 *create_and_upload(Resource *r, Palette *pal, bool *recolo
 }
 
 } // namespace
+
+// A texture's content key (as the recolour rules use) and size: the same image keeps its key from session to session,
+// its address does not (lighting diagnostics: BLACK_PPL_SPOT). Small textures only (<= 256 KB); cached by address.
+bool texture_content_key(Resource *r, uint32_t out[3])
+{
+    if (!r || resource_type(r) != RTYPE_TEXTURE) return false;
+    auto *pc = (PixelContainer *)r;
+    if (pc->Format & FMT_CUBEMAP) return false;
+    static std::unordered_map<const void *, std::array<uint32_t, 4>> cache;
+    auto it = cache.find(r);
+    if (it == cache.end()) {
+        std::array<uint32_t, 4> e = {0, 0, 0, 0};
+        uint32_t d, l;
+        pixel_container_dims(pc, &e[1], &e[2], &d, &l);
+        const uint32_t bytes = total_bytes(pc);
+        if (bytes <= 256 * 1024 && safe_content_key((const uint8_t *)phys_to_virt(pc->Data), bytes, e[1], e[2], fmt_of(pc), &e[0])) e[3] = 1;
+        if (cache.size() > 8192) cache.clear();
+        it = cache.emplace(r, e).first;
+    }
+    if (!it->second[3]) return false;
+    memcpy(out, it->second.data(), 12);
+    return true;
+}
 
 void pixel_container_dims(const PixelContainer *pc, uint32_t *w, uint32_t *h, uint32_t *d, uint32_t *levels)
 {
