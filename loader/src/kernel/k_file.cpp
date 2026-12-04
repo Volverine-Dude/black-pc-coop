@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+volatile char g_coop_fp_bank[16];   // the player gun bank opened last ("bg1_ak1"), see open_common
+volatile uint32_t g_coop_fp_bank_seq;   // +1 on each player gun bank open
 namespace {
 
 constexpr uint32_t FILE_OPEN_ = 1, FILE_OPEN_IF_ = 3;
@@ -289,7 +291,12 @@ bool append(std::vector<uint8_t> &d, const uint8_t *desc, const uint8_t *sample,
         if (x.name == name) return false;
     const Wave last = dw.back();
     const uint32_t nl = (((uint32_t)name.size() + 4) & ~3u) + 4, D = last.end, H = D + 0x50, E = H + 0x18 + nl;
-    if (E + 0x50 > ds) return false; // no room before the data
+    if (E + 0x50 > ds) {   // no room before the data: the data moves down 0x800 (its offsets count from the data start)
+        const uint32_t grow = ((E + 0x50 - ds) + 0x7FF) & ~0x7FFu;
+        d.insert(d.begin() + ds, grow, 0);
+        ds += grow;
+        wr(d, 8, ds); wr(d, 0x28, ds);
+    }
     for (uint32_t i = D; i < D + 0x50; i++)
         if (d[i]) return false; // not the zeroed slot
     uint32_t mx = 0;
@@ -366,13 +373,13 @@ std::vector<int16_t> adpcm_mono(const uint8_t *b, uint32_t size)
     return out;
 }
 // the players' Glock shot as 16-bit PCM, from any level's fpguns\bg1_gk1.db (its wave list, at the end) + .wdd (the data)
-bool glock_shot(const std::wstring &levels, std::vector<int16_t> &pcm, uint32_t &rate, std::wstring &from)
+bool glock_shot(const std::wstring &levels, std::vector<int16_t> &pcm, uint32_t &rate, std::wstring &from, const char *wave = "bg1_gk1LF", const wchar_t *bank = L"bg1_gk1")
 {
     for (int n = 0; n <= 9; n++) {
         wchar_t lvn[16];
         swprintf(lvn, 16, L"level_%02d", n);
         std::vector<uint8_t> db, wdd;
-        const std::wstring p = levels + lvn + L"\\fpguns\\bg1_gk1";
+        const std::wstring p = levels + lvn + L"\\fpguns\\" + bank;
         if (!read_file(p + L".db", db) || !read_file(p + L".wdd", wdd)) continue;
         for (size_t b = (db.size() - 0x100) & ~(size_t)3; b > 0 && b + 0x100 <= db.size() && db.size() - b < 0x10000; b -= 4) {
             if (rd(db, b) != 0x809) continue;
@@ -381,7 +388,7 @@ bool glock_shot(const std::wstring &levels, std::vector<int16_t> &pcm, uint32_t 
             std::vector<Wave> w;
             if (!parse(dict, ds, w, false)) continue;
             for (const Wave &x : w)
-                if (x.name == "bg1_gk1LF" && rd(dict, x.D + 0x18) == 0x120104 && (uint64_t)x.off + x.size <= wdd.size()) {
+                if (x.name == wave && rd(dict, x.D + 0x18) == 0x120104 && (uint64_t)x.off + x.size <= wdd.size()) {
                     pcm = adpcm_mono(&wdd[x.off], x.size);
                     rate = rd(dict, x.D + 0xC);
                     from = lvn;
@@ -448,6 +455,32 @@ std::wstring merged_for(const std::wstring &bank)
             added += b;
         }
     }
+    // owner 20261202 on -153: "the glock sound plays with an explosion echo" - mission 1's Glock carries the SILENCER: the player
+    // hears 'bg1_gk1sLF' (0.33 s, dsound play log: 2628 bytes at 16 kHz per own shot) while the partner's clone played the loud
+    // 'bg1_gk1LF' (1.17 s, with its long tail). Then: "can we put more silencer sounds for all the weapons that can have a
+    // silencer". Every player gun bank (levels/level_NN/fpguns/bg1_*.db) has its SILENCED shot as its second wave; the nine
+    // distinct ones are added as '<x>S0' (coop_partner.cpp plays them for a silenced partner gun). The data moves down when the
+    // bank's wave list runs out of room (append).
+    static const struct { const wchar_t *bank; const char *wave, *as; } kSil[] = {
+        {L"bg1_gk1", "bg1_gk1sLF", "GlockS0"}, {L"bg1_ak1", "bg1_ak1sLF", "AkS0"},   {L"bg1_asr", "bg1_asrsLF", "AsrS0"},
+        {L"bg1_m16", "bg1_m16sLF", "M16S0"},   {L"bg1_mp1", "bg1_mp1sLF", "Mp1S0"},  {L"bg1_sm3", "bg1_sm3sLF", "Sm3S0"},
+        {L"bg1_p90", "bg1_p90sLF", "P90S0"},   {L"bg1_pst", "bg1_pstsLF", "PstS0"},  {L"bg1_smg", "bg1_smgsLF", "SmgS0"}};
+    std::string sil;
+    for (const auto &k : kSil) {
+        pcm.clear(); rate = 0;
+        if (!glock_shot(levels, pcm, rate, gfrom, k.wave, k.bank) || !parse(d, ds, w)) { sil += std::string(" ") + k.as + "(missing)"; continue; }
+        uint8_t desc[0x50];
+        memcpy(desc, &d[w.back().D], 0x50);
+        const uint32_t bytes = (uint32_t)pcm.size() * 2;
+        for (uint32_t o : {0xCu, 0x28u}) {
+            *(uint32_t *)(desc + o) = rate;
+            *(uint32_t *)(desc + o + 8) = bytes;
+        }
+        std::vector<uint8_t> t = d;
+        if (append(t, desc, (const uint8_t *)pcm.data(), bytes, k.as)) { d.swap(t); sil += std::string(" ") + k.as; }
+        else sil += std::string(" ") + k.as + "(failed)";
+    }
+    if (!sil.empty()) added += " + the silenced shots:" + sil;
     if (added.empty()) {
         logf("sound banks: %s - nothing could be added, kept", narrow(level).c_str());
         return res;
@@ -473,6 +506,30 @@ std::wstring merged_for(const std::wstring &bank)
 }
 } // namespace awd
 
+// SOUND ZONE (owner 20261202 on -154: "I hear the Glock normal sound and its silencer sound when an explosion echoes far
+// away"): the game lays its sound memory out at a level start in ten ZONES (table 0x2AB618, {id lo, id hi, base, size},
+// FUN_0013ef10: base after base, in table order), the enemy-weapon bank's zone (id b69c0000 4edb1595, entry 1) sized from the
+// level data (level object +0x2FC) = the ORIGINAL AIWpns.awd size. The merged bank is bigger, so its added waves ran past the
+// zone into the next one: another bank's waves (the far explosion echoes) shared their bytes with Pstl0 / GlockE0 / GlockS0...
+// (COOP_WAVE_LIST=1: descriptor +0x4C sample pointers overlapped). coop_level.cpp's zone hook raises the zone to the merged
+// size (this function: the merged copy of a level's bank, built now if needed; 0 = none) before the layout - the zones after it
+// move down with it.
+uint32_t awd_merged_size_level_impl(int level, int stage)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_AWD_MERGE", e, sizeof e) && e[0] == '0'); }
+    if (!on || level < 0 || level > 99 || stage < 0 || stage > 9999) return 0;
+    char pth[96];
+    snprintf(pth, sizeof pth, "D:\\Levels\\Level_%02d\\Stg_%04d\\AIWpns.awd", level, stage);
+    XANSI_STRING xs; xs.Length = (uint16_t)strlen(pth); xs.MaximumLength = (uint16_t)(xs.Length + 1); xs.Buffer = pth;
+    Resolved r;
+    if (!NT_OK(resolve((HANDLE)(LONG_PTR)-3, &xs, r)) || !r.mount || !r.mount->readonly || r.host_nt.compare(0, 4, L"\\??\\") != 0) return 0;
+    std::wstring alt = awd::merged_for(r.host_nt.substr(4));
+    if (alt.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(alt.c_str(), GetFileExInfoStandard, &fa)) return 0;
+    return fa.nFileSizeLow;
+}
 NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, XOBJECT_ATTRIBUTES *oa, XIO_STATUS_BLOCK *iosb,
                      LARGE_INTEGER *alloc, uint32_t attrs, uint32_t share, uint32_t disp, uint32_t opts)
 {
@@ -497,6 +554,19 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
             logf("[k] %s('%s') -> LO_n_US.xmv (--skip-videos)", what, req.c_str());
         }
     }
+    {   // the player gun bank the game opened last (levels/level_NN/fpguns/bg1_xxx.db): the gun in hand - co-op sends it so the
+        // partner's copy can play that gun's silenced shot (coop.cpp packet anim bits 16..23)
+        std::string lp = lower(r.rest);
+        size_t f = lp.find("fpguns");
+        if (f != std::string::npos && lp.size() > 3 && lp.compare(lp.size() - 3, 3, ".db") == 0) {
+            size_t b0 = lp.find_last_of("/\\") + 1;
+            std::string nm = lp.substr(b0, lp.size() - 3 - b0);
+            if (nm.size() < sizeof g_coop_fp_bank) { memset((void *)g_coop_fp_bank, 0, sizeof g_coop_fp_bank); memcpy((void *)g_coop_fp_bank, nm.data(), nm.size()); g_coop_fp_bank_seq++; }
+        }
+    }
+    if (r.mount->readonly && r.mount->partition < 0) {   // the game disc is mapped: every level's merged bank once (the zone sizes)
+        static int tries; void awd_premerge_all(void); if (tries < 3) { tries++; awd_premerge_all(); }
+    }
     // the enemy-weapon sound bank merge (above): a level bank is served from its copy with the pistol / Glock shots
     if (r.mount->readonly && r.mount->partition < 0) {
         static int on = -1;
@@ -507,6 +577,13 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
             std::wstring alt = awd::merged_for(r.host_nt.substr(4));
             if (!alt.empty()) {
                 r.host_nt = L"\\??\\" + alt;
+                {   // the sound zones now (laid out at the level start): the enemy-weapon zone must hold the merged bank
+                    const volatile uint32_t *z = (const volatile uint32_t *)(uintptr_t)0x2AB618;
+                    WIN32_FILE_ATTRIBUTE_DATA fa; uint32_t msz = GetFileAttributesExW(alt.c_str(), GetFileExInfoStandard, &fa) ? fa.nFileSizeLow : 0;
+                    char zl[600]; int zp = 0;
+                    for (int k = 0; k < 10; k++) zp += snprintf(zl + zp, sizeof zl - zp, " [%08x %08x @%08x +%x]", z[k * 4], z[k * 4 + 1], z[k * 4 + 2], z[k * 4 + 3]);
+                    logf("sound zones: the merged enemy-weapon bank is %#x bytes, its zone %#x%s;%s", msz, z[7], msz > z[7] ? " - TOO SMALL (the added waves overlap the next zone)" : "", zl);
+                }
                 logf("[k] %s('%s') -> %s (merged enemy-weapon sound bank)", what, req.c_str(), narrow(alt).c_str());
             }
         }
@@ -566,6 +643,27 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
 std::wstring ansi_to_wide(const char *s, size_t n) { return widen(std::string(s, n)); }
 
 } // namespace
+// the merged banks' sizes, built ONCE at the start (awd_premerge_all): the zone hook runs inside the game's sound layout,
+// sometimes while another thread streams a file - building a bank there deadlocked a level load (level 4, after the intro
+// video); the hook now only reads this table
+static uint32_t g_awd_sizes[10][10];
+void awd_premerge_all(void)
+{
+    static bool done; if (done) return;
+    int n = 0;
+    for (int lv = 0; lv < 10; lv++)
+        for (int st = 1; st < 10; st++) {
+            uint32_t sz = awd_merged_size_level_impl(lv, st);
+            g_awd_sizes[lv][st] = sz;
+            if (sz) n++;
+        }
+    if (n) done = true;   // the game's drive not mapped yet: tried again on the next file open
+    logf("sound zones: %d merged enemy-weapon banks ready", n);
+}
+uint32_t awd_merged_size_level(int level, int stage)   // coop_level.cpp's zone hook: the table only, no file access
+{
+    return level >= 0 && level < 10 && stage >= 0 && stage < 10 ? g_awd_sizes[level][stage] : 0;
+}
 
 std::string xstr(const XANSI_STRING *s)
 {

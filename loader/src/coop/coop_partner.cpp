@@ -284,9 +284,26 @@ void coop_aim_body(uint32_t body, float yaw, float pitch)
                 logf("coop: downed pose: the partner is back - clone %08x restored", body);
             }
         }
+        { extern volatile float g_aim_pitch_deg, g_aim_yaw_deg; g_aim_pitch_deg = pitch; g_aim_yaw_deg = yaw; }   // skeleton bend input
+        {   // TEST COOP_TEST_LOOK_OFS=<yaw>,<pitch> (deg): the partner's look offset from what the packet says (local tests of the
+            // aim layer: a route ghost always looks where it moves)
+            static int lo = -1; static float loy, lop;
+            if (lo < 0) { char e[32] = {0}; lo = GetEnvironmentVariableA("COOP_TEST_LOOK_OFS", e, sizeof e) && sscanf(e, "%f,%f", &loy, &lop) == 2; }
+            if (lo) { yaw += loy; pitch += lop; }
+        }
+        extern volatile int g_clone_sprint_run;
+        {   // SPRINT LOOK (owner 20261202 on -149: "the run animation is working when a player is very far, but when close the
+            // upper body twists"): the game's own AIM LAYER turns the soldier's upper body toward the link's look yaw and tilts
+            // it with the look pitch, and it only runs near the camera (-149 logs: the hand jumps between places at 16 - 18 m in
+            // every sprint that crosses that range). A sprinting partner may look up to 60 deg off the run and down at the
+            // ground, so the soldiers' run got a turned, hunched torso up close. While the run clip carries the upper body the
+            // model looks where it runs: look yaw = body facing, pitch 0 (the packet's aim is back the frame the sprint ends).
+            // COOP_SPRINT_LOOK=0 = off.
+            static int sl = -1; if (sl < 0) { char e[8] = {0}; sl = !(GetEnvironmentVariableA("COOP_SPRINT_LOOK", e, sizeof e) && e[0] == '0'); }
+            if (sl && g_clone_sprint_run) { yaw = *(volatile float *)(uintptr_t)(o + 0x10); pitch = 0.0f; }
+        }
         *(volatile float *)(uintptr_t)(o + 0x18) = yaw;
         *(volatile float *)(uintptr_t)(o + 0x1C) = pitch;
-        { extern volatile float g_aim_pitch_deg, g_aim_yaw_deg; g_aim_pitch_deg = pitch; g_aim_yaw_deg = yaw; }   // skeleton bend input
         static uint32_t an;
         if ((an++ % 120) == 0)
             logf("coop: aim: private %08x write yaw %.1f pitch %.1f (found %.1f %.1f) | look F %.2f %.2f %.2f",
@@ -539,8 +556,16 @@ void coop_loco_body(uint32_t body, float vx, float vz)
     {   // the partner-model clips: reload > sprint > backward / sideways (the forward walk and idle stay the graph's)
         bool fresh = g_coop_peer_anim_ms && GetTickCount64() - g_coop_peer_anim_ms < 500;
         uint32_t bits = fresh ? g_coop_peer_anim : 0;
+        {   // COOP_TEST_PEER_SPRINT=1 (test, the watching copy): the partner counts as sprinting whenever it moves (a route ghost
+            // moves without the stick, so its own sprint never starts)
+            // =2: on and off in turns of 3 s (sprint starts and ends to watch)
+            static int tps = -1; if (tps < 0) { char e[8] = {0}; tps = GetEnvironmentVariableA("COOP_TEST_PEER_SPRINT", e, sizeof e) ? atoi(e) : 0; }
+            if (tps == 1 && sp > 0.0f) bits |= 1;
+            if (tps == 2 && sp > 0.0f && ((GetTickCount64() / 3000) & 1)) bits |= 1;
+        }
         { static int rc = -1; if (rc < 0) { char e[16] = {0}; rc = GetEnvironmentVariableA("COOP_RELOAD_CLIP", e, sizeof e) && e[0] && e[0] != '0'; }
           g_clone_anim_free = (bits & 2) && rc && coop_clone_clips_on() ? 1 : 0; }   // only with a reload clip set
+        float rel_mv = 999.0f;   // the move vs the aim (deg), 999 = not moving
         if (bits & 2) clip_cls = 5;
         else if (sp > 0.0f) {
             float aimy = *(volatile float *)(uintptr_t)(o + 0x18), mvy = 57.2957795f * atan2f(dx, dz), rel = mvy - aimy;
@@ -549,7 +574,41 @@ void coop_loco_body(uint32_t body, float vx, float vz)
             if (bits & 1) clip_cls = fabsf(rel) <= 60.0f ? 4 : 0;
             else if (fabsf(rel) >= 130.0f) clip_cls = 1;
             else if (fabsf(rel) > 50.0f) clip_cls = rel > 0 ? 2 : 3;
+            rel_mv = rel;
         }
+        // SPRINT UPPER BODY (owner 20261201: "add upper body animation for the sprint ... some enemies have an upper body
+        // run animation, we can use that one"): the legs already run the soldiers' run cycle (d9143dd0 - long strides, the
+        // gun low, the arms swinging - clip survey 2), but the hold pose and the aim bend overwrote its upper body every
+        // frame. While the partner SPRINTS forward (within 60 deg of its aim) both are suspended: the whole model runs.
+        // COOP_SPRINT_UPPER=0 = off.
+        static int su = -1;
+        if (su < 0) { char e[8] = {0}; su = !(GetEnvironmentVariableA("COOP_SPRINT_UPPER", e, sizeof e) && e[0] == '0'); }
+        static bool su_was;
+        bool su_now = su && (bits & 1) && !(bits & 2) && fabsf(rel_mv) <= 60.0f;
+        {   // SPRINT BLEND (owner 20261202 on -150: "at the beginning of the sprint it starts with the body twisted but transitions to
+            // the sprint animation afterwards; can we do a transition between the aiming pose and sprinting"): the hold pose / aim
+            // bend used to drop on the sprint's first frame, so the game's own 0.3-s clip fade showed the walk clip's raw BLADED
+            // upper body (the gun 0.5 m to the side, -150 local: easing in over 18 frames) - the twist - and it snapped back on the
+            // last. g_hold_lin runs 1 -> 0 over COOP_SPRINT_BLEND_MS (400) when the sprint starts and back when it ends; the bend
+            // lays the held pose on with weight 1 - (1 - g_hold_lin)^2 (coop_bend_array): the run comes in slowly at first (the
+            // game's fade is mostly done before it counts) and the aim pose comes back quickly. The upper body goes to the run
+            // clip at 0. -151 waited 300 ms before blending (owner: "the sprint animation is delayed now") - no wait any more.
+            // At the end the run clip keeps the legs AND the sprint look until the held pose is whole again (the tail; owner on
+            // -151: "the body twists when we stop sprinting" - the real look came back at once and the game's aim layer turned
+            // the running torso), then the walk clip and the real look return under a full aim pose.
+            static int bms = -1; if (bms < 0) { char e[16] = {0}; bms = GetEnvironmentVariableA("COOP_SPRINT_BLEND_MS", e, sizeof e) ? atoi(e) : 400; }
+            static uint64_t bt; uint64_t nb = GetTickCount64(); float bdt = bt ? (float)(nb - bt) / 1000.0f : 0.0f; bt = nb; if (bdt > 0.1f) bdt = 0.1f;
+            float step = bms > 0 ? bdt * 1000.0f / (float)bms : 1.0f;
+            extern volatile float g_hold_lin;
+            if (su_now) { g_hold_lin -= step; if (g_hold_lin < 0.0f) g_hold_lin = 0.0f; }
+            else { g_hold_lin += step; if (g_hold_lin > 1.0f) g_hold_lin = 1.0f; }
+            static bool tail; if (su_now) tail = true; else if (g_hold_lin >= 1.0f || (bits & 2)) tail = false;   // at most COOP_SPRINT_BLEND_MS
+            if (tail && !su_now && clip_cls != 5) clip_cls = 4;   // the run clip until the aim pose is back
+            if (su_now && g_hold_lin <= 0.0f) g_clone_anim_free = 1;
+            extern volatile int g_clone_sprint_run; g_clone_sprint_run = tail ? 1 : 0;   // the sprint look through the tail
+        }
+        if (su_now != su_was) { static int sl; if (sl++ < 80) logf("coop: sprint upper: the partner %s - their model's upper body %s", su_now ? "sprints" : "stops sprinting", su_now ? "runs (hold pose off)" : "aims again"); }
+        su_was = su_now;
     }
     if (sp > 0.0f && coop_clone_clips_on() && (clip_cls == 1 || clip_cls == 2 || clip_cls == 3)) {
         // backward / sideways: the legs stay on the AIM (minus the held pose's blade, so the gun lands on the aim) and
@@ -1144,6 +1203,7 @@ void coop_anim_find_log(uint32_t body, uint32_t hash, uint32_t which)
     logf("coop: anim find: %08x plays %08x via %s | weapon type %u state %u clip %d | speed %.2f moved %.2f m, %.0f deg off facing",
          body, hash, which ? "now" : "blend", wtype & 0xFF, wst, (int)clip, spd, mv, ang);
 }
+volatile uint32_t g_clone_graph_hash, g_clone_graph_ms;   // the clip the clone's own graph asked for last (and when)
 extern "C" void coop_anim_check(void)
 {
     g_an_skip = 0;
@@ -1168,6 +1228,9 @@ extern "C" void coop_anim_check(void)
         }
     } else if (g_cfg.coop_role == 2 && !g_an_replay) {
         for (int i = 0; i < g_an_pn; i++) if (g_an_pblk[i] == blk) { g_an_skip = 1; g_an_stats[1]++; return; }
+    }
+    if (!g_an_replay && blk && blk == coop_clone_anim_block()) {   // the clone's own graph asks for a clip (kept even when dropped below)
+        g_clone_graph_hash = g_an_hash; g_clone_graph_ms = (uint32_t)GetTickCount64();
     }
     if (g_an_clone_lock && !g_an_replay && blk == g_an_clone_lock) g_an_skip = 1;   // the clone holds a forced pose (downed)
     if (g_an_donor_lock && !g_an_replay && blk == g_an_donor_lock) g_an_skip = 1;   // the reload donor plays the reload clip
@@ -1324,6 +1387,8 @@ void coop_reload_donor_step(void)
 // COOP_STRAFE_SWAP=1 swaps the two sideways clips, COOP_SPRINT_CLIP=<hex> (0 = the graph's run) picks the sprint clip.
 volatile uint32_t g_coop_peer_anim;        // the partner's anim bits (packet field anim)
 volatile uint64_t g_coop_peer_anim_ms;
+volatile float g_hold_lin = 1.0f;          // the hold pose's weight on the clone (1 = aim pose, 0 = the run clip's upper body; eased at sprint edges)
+volatile int g_clone_sprint_run;           // 1 = the partner sprints with the run clip on the whole model (its look follows the run)
 volatile int g_clone_anim_free;            // 1 = the clone's upper body follows its animation (the reload): no hold pose / bend
 int coop_clone_clips_on(void)
 {
@@ -1339,17 +1404,27 @@ int coop_clone_clips_on(void)
     if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_CLONE_CLIPS", e, sizeof e) && e[0] == '1'; }
     return on;
 }
+static float g_sc_hmin[3], g_sc_hmax[3]; static int g_sc_reset = 1;   // DIAG: the sprinting clone's hand range
+static float g_sc_prev[25][3], g_sc_move, g_sc_look[2]; static int g_sc_have, g_sc_frames;   // DIAG: bone motion per frame
+volatile uint32_t g_sc_bonepass;                                      // DIAG: the clone's bone passes
 void coop_clone_clip(uint32_t body, int cls, bool moving)
 {
-    static uint32_t cur; static int cur_cls; static int swap = -1; static uint32_t sprint_clip = 1;
+    static uint32_t cur; static int cur_cls; static int swap = -1; static uint32_t sprint_clip = 1; static bool sprint_alone;
     if (swap < 0) {
         char e[16] = {0}; swap = GetEnvironmentVariableA("COOP_STRAFE_SWAP", e, sizeof e) && e[0] == '1';
-        char f[16] = {0}; sprint_clip = GetEnvironmentVariableA("COOP_SPRINT_CLIP", f, sizeof f) ? strtoul(f, nullptr, 16) : 0;   // -51: the graph's run
+        // owner 20261201 on -147: "sprint do activate but it's a pose not an animation, we need the enemy sprint animation" -
+        // the run graph's upper body is a held pose. The soldiers' RUN is b657d4e0 (owner: "jackpot") - recorded with the arm
+        // survey's run trigger (local level_04: the squadmates' 3 - 4.5 m/s run, hands swinging 27 - 50 cm); be3de8e3 is the vault,
+        // be3ce8a6 a dodge, bacd7cd9 an idle pose. With the sprint upper body on (COOP_SPRINT_UPPER, default on) it plays on the
+        // sprinting partner even with the other movement clips off. COOP_SPRINT_CLIP=<hex> picks another.
+        char u[8] = {0}; bool up = !(GetEnvironmentVariableA("COOP_SPRINT_UPPER", u, sizeof u) && u[0] == '0');
+        char f[16] = {0}; sprint_clip = GetEnvironmentVariableA("COOP_SPRINT_CLIP", f, sizeof f) ? strtoul(f, nullptr, 16) : (up ? 0xB657D4E0u : 0);
+        sprint_alone = up;
     }
     uint32_t blk = coop_anim_blk(body);
     if (!blk) return;
     extern volatile uint32_t g_coop_peer_downed;
-    if (g_coop_peer_downed || !coop_clone_clips_on()) cls = 0;
+    if (g_coop_peer_downed || (!coop_clone_clips_on() && !(cls == 4 && sprint_alone))) cls = 0;
     if (cls == 4 && !sprint_clip) cls = 0;
     static uint32_t reload_clip = 1;
     if (reload_clip == 1) { char e[16] = {0}; reload_clip = GetEnvironmentVariableA("COOP_RELOAD_CLIP", e, sizeof e) ? strtoul(e, nullptr, 16) : 0; }
@@ -1364,8 +1439,15 @@ void coop_clone_clip(uint32_t body, int cls, bool moving)
     }
     if (swap && (cls == 2 || cls == 3)) want = hashes[cls == 2 ? 3 : 2];
     if (!want) {
-        if (cur) {   // back to the graph: put its own cycle back, then let it drive again
-            uint32_t g = moving ? 0xD9143DD0 : 0xBAC47AA3;
+        if (cur) {   // back to the graph: put its own clip back, then let it drive again
+            // owner 20261202 on -152: "after finishing sprinting, the model uses another idle animation instead of the default one
+            // (the knees more bent)": the fixed pair here (d9143dd0 / idle bac47aa3, an upright idle) is not what the clone's graph
+            // plays in combat (idle bac47aa1, walk d90d3c24 - the clip length 82 / 40 in the anim clock notes). Its calls are dropped
+            // while our clip holds the block, so the LAST one it asked for (coop_anim_check) is played back; the fixed pair only
+            // when it asked nothing since the game started.
+            uint32_t g = g_clone_graph_hash ? g_clone_graph_hash : (moving ? 0xD9143DD0 : 0xBAC47AA3);
+            { static int gl; if (gl++ < 60) logf("coop: partner clip: back to the graph - plays %08x (%s, asked %.1f s ago)", g, g_clone_graph_hash ? "its last request" : "fixed default",
+                                                 g_clone_graph_hash ? (float)((uint32_t)GetTickCount64() - g_clone_graph_ms) / 1000.0f : 0.0f); }
             g_an_replay = 1; coop_an_now(blk, g); g_an_replay = 0;
             g_an_clone_lock = 0; cur = 0; cur_cls = 0;
         }
@@ -1377,6 +1459,44 @@ void coop_clone_clip(uint32_t body, int cls, bool moving)
         static const char *nm[6] = {"graph", "BACKWARD", "SIDEWAYS (right)", "SIDEWAYS (left)", "SPRINT", "RELOAD"};
         static int ln; if (ln++ < 200) logf("coop: partner clip: %s %08x on the clone %08x", nm[cls], want, body);
         cur = want; cur_cls = cls;
+    }
+    if (cls == 4) {   // the SPRINT clip keeps running: replayed when another clip took the block or its time stopped (a one-shot ended)
+        static float last_t = -1.0f; static uint64_t last_adv; static uint64_t lg;
+        uint32_t ch = 0; float tt = 0.0f; uint64_t now = GetTickCount64();
+        coop_safe_copy(&ch, blk + 0x10, 4); coop_safe_copy(&tt, blk + 0x14, 4);
+        if (tt != last_t) { last_t = tt; last_adv = now; }
+        {   // DIAG (sprint pose hunt, playtest -149): per frame, the clone's bone 24 position range and how far its 25 bones
+            // moved since the previous frame (a frozen model moves 0); summed into the 250-ms line below
+            uint32_t ra = 0; float bp[25][3];
+            if (coop_safe_copy(&ra, blk + 0x50, 4) && ra >= 0x80000000 && ra < 0x84000000) {
+                bool ok = true; for (int b = 0; b < 25 && ok; b++) ok = coop_safe_copy(bp[b], ra + b * 0x40 + 48, 12);
+                if (ok) {
+                    if (g_sc_reset) { for (int k = 0; k < 3; k++) g_sc_hmin[k] = g_sc_hmax[k] = bp[24][k]; g_sc_reset = 0; g_sc_move = 0.0f; g_sc_frames = 0; }
+                    for (int k = 0; k < 3; k++) { if (bp[24][k] < g_sc_hmin[k]) g_sc_hmin[k] = bp[24][k]; if (bp[24][k] > g_sc_hmax[k]) g_sc_hmax[k] = bp[24][k]; }
+                    if (g_sc_have) { float m = 0.0f; for (int b = 0; b < 25; b++) { float dx = bp[b][0] - g_sc_prev[b][0], dy = bp[b][1] - g_sc_prev[b][1], dz = bp[b][2] - g_sc_prev[b][2]; m += sqrtf(dx * dx + dy * dy + dz * dz); } g_sc_move += m / 25.0f; g_sc_frames++; }
+                    memcpy(g_sc_prev, bp, sizeof bp); g_sc_have = 1;
+                }
+            }
+        }
+        bool replay = ch != want || (last_adv && now - last_adv > 300);
+        static int sn; if (now - lg >= 250 && sn < 1200) { lg = now; sn++;
+            // DIAG (owner 20261202: "it works at a distance but as soon as one player gets close to the other, the animation
+            // stops and the model is in a pose" - in mission 1, still sprinting): our player's distance, the speed the clip's
+            // tree reads (anim param 4) and its band (slot 2) / band-2 weight (slot 52), the clone's bone passes and how far
+            // its bones moved per frame (cm; ~0 = frozen), bone 24's range, the clip time
+            float pp[3] = {0, 0, 0}, cp[3] = {0, 0, 0}, d = -1.0f;
+            if (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) { uint32_t pb = *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C); if (pb >= 0x80000000 && pb < 0x84000000 && coop_safe_copy(pp, pb + 0xA0, 12) && coop_safe_copy(cp, body + 0xA0, 12)) d = sqrtf((pp[0] - cp[0]) * (pp[0] - cp[0]) + (pp[2] - cp[2]) * (pp[2] - cp[2])); }
+            typedef float (__cdecl *pget_t)(int, uint32_t); pget_t pg = (pget_t)(uintptr_t)xbe_va(0x00095710);
+            float sl[2] = {-9.0f, -9.0f}; uint32_t sa = 0; coop_safe_copy(&sa, blk + 0x98C, 4);
+            if (sa >= 0x80000000 && sa < 0x84000000) { coop_safe_copy(&sl[0], sa + 2 * 4, 4); coop_safe_copy(&sl[1], sa + 52 * 4, 4); }
+            float mv = g_sc_frames ? 100.0f * g_sc_move / (float)g_sc_frames : -1.0f;
+            extern volatile uint32_t g_sc_bonepass; static uint32_t lbp; uint32_t nbp = g_sc_bonepass - lbp; lbp = g_sc_bonepass;
+            { uint32_t lk = g_aim_link; if (lk >= 0x80000000 && lk < 0x84000000) { float ly = *(volatile float *)(uintptr_t)(lk + 0x18) - *(volatile float *)(uintptr_t)(lk + 0x10); while (ly > 180.0f) ly -= 360.0f; while (ly < -180.0f) ly += 360.0f; g_sc_look[0] = ly; g_sc_look[1] = *(volatile float *)(uintptr_t)(lk + 0x1C); } }
+            logf("coop: sprint state: look %+.0f / %+.0f deg | time %.1f%s | our player %.1f m | tree speed %.2f band %.0f w %.2f (body %.2f m/s) | bone passes %u, bones move %.1f cm/frame | b24 y %.2f - %.2f z %.2f - %.2f",
+                 g_sc_look[0], g_sc_look[1], tt, replay ? " REPLAYED" : "", d, pg(4, blk), sl[0], sl[1], *(volatile float *)(uintptr_t)(body + 0x2D8), nbp, mv, g_sc_hmin[1], g_sc_hmax[1], g_sc_hmin[2], g_sc_hmax[2]);
+            g_sc_reset = 1; }
+        if (replay) { g_an_replay = 1; coop_an_now(blk, want); g_an_replay = 0; last_adv = now; last_t = -1.0f;
+}
     }
 }
 void install_anim_sync(void)
@@ -1470,7 +1590,7 @@ void coop_anim_step(uint32_t obj)
         uint32_t sl[16]; uint32_t ns = enemy_slots(sl);
         g_an_hn = 0;
         for (uint32_t i = 0; i < ns; i++) {
-            if (!is_enemy(sl[i], obj)) continue;
+            if (!is_synced_npc(sl[i], obj)) continue;   // enemies and the squad (ally sync)
             uint32_t blk = coop_anim_blk(sl[i]);
             if (blk) { g_an_hblk[g_an_hn] = blk; g_an_hbody[g_an_hn] = sl[i]; g_an_hn++; }
         }
@@ -2667,6 +2787,21 @@ bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_
                  rel(ry(5) - p0), rel(ry(8) - p0), rel(ry(11) - p0), rel(ry(14) - p0), rel(ry(18) - p0), p0, gy, rel(ry(18) - gy));
         }
     }
+    {   // SPRINT BLEND: between the aim pose and the run, the held / bent pose is laid on with weight 1 - (1 - g_hold_lin)^2;
+        // rotation rows mixed and re-orthonormalised, positions mixed. cc->bent holds what is written (the fresh-pose check).
+        float lc = 1.0f - g_hold_lin, w = 1.0f - lc * lc;
+        if (w < 0.999f) for (int b = 0; b <= maxb; b++) {
+            float *d = cc->bent[b]; const float *o = cc->saved[b];
+            for (int k = 0; k < 15; k++) d[k] = o[k] + (d[k] - o[k]) * w;
+            float *r0 = d, *r1 = d + 4, *r2 = d + 8;
+            float l0 = sqrtf(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]); if (l0 > 1e-6f) for (int k = 0; k < 3; k++) r0[k] /= l0;
+            float dt = r1[0] * r0[0] + r1[1] * r0[1] + r1[2] * r0[2]; for (int k = 0; k < 3; k++) r1[k] -= dt * r0[k];
+            float l1 = sqrtf(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]); if (l1 > 1e-6f) for (int k = 0; k < 3; k++) r1[k] /= l1;
+            float s2 = r2[0] * (r0[1] * r1[2] - r0[2] * r1[1]) + r2[1] * (r0[2] * r1[0] - r0[0] * r1[2]) + r2[2] * (r0[0] * r1[1] - r0[1] * r1[0]);
+            r2[0] = r0[1] * r1[2] - r0[2] * r1[1]; r2[1] = r0[2] * r1[0] - r0[0] * r1[2]; r2[2] = r0[0] * r1[1] - r0[1] * r1[0];
+            if (s2 < 0.0f) for (int k = 0; k < 3; k++) r2[k] = -r2[k];   // keep the original handedness
+        }
+    }
     memcpy((void *)(uintptr_t)rb, cc->bent, sz);
     return fresh;
 }
@@ -2715,6 +2850,11 @@ uint32_t coop_clone_anim_block(void)
 ArmWin g_arm[16];
 extern "C" void coop_after_bonepass(void)
 {
+    {   // the clone's bone passes, counted for the "sprint state" log line (a frozen model shows 0)
+        uint32_t cb = coop_clone_anim_block();
+        uint32_t esi_blk = ((const uint32_t *)_AddressOfReturnAddress())[2];   // pushad above our return address: EDI, ESI (= the block)
+        extern volatile uint32_t g_sc_bonepass; if (cb && esi_blk == cb) g_sc_bonepass++;
+    }
     coop_reload_survey();
     coop_arm_survey();
     // --rec4-test (drawn-gun hunt): recprobe showed the gun is a separate RIGID object
@@ -3235,8 +3375,87 @@ bool coop_wave_loaded(uint32_t lo, uint32_t hi)
     if (ln++ < 40) logf("coop: partner shot sound: wave %08x %08x is %s on this level", lo, hi, ok ? "LOADED" : "NOT loaded");
     return ok;
 }
+// SILENCED SHOTS (owner 20261202 on -153: "the glock sound plays with an explosion echo", then "can we put more silencer sounds
+// for all the weapons that can have a silencer"). Each player gun bank (levels/level_NN/fpguns/bg1_xxx.db) has its silenced shot;
+// k_file.cpp merges the nine distinct ones into every level's enemy-weapon bank as '<x>S0'. The ids the game gives them (from the
+// wave itself, the same on every level) were read from the loaded-wave table (COOP_WAVE_LIST=1, mission 1: the row after a
+// wave's id holds its descriptor - checked on GlockE0 / GlockS0 / Pstl0, which the dsound play log confirmed). The partner's
+// packet carries its gun's bank (anim bits 16..23 = index here + 1, from the bank the game opened last - k_file.cpp).
+static const struct { const char *bank; uint32_t lo, hi; } kFpSil[] = {
+    {"bg1_ak1", 0x3B000000u, 0x4F214465u}, {"bg1_ak5", 0x3B000000u, 0x4F214465u},   // AkS0 (the first row of the table: its id sits before the row list)
+    {"bg1_as5", 0x1FE00000u, 0x504B0343u}, {"bg1_asr", 0x1FE00000u, 0x504B0343u},   // AsrS0
+    {"bg1_bns", 0x17E00000u, 0x92230520u}, {"bg1_m16", 0x17E00000u, 0x92230520u}, {"bg1_m45", 0x17E00000u, 0x92230520u},   // M16S0
+    {"bg1_gk1", 0x6B0B8000u, 0x722FC8E4u}, {"bg1_gk5", 0x6B0B8000u, 0x722FC8E4u},   // GlockS0
+    {"bg1_mc5", 0xDFE00000u, 0xB81B3BD5u}, {"bg1_mp5", 0xDFE00000u, 0xB81B3BD5u}, {"bg1_sm3", 0xDFE00000u, 0xB81B3BD5u},   // Sm3S0
+    {"bg1_mp1", 0x4FE00000u, 0x959C6EDEu},   // Mp1S0
+    {"bg1_p90", 0x27E00000u, 0xA4BDCDBDu}, {"bg1_p95", 0x27E00000u, 0xA4BDCDBDu},   // P90S0
+    {"bg1_ps5", 0x6FE00000u, 0xA79C9DFFu}, {"bg1_pst", 0x6FE00000u, 0xA79C9DFFu},   // PstS0
+    {"bg1_sm5", 0xE7E00000u, 0xB8275746u}, {"bg1_smg", 0xE7E00000u, 0xB8275746u}};  // SmgS0
+// our gun's bank for the packet: index + 1, 0 = none / not one with a silenced shot. Owner's -154 log: the partner held the Glock
+// while the packet said AK - the game had opened the AK's bank (a gun picked up, not in hand). The bank now follows the gun IN
+// HAND (weapon +0xE8 definition hash): the known hashes (the level gun tables), else learned - a bank opened within 3 s after
+// a switch to a new gun is that gun's; else the bank opened last if it came after the switch.
+static const struct { uint32_t lo, hi; const char *bank; } kGunBank[] = {
+    {0x97C60000u, 0x54461272u, "bg1_ak1"}, {0xD7970000u, 0x5446127Au, "bg1_asr"}, {0x3DB80000u, 0x54461523u, "bg1_sm5"},
+    {0x80DB8000u, 0x54461523u, "bg1_smg"}, {0x1FFA0000u, 0x54461441u, "bg1_mp1"}, {0x31830000u, 0x54461523u, "bg1_sm3"},
+    {0x182C0000u, 0x544614B7u, "bg1_pst"}, {0x79860000u, 0x54461357u, "bg1_gk1"}};
+int coop_fp_bank_index(uint32_t W)
+{
+    extern volatile char g_coop_fp_bank[16]; extern volatile uint32_t g_coop_fp_bank_seq;
+    auto idx_of = [](const char *nm) { for (int i = 0; i < (int)(sizeof kFpSil / sizeof kFpSil[0]); i++) if (!strcmp(nm, kFpSil[i].bank)) return i + 1; return 0; };
+    uint32_t h[2] = {0, 0}, ent = 0;
+    if (W >= 0x80000000 && W < 0x84000000 && coop_safe_copy(&ent, W + 0xE8, 4) && ent >= 0x80000000 && ent < 0x84000000) coop_safe_copy(h, ent, 8);
+    static uint32_t cur[2], seq_at_switch; static uint64_t switch_ms;
+    static struct { uint32_t lo, hi; char bank[16]; } learned[16]; static int nlearned;
+    uint64_t now = GetTickCount64();
+    if (h[0] != cur[0] || h[1] != cur[1]) { cur[0] = h[0]; cur[1] = h[1]; switch_ms = now; seq_at_switch = g_coop_fp_bank_seq; }
+    char last[16]; memcpy(last, (const void *)g_coop_fp_bank, 16); last[15] = 0;
+    for (const auto &k : kGunBank) if (k.lo == h[0] && k.hi == h[1]) return idx_of(k.bank);
+    for (int i = 0; i < nlearned; i++) if (learned[i].lo == h[0] && learned[i].hi == h[1]) return idx_of(learned[i].bank);
+    if (g_coop_fp_bank_seq != seq_at_switch && (h[0] | h[1])) {   // a bank opened since the switch to this gun
+        if (now - switch_ms < 3000 && nlearned < 16) {
+            learned[nlearned].lo = h[0]; learned[nlearned].hi = h[1]; memcpy(learned[nlearned].bank, last, 16); nlearned++;
+            logf("coop: silenced shots: our gun %08x %08x uses the bank %s (learned)", h[0], h[1], last);
+        }
+        return idx_of(last);
+    }
+    return 0;
+}
+__declspec(align(16)) static uint8_t g_gk_def[16][0xB0];   // private emitter definitions of the partner's one-shot sounds (the emitter points here)
+static bool coop_is_gk_def(uint32_t d) { return d >= (uint32_t)(uintptr_t)&g_gk_def[0][0] && d < (uint32_t)(uintptr_t)&g_gk_def[16][0]; }
+static bool coop_is_sil_wave(uint32_t lo, uint32_t hi)
+{
+    for (const auto &k : kFpSil) if (k.lo == lo && k.hi == hi) return true;
+    return false;
+}
+volatile uint64_t g_pss_round_ms;   // the last partner round (the test list below steps on it)
+// the silenced shot for the partner's gun W (its bank from the packet; the Glock by its definition when the packet has none)
+static bool coop_peer_sil_wave(uint32_t W, uint32_t sw[2], const char **bank)
+{
+    static uint32_t idx_kept;
+    if (g_coop_peer_anim_ms && GetTickCount64() - g_coop_peer_anim_ms < 500) idx_kept = (g_coop_peer_anim >> 16) & 0xFF;
+    uint32_t idx = idx_kept;
+    {   // COOP_TEST_PEER_FPBANK=<bank>[,<bank>...] (test): the partner's bank, the next one of the list on each partner round
+        static int tl = -1; static char list[256]; static int pos = -1; static uint64_t last_round;
+        if (tl < 0) { tl = GetEnvironmentVariableA("COOP_TEST_PEER_FPBANK", list, sizeof list) ? 1 : 0; }
+        if (tl) {
+            if (g_pss_round_ms != last_round) { last_round = g_pss_round_ms; pos++; }
+            int n = 1; for (const char *c = list; *c; c++) if (*c == ',') n++;
+            const char *pick = list; for (int k = 0; k < (pos < 0 ? 0 : pos) % n; k++) pick = strchr(pick, ',') + 1;
+            char nm[16] = {0}; for (int k = 0; k < 15 && pick[k] && pick[k] != ','; k++) nm[k] = pick[k];
+            idx = 0; for (int i = 0; i < (int)(sizeof kFpSil / sizeof kFpSil[0]); i++) if (!strcmp(nm, kFpSil[i].bank)) idx = i + 1;
+        }
+    }
+    if (idx >= 1 && idx <= sizeof kFpSil / sizeof kFpSil[0]) { sw[0] = kFpSil[idx - 1].lo; sw[1] = kFpSil[idx - 1].hi; if (bank) *bank = kFpSil[idx - 1].bank; return true; }
+    uint32_t gd = 0, gh[2] = {0, 0};
+    if (coop_safe_copy(&gd, W + 0xE8, 4) && gd >= 0x80000000 && gd < 0x84000000 && coop_safe_copy(gh, gd, 8) && gh[0] == 0x79860000u && gh[1] == 0x54461357u) {
+        sw[0] = 0x6B0B8000u; sw[1] = 0x722FC8E4u; if (bank) *bank = "bg1_gk1 (by its definition)"; return true;
+    }
+    return false;
+}
 void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
 {
+    g_pss_round_ms = GetTickCount64();
     static int on = -1;
     if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PARTNER_SHOT_SOUND", e, sizeof e) && e[0] == '0'); }
     if (!on) return;
@@ -3252,7 +3471,7 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
               float f20; memcpy(&f20, &s20, 4);
               if (rn++ < 60) logf("coop: partner round: weapon type %d emitter %08x def %08x silenced %u stats+0x20 %.3f", weapon_type(W), em, def, sil, f20); }
       } }
-    if (def >= 0x80000000 && def < 0x84000000) {
+    if ((def >= 0x80000000 && def < 0x84000000) || coop_is_gk_def(def)) {   // the game's definition or our private copy
         // a LOOPING definition (automatic fire): the round's loop lives at least COOP_PARTNER_LOOP_MS (200) - steady fire
         // plays as one loop, a lone round as a short burst (the game set state 3 / time left = stats +0x20 just before)
         uint8_t looping = 0;
@@ -3265,17 +3484,36 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
         uint32_t wld0 = *(volatile uint32_t *)(uintptr_t)0x2D45D4;
         if (wld0 != redone_wld) { redone_wld = wld0; nredone = 0; }
         bool done_before = false; for (int i = 0; i < nredone; i++) if (redone[i] == em) done_before = true;
+        {   // SILENCED SHOT (see kFpSil): a silenced partner gun plays its silenced shot; when the silencer comes off (or the gun
+            // changes) the emitter goes back to the normal sound. Set up again while it is idle; at most 32 per level.
+            static int gks_n; static uint32_t gks_wld; if (gks_wld != wld0) { gks_wld = wld0; gks_n = 0; }
+            uint8_t sil = 0; coop_safe_copy(&sil, W + 0x108, 1);
+            uint32_t sw[2] = {0, 0}, cw[2] = {0, 0}; const char *bk = "";
+            bool want_s = sil && coop_peer_sil_wave(W, sw, &bk) && coop_wave_loaded(sw[0], sw[1]);
+            coop_safe_copy(cw, def + 0x18, 8);
+            bool redo = want_s ? (cw[0] != sw[0] || cw[1] != sw[1]) : coop_is_sil_wave(cw[0], cw[1]);
+            if (redo) {
+                if (!coop_safe_copy(&st2, em + 0x5C, 4) || st2 != 2 || gks_n >= 32) return;
+                gks_n++;
+                logf("coop: partner shot sound: the partner's weapon type %d is %s - emitter %08x set up again with %s%s", weapon_type(W), sil ? "SILENCED" : "not silenced", em,
+                     want_s ? "the silenced shot of " : "its normal sound", want_s ? bk : "");
+                goto setup;
+            }
+        }
         if (done_before || !coop_safe_copy(dw, def + 0x18, 8) || !(dw[0] | dw[1]) || coop_wave_loaded(dw[0], dw[1]) ||
             !coop_safe_copy(&st2, em + 0x5C, 4) || st2 != 2 || nredone >= 16) return;
         redone[nredone++] = em;
         logf("coop: partner shot sound: weapon type %d's emitter %08x plays a sound NOT loaded on this level (wave %08x %08x) - setting it up again", weapon_type(W), em, dw[0], dw[1]);
     }
     else if (def) return;
-    uint32_t me = *(volatile uint32_t *)(uintptr_t)(W + 0xF0);
+    {
     static uint32_t tried_em; static uint64_t tried_ms;
     uint64_t now = GetTickCount64();
     if (tried_em == em && now - tried_ms < 3000) return;   // one try per emitter every 3 s (no enemy gun to copy from yet)
     tried_em = em; tried_ms = now;
+    }
+setup:
+    uint32_t me = *(volatile uint32_t *)(uintptr_t)(W + 0xF0);
     // -120 (owner: "we won't settle for a rifle sound, we need a shotgun sound, look at the last mission's table"): the last
     // mission's gun table lists the Remington (ffae0000 544614fc, "0801_bg1_rm1") and the enemy shotgun (bc278000 5446151e,
     // "bg1_shg") with ONE single-shot definition each ('Enemy0_None', 1 layer, not looping) playing the SAME wave
@@ -3324,7 +3562,9 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
             }
         }
     }
-    if (!plo) { static uint32_t l0; if (l0++ < 6) logf("coop: partner shot sound: weapon type %d - no loaded sound of that kind in this level's gun table", weapon_type(W)); return; }
+    uint32_t sil_w[2] = {0, 0}; bool sil_want = false; const char *sil_bank = ""; static char sil_why[64];
+    { uint8_t sil = 0; coop_safe_copy(&sil, W + 0x108, 1); sil_want = sil && coop_peer_sil_wave(W, sil_w, &sil_bank) && coop_wave_loaded(sil_w[0], sil_w[1]); }
+    if (!plo && !sil_want) { static uint32_t l0; if (l0++ < 6) logf("coop: partner shot sound: weapon type %d - no loaded sound of that kind in this level's gun table", weapon_type(W)); return; }
     // owner (two-PC play 20261130 on -134): "the glock gun sound is not a pistol sound on mission 1" - LevelSelect(1)'s gun table
     // has no pistol (shotgun / AK / SMG / RPG): the Glock took the AK's loop. But the PLAYERS' Glock shot is loaded there
     // ('gk1LF', 08eb8000 71ffa16e, the player bank - wave list of 20261130). A handgun with no pistol of its own here is set up
@@ -3350,7 +3590,7 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
         static uint32_t lgd[2]; if (gh[0] != lgd[0] || gh[1] != lgd[1]) { lgd[0] = gh[0]; lgd[1] = gh[1];
             logf("coop: partner shot sound: handgun (weapon type %d) definition %08x %08x%s", weapon_type(W), gh[0], gh[1], glock_snd ? " = the GLOCK, its own shot is loaded" : ""); }
     }
-    if (cat == 2 && (best < 50 || glock_snd)) {
+    if ((cat == 2 && (best < 50 || glock_snd)) || sil_want) {
         uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, T = 0, arr = 0; int cnt = 0, tb = -1, sb = -1;
         if (wld >= 0x80000000 && wld < 0x84000000 && coop_safe_copy(&T, wld + 0x5B30, 4) && T >= 0x80000000 && T < 0x84000000 &&
             coop_safe_copy(&arr, T + 4, 4) && coop_safe_copy(&cnt, T + 8, 4) && arr >= 0x80000000 && arr < 0x84000000 && cnt > 0 && cnt < 64)
@@ -3375,9 +3615,11 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
         // the dsound play log (COOP_DS_PLAYLOG=1): every partner Glock shot on LevelSelect(1) then plays Pstl0 (20000 Hz).
         bool pistol_wave = coop_wave_loaded(0x48E00000u, 0xA79C7446u);
         if (pistol_wave) { gk_wave[0] = 0x48E00000u; gk_wave[1] = 0xA79C7446u; }
-        if (glock_snd) { gk_wave[0] = 0x11138000u; gk_wave[1] = 0x722FC8D7u; }
+        if (glock_snd) { gk_wave[0] = 0x11138000u; gk_wave[1] = 0x722FC8D7u;
+            }
         if (gkw && coop_wave_loaded(0x08EB8000u, 0x71FFA16Eu)) { gk_wave[0] = 0x08EB8000u; gk_wave[1] = 0x71FFA16Eu; }
-        if ((gk_lo || gk_hi) && (gk_wave[0] | gk_wave[1])) { use_gk = true; plo = gk_lo; phi = gk_hi; why = gkw ? "the players' GLOCK (test)" : gk_wave[0] == 0x11138000u ? "the players' GLOCK shot (GlockE0)" : gk_wave[0] == 0x48E00000u ? "the enemy PISTOL" : "a level gun's SINGLE-SHOT sample (one shot)"; }
+        if (sil_want) { gk_wave[0] = sil_w[0]; gk_wave[1] = sil_w[1]; }   // a silenced gun: its silenced shot (kFpSil)
+        if ((gk_lo || gk_hi) && (gk_wave[0] | gk_wave[1])) { use_gk = true; plo = gk_lo; phi = gk_hi; why = gkw ? "the players' GLOCK (test)" : gk_wave[0] == 0x11138000u ? "the players' GLOCK shot (GlockE0)" : sil_want ? (snprintf(sil_why, sizeof sil_why, "the SILENCED shot of %s", sil_bank), sil_why) : gk_wave[0] == 0x48E00000u ? "the enemy PISTOL" : "a level gun's SINGLE-SHOT sample (one shot)"; }
     }
     uint32_t ci = 0, cls = 0x1E;
     if (coop_safe_copy(&ci, me + 0x320, 4) && ci >= 0x80000000 && ci < 0x84000000) coop_safe_copy(&cls, ci + 4, 4);
@@ -3392,8 +3634,9 @@ void coop_partner_shot_sound(uint32_t ctx, uint32_t W)
     if (gk_patched) { *(volatile uint32_t *)(uintptr_t)(gk_tdef + 0x18) = gk_saved[0]; *(volatile uint32_t *)(uintptr_t)(gk_tdef + 0x1C) = gk_saved[1]; }
     uint32_t nd = 0, nl = 0; coop_safe_copy(&nd, em + 0x58, 4);
     if (use_gk && nd >= 0x80000000 && nd < 0x84000000) {
-        __declspec(align(16)) static uint8_t gk_def[4][0xB0]; static int gk_w;   // private copies (one per set-up emitter, kept)
-        uint8_t *d = gk_def[gk_w]; gk_w = (gk_w + 1) % 4;
+        static int gk_w;   // g_gk_def: the private copies (one per set-up emitter, kept)
+        uint8_t (&gk_def)[16][0xB0] = g_gk_def;
+        uint8_t *d = gk_def[gk_w]; gk_w = (gk_w + 1) % 16;
         if (coop_safe_copy(d, nd, 0xB0)) {
             memcpy(d + 0x18, gk_wave, 8);
             *(volatile uint32_t *)(uintptr_t)(em + 0x58) = (uint32_t)(uintptr_t)d;

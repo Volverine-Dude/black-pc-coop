@@ -723,6 +723,30 @@ bool is_enemy(uint32_t b, uint32_t pobj)
     float hp = *(volatile float *)(uintptr_t)(b + 0x2F0);
     return hp < 1e30f;                                                                         // not an immortal squadmate
 }
+// ALLY SYNC (owner 20261203: "squadmate ally sync, just as the enemies, the host will sync the squadmate ally to the joiner and
+// they will only be aware of the host and follow the host"). Each copy ran its own squad: on the joiner the squadmates
+// followed the joiner, fought their own fights and spoke their own lines. Now the squadmates (and any other friendly NPC: a
+// soldier body of our player's team that is not a player, our clone or the self model) ride the enemy sync: the HOST sends
+// them in CLEN / CLAI / CLAN / CLER like its enemies; on the JOINER each one with the same spawn id becomes a PUPPET (private
+// link driven from the host's stream - position, facing, look, speed, fire; the host's clip calls; the host's rays), so they
+// stand, walk, aim and shoot exactly as the host's squad does - which follows the HOST's player (slot 3 of the host's roster,
+// as in single play). Its own AI on the joiner keeps running on the class object, never seen. Ally-only rules: no "build
+// missing" (squad types), no enemy accuracy / clone hitbox / hit relay to the joiner (those stay enemy-only). An ally that
+// dies on the host leaves its list and is killed here like an enemy. COOP_ALLY_SYNC=0 = off (each copy runs its own squad).
+static int g_ally_sync = -1;
+bool is_ally_npc(uint32_t b, uint32_t pobj)
+{
+    if (g_ally_sync < 0) { char e[8] = {0}; g_ally_sync = !(GetEnvironmentVariableA("COOP_ALLY_SYNC", e, sizeof e) && e[0] == '0'); logf("coop: ally sync %s", g_ally_sync ? "ON (the host's squadmates drive the joiner's)" : "OFF (COOP_ALLY_SYNC=0)"); }
+    if (!g_ally_sync || !g_cfg.coop_role) return false;
+    if (b == g_p10_gdst || coop_is_self(b) || b == pobj || pobj < 0x80000000 || pobj >= 0x84000000) return false;
+    uint32_t vt = 0, team = 0xFFFFFFFF, pteam = 0xFFFFFFFE, life = 1, kind = 0; float hp = 0.0f;
+    if (!coop_safe_copy(&vt, b, 4) || vt != 0x0028C1E8) return false;                         // a soldier body
+    if (!coop_safe_copy(&team, b + 0x39C, 4) || !coop_safe_copy(&pteam, pobj + 0x39C, 4) || team != pteam) return false;
+    if (coop_safe_copy(&kind, b + 0xC4, 4) && kind == 2) return false;                         // a player
+    if (!coop_safe_copy(&life, b + 0x384, 4) || life != 0) return false;                       // alive (a dying one leaves the list)
+    return coop_safe_copy(&hp, b + 0x2F0, 4) && hp > 0.0f;
+}
+bool is_synced_npc(uint32_t b, uint32_t pobj) { return is_enemy(b, pobj) || is_ally_npc(b, pobj); }
 // JOINER PERCEPTION (day 9): the AI notices a shooter through the GUNSHOT BROADCAST in
 // the weapon fire code FUN_001dbd50 (0x1dbe06), done only for a PLAYER-kind owner
 // (+0xC4 == 2):  ECX = *0x2D1988 (AI registry; roster of 16 agents at +0x2B8C),
@@ -1700,13 +1724,19 @@ void coop_enemy_recv(const EnemyRec *e, int n)
             // the same spawn point -> adopt it (see coop_enid_adopt).
             local = coop_enid_adopt(e[i].id, e[i].feet);
         }
-        if (!local) {
+        bool ally = false;
+        {   // ally sync: a host squadmate (our player's team) is never built here - it waits for our own spawn of it
+            uint32_t R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0, mt = 0xFFFFFFFF;
+            if (R >= 0x80000000 && R < 0x84000000 && coop_safe_copy(&me, R + 0x22980, 4) && me >= 0x80000000 && me < 0x84000000 &&
+                coop_safe_copy(&mt, me + 0x39C, 4) && mt == e[i].team) ally = true;
+        }
+        if (!local && !ally) {
             local = coop_build_missing(e[i]);
             if (local) g_hmap[hk].local = local;
         }
         if (!local) {
             static uint32_t ml;
-            if ((ml++ % 600) == 0) logf("coop: enemy sync: host enemy %08x (id %08x) is not spawned here yet - skipped", e[i].body, e[i].id);
+            if ((ml++ % 600) == 0) logf("coop: enemy sync: host %s %08x (id %08x) is not spawned here yet - skipped", ally ? "SQUADMATE" : "enemy", e[i].body, e[i].id);
             continue;
         }
         tr[tn] = e[i]; tr[tn].body = local; tn++;
@@ -1810,7 +1840,7 @@ void coop_ai_send(uint32_t pobj, uint32_t seq)
     static uint32_t stat_fields, stat_pk;
     for (uint32_t i = 0; i < ns; i++) {
         uint32_t b = s[i];
-        if (!is_enemy(b, pobj)) continue;
+        if (!is_synced_npc(b, pobj)) continue;
         uint32_t link = *(volatile uint32_t *)(uintptr_t)(b + 0x324);
         if (link < 0x80000000 || link >= 0x84000000) continue;
         Shadow *w = nullptr;
@@ -1959,7 +1989,7 @@ void coop_enemy_send(uint32_t pobj, uint32_t seq)
     struct { uint32_t magic, seq, n; EnemyRec e[16]; uint32_t dead[64]; } pk;
     pk.magic = 0x4E454C43; pk.seq = seq; pk.n = 0;
     for (uint32_t i = 0; i < ns; i++) {
-        if (!is_enemy(s[i], pobj)) continue;
+        if (!is_synced_npc(s[i], pobj)) continue;   // the enemies and the squad (ally sync)
         EnemyRec &r = pk.e[pk.n++];
         r.body = s[i];
         r.hp = *(volatile float *)(uintptr_t)(s[i] + 0x2F0);
@@ -2052,7 +2082,7 @@ void coop_enemy_tick(uint32_t pobj)
     uint32_t s[16]; uint32_t ns = enemy_slots(s);
     // 1) local enemies are immune unless a kill is pending for them
     for (uint32_t i = 0; i < ns; i++) {
-        if (!is_enemy(s[i], pobj)) continue;
+        if (!is_synced_npc(s[i], pobj)) continue;
         bool pending = false;
         for (int k = 0; k < npend; k++) if (pend[k].body == s[i]) pending = true;
         if (!pending) *(volatile uint8_t *)(uintptr_t)(s[i] + 0x3B0) = 1;
@@ -2060,7 +2090,7 @@ void coop_enemy_tick(uint32_t pobj)
     // 1b) enemy identity: a local enemy whose id is in the host's DEAD ring died there (possibly before
     //     it even spawned here) -> pending kill
     for (uint32_t i = 0; i < ns; i++) {
-        if (!is_enemy(s[i], pobj) || !(*(volatile float *)(uintptr_t)(s[i] + 0x2F0) > 0.0f)) continue;
+        if (!is_synced_npc(s[i], pobj) || !(*(volatile float *)(uintptr_t)(s[i] + 0x2F0) > 0.0f)) continue;
         uint32_t id = coop_enid_of(s[i]);
         if (!id) continue;
         bool dead = false, have = false;
@@ -2080,7 +2110,7 @@ void coop_enemy_tick(uint32_t pobj)
         for (int i = 0; i < g_en_host_n; i++) {
             const EnemyRec &r = g_en_host[i];
             bool local_enemy = false;
-            for (uint32_t k = 0; k < ns; k++) if (s[k] == r.body && is_enemy(r.body, pobj)) local_enemy = true;
+            for (uint32_t k = 0; k < ns; k++) if (s[k] == r.body && is_synced_npc(r.body, pobj)) local_enemy = true;
             float lhp = local_enemy ? *(volatile float *)(uintptr_t)(r.body + 0x2F0) : -1.0f;
             static uint32_t badlog;
             if (!local_enemy && r.hp > 0.0f && badlog++ < 10)
@@ -2119,7 +2149,7 @@ void coop_enemy_tick(uint32_t pobj)
         const EnemyRec &r = g_en_host[i];
         if (!(r.hp > 0.0f)) continue;
         bool local_enemy = false, pending = false;
-        for (uint32_t k = 0; k < ns; k++) if (s[k] == r.body && is_enemy(r.body, pobj)) local_enemy = true;
+        for (uint32_t k = 0; k < ns; k++) if (s[k] == r.body && is_synced_npc(r.body, pobj)) local_enemy = true;
         for (int k = 0; k < npend; k++) if (pend[k].body == r.body) pending = true;
         if (!local_enemy || pending || !(*(volatile float *)(uintptr_t)(r.body + 0x2F0) > 0.0f)) {
             static uint32_t sk1;
@@ -2135,7 +2165,7 @@ void coop_enemy_tick(uint32_t pobj)
             for (int k = 0; k < npup && !u; k++) {
                 bool live = false;
                 for (uint32_t q = 0; q < ns; q++)
-                    if (s[q] == pup[k].body && is_enemy(s[q], pobj) && *(volatile float *)(uintptr_t)(s[q] + 0x2F0) > 0.0f) live = true;
+                    if (s[q] == pup[k].body && is_synced_npc(s[q], pobj) && *(volatile float *)(uintptr_t)(s[q] + 0x2F0) > 0.0f) live = true;
                 if (!live || !pup[k].link) { u = &pup[k]; memset(u, 0, sizeof *u); u->body = r.body; }
             }
             if (!u) { static uint32_t sk2; if ((sk2++ % 900) == 0) logf("coop: enemy sync: %08x not driven: puppet table full of live enemies", r.body); continue; }
@@ -2169,7 +2199,7 @@ void coop_enemy_tick(uint32_t pobj)
             if (!u->link) continue;
             coop_pup_note(r.body, u->link, cur);
             memset(&u->v, 0, sizeof u->v);
-            logf("coop: enemy sync: %08x PUPPET (private link %08x <- %08x)", r.body, u->link, cur);
+            logf("coop: enemy sync: %08x PUPPET (private link %08x <- %08x)%s", r.body, u->link, cur, is_ally_npc(r.body, pobj) ? " - a SQUADMATE (ally sync: it follows the host)" : "");
             }
         }
         uint32_t o = u->link;

@@ -269,6 +269,49 @@ bool g_trig_gap_arm;   // armed at a PART-SWITCH drop only (gap1: at the level s
                               // frame - filled the buffer before the first index; that gap was never synced and stays so)
 uint32_t g_trig_replay_this; uint32_t g_trig_stats[4];   // host-fired-for-joiner, counted, suppressed, replayed
 int g_trig_sync = -1;
+// PART-LOAD SWEEP (owner 20261203 on -155: "one scripted encounter with a shotgunner only triggered when the host triggered
+// it"). Two-PC log, mission 1: the joiner entered part 4 first (host clock 1082.4 s); a new section's triggers exist only once
+// the section is built - both copies indexed its 67 triggers 6.5 s later (1089.0 s), when the joiner had walked ~45 m on, past
+// one-shot 81d7fbc0 (spawner #40) right at the part entrance. No test ever saw the joiner inside it; the host set it off itself
+// 125 s later, when it stepped off its arrival point. The host now keeps both players' recent paths (15 s, a new path after a
+// jump of 10 m or more: teleports, respawns, restarts) and, when a part switch indexes NEW triggers, runs the game's own swept
+// test of each new armed class-A one-shot along them: our path fires as the host's own, the joiner's as "for the JOINER" (with
+// the joiner's position as the player row, as for its requests). COOP_TRIG_SWEEP=0 = off.
+bool coop_trig_env_only(uint32_t o);   // below: fog / light triggers stay local
+struct PathPt { float p[4]; uint64_t ms; };
+static PathPt g_path[2][1024]; static int g_path_n[2], g_path_w[2];   // -156 play: 256 points (0.3 m) held ~10 s at a run - too short
+static uint16_t g_sweep_idx[512]; static int g_sweep_n;
+static int coop_sweep_on(void)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_TRIG_SWEEP", e, sizeof e) && e[0] == '0'); logf("coop: trigger sync: part-load sweep %s", on ? "ON" : "OFF (COOP_TRIG_SWEEP=0)"); }
+    return on;
+}
+static void coop_path_add(int who, const float *f)
+{
+    uint64_t now = GetTickCount64();
+    if (g_path_n[who]) {
+        const PathPt &l = g_path[who][(g_path_w[who] + 1023) % 1024];
+        float dx = f[0] - l.p[0], dy = f[1] - l.p[1], dz = f[2] - l.p[2], d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= 10.0f * 10.0f) { g_path_n[who] = 0; g_path_w[who] = 0; }   // a teleport / respawn: a new path
+        else if (d2 < 0.5f * 0.5f && now - l.ms < 500) return;
+    }
+    PathPt &q = g_path[who][g_path_w[who]];
+    q.p[0] = f[0]; q.p[1] = f[1]; q.p[2] = f[2]; q.p[3] = 1.0f; q.ms = now;
+    g_path_w[who] = (g_path_w[who] + 1) % 1024;
+    if (g_path_n[who] < 1024) g_path_n[who]++;
+}
+static void coop_path_rec(void)   // host, every frame - also while the trigger list is dropped
+{
+    if (g_cfg.coop_role != 1 || !coop_sweep_on()) return;
+    static uint32_t seq = 0xFFFFFFFF;
+    if (seq != g_load_seq) { seq = g_load_seq; g_path_n[0] = g_path_n[1] = 0; g_path_w[0] = g_path_w[1] = 0; g_sweep_n = 0; }
+    float f[3];
+    uint32_t R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0;
+    if (R >= 0x80000000 && R < 0x84000000 && coop_safe_copy(&me, R + 0x22980, 4) && me >= 0x80000000 && me < 0x84000000 && coop_safe_copy(f, me + 0xA0, 12)) coop_path_add(0, f);
+    uint32_t c = g_p10_gdst;
+    if (c >= 0x80000000 && c < 0x84000000 && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 400 && coop_safe_copy(f, c + 0xA0, 12)) coop_path_add(1, f);
+}
 void coop_trig_table(void)
 {
     uint32_t T = *(volatile uint32_t *)(uintptr_t)0x002D45D0;
@@ -295,6 +338,19 @@ void coop_trig_table(void)
     for (int i = 0; i < g_trig_n; i++) for (int j = 0; j < old_n; j++) if (old_obj[j] && old_obj[j] == g_trig_obj[i]) { g_trig_cnt[i] = old_cnt[j]; kept++; break; }
     g_trig_n_kept = g_trig_n;
     if (g_trig_n) logf("coop: trigger sync: table %08x, %d class A/E triggers indexed (world part %d, %d counts kept)", T, g_trig_n, wp, kept);
+    if (g_trig_n) {   // the environment triggers (local) and the part-load sweep's candidates (host: NEW objects after a part switch)
+        int env = 0; g_sweep_n = 0;
+        for (int i = 0; i < g_trig_n; i++) {
+            if (!g_trig_obj[i]) continue;
+            if (coop_trig_env_only(g_trig_obj[i])) { env++; continue; }
+            if (g_cfg.coop_role == 1 && g_trig_gap_arm && coop_sweep_on()) {
+                bool old = false;
+                for (int j = 0; j < old_n; j++) if (old_obj[j] == g_trig_obj[i]) { old = true; break; }
+                if (!old && g_sweep_n < 512) g_sweep_idx[g_sweep_n++] = (uint16_t)i;
+            }
+        }
+        if (env) logf("coop: trigger sync: %d environment (fog / light) trigger(s) in this list - local to each player", env);
+    }
     if (g_trig_n && g_trig_gap_n) {   // the host's activations from the rebuild gap, credited to their new index
         int credited = 0;
         for (int k = 0; k < g_trig_gap_n; k++)
@@ -320,6 +376,41 @@ bool coop_trig_synced(uint32_t o)            // class A / E, ANY type (one-shot,
 {
     uint32_t vt = 0;
     return o >= 0x80000000 && o < 0x84000000 && coop_safe_copy(&vt, o, 4) && (vt == 0x0028EF88 || vt == 0x0028ED40);
+}
+// ENVIRONMENT TRIGGERS (owner 20261203 on -155: "the environment fogs change for both players when one activates a trigger
+// that changes it"). The fog and light blends are trigger TARGETS: class vt 0028F0E0 (vt+8 FUN_001c2370: world +0x5C90 = the
+// fog id, then FUN_001b7b10 blends the fog object *0x2D19C0 +0x70..+0xA8 towards the new values) and vt 0028F0A4 (FUN_001c22e0:
+// world +0x5C98, the light colour, object +0xD0..+0x120). Mission 1 has 9 triggers with them, all ENVIRONMENT-ONLY: their other
+// targets toggle the paired trigger (vt 0028EF88, vt+8 FUN_001b3fd0: armed = !armed - the indoor / outdoor pair re-arm each
+// other). Synced, one player's step through a doorway changed the fog on the other's screen too. They are LOCAL now, like the
+// area triggers: each copy runs its own player's (never counted, requested, replayed or tested at the partner's feet).
+// A trigger with any other target (a spawn, a gate, an objective, a sound...) stays a shared event. COOP_ENV_LOCAL=0 = off.
+static bool coop_trig_env_r(uint32_t o, int depth)
+{
+    uint8_t cnt = 0; uint32_t arr = 0;
+    if (!coop_safe_copy(&cnt, o + 0x14, 1) || !coop_safe_copy(&arr, o + 0x10, 4) || !cnt || !arr) return false;
+    int env = 0;
+    for (int i = 0; i < cnt; i++) {
+        uint32_t t = 0, tvt = 0, act = 0;
+        if (!coop_safe_copy(&t, arr + 4 * i, 4) || !t) continue;
+        if (!coop_safe_copy(&tvt, t, 4)) return false;
+        if (tvt == 0x0028F0E0 || tvt == 0x0028F0A4) { env++; continue; }
+        if (tvt == 0x0028EF88 && coop_safe_copy(&act, tvt + 8, 4) && act == 0x001B3FD0) {   // toggles another class-A trigger
+            if (depth >= 2 || t == o) continue;   // the pair re-arming each other: checked one level down
+            if (!coop_trig_env_r(t, depth + 1)) return false;
+            continue;
+        }
+        return false;
+    }
+    return env > 0;
+}
+bool coop_trig_env_only(uint32_t o)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_ENV_LOCAL", e, sizeof e) && e[0] == '0'); logf("coop: trigger sync: environment (fog / light) triggers %s", on ? "LOCAL to each player" : "synced (COOP_ENV_LOCAL=0)"); }
+    uint32_t vt = 0;
+    if (!on || o < 0x80000000 || o >= 0x84000000 || !coop_safe_copy(&vt, o, 4) || (vt != 0x0028EF88 && vt != 0x0028ED40)) return false;
+    return coop_trig_env_r(o, 0);
 }
 // SUPPRESSED ONE-SHOTS AT A PART BOUNDARY (two-PC play 20261117 -24): the joiner walked into one-shot 81abf5d0 (part 4)
 // at 266.2 s - suppressed, requested; the host fired it (262.5 host clock) and its targets started the part-5 timers
@@ -415,7 +506,7 @@ void coop_on_trigger_fire_inner(void)
         // done here - without that the host's count of the same trigger would replay it a second time
         if (g_cfg.coop_role && !g_trig_n && g_trig_gap_arm && g_trig_gap_n < 64) {   // a part-switch rebuild: keep it
             uint32_t ty0 = 0, vt0 = 0; coop_safe_copy(&ty0, o + 0x120, 4); coop_safe_copy(&vt0, o, 4);
-            if (!(ty0 == 4 && vt0 == 0x0028EF88)) {   // area triggers stay local (see below)
+            if (!(ty0 == 4 && vt0 == 0x0028EF88) && !coop_trig_env_only(o)) {   // area and environment triggers stay local (see below)
                 // play 20261116 #25 (owner: "part-switch events got repeated"): an ENTER/LEAVE trigger AT the
                 // part boundary fires EVERY FRAME the player stands in it - the rebuild gap (~0.3 s of dropped
                 // tables) captured 12+ activations of trigger #59, the host credited all of them and the joiner
@@ -441,6 +532,12 @@ void coop_on_trigger_fire_inner(void)
         // host). Area activations are LOCAL now: each copy runs its own player's, nothing is requested or replayed.
         static int al;
         if (al++ < 40) logf("coop: trigger sync: AREA trigger #%d %08x (type 4) - local to this player, not synced", id, o);
+        return;
+    }
+    if (coop_trig_env_only(o)) {   // fog / light (see coop_trig_env_only): this player's own
+        static uint32_t seen[64]; static int ns;   // once per trigger (one of them fires every frame)
+        bool had = false; for (int k = 0; k < ns; k++) if (seen[k] == o) { had = true; break; }
+        if (!had && ns < 64) { seen[ns++] = o; logf("coop: trigger sync: ENVIRONMENT trigger #%d %08x (type %u, fog / light) - local to this player, not synced (logged once)", id, o, ty); }
         return;
     }
     if (g_cfg.coop_role == 1) {
@@ -989,6 +1086,13 @@ void coop_ob_recv(const uint8_t *raw, int len)
         if (seq <= g_ob_last_in) continue;
         g_ob_last_in = seq;
         if (!coop_safe_copy(&vt, node, 4) || vt != 0x0028EB2C) { logf("coop: objective sync: host node %08x is not an objective node here (vt %08x) - skipped", node, vt); continue; }
+        {   // backstop (the cause is fixed at the mission start, coop.cpp): FUN_001c2290 reads [[node+0x20]+0xC]
+            uint32_t d = 0; uint8_t mode = 0;
+            if (!coop_safe_copy(&d, node + 0x20, 4) || d < 0x80000000 || d >= 0x84000000 || !coop_safe_copy(&mode, d + 0xC, 1)) {
+                static int bl; if (bl++ < 20) logf("coop: objective sync: host node %08x (seq %u) is not set up here (+0x20 = %08x) - skipped", node, seq, d);
+                continue;
+            }
+        }
         g_obr_fn = *(volatile uint32_t *)(uintptr_t)(vt + 8); g_obr_ecx = node;
         g_ob_replay = 1; coop_thunk_ob_replay(); g_ob_replay = 0;
         g_ob_stats[2]++;
@@ -1001,6 +1105,58 @@ void coop_state_scan(void);
 void coop_mission_fail_step(uint32_t obj);
 void coop_mf_apply(void);
 void coop_restart_reset(void);
+// the part-load sweep (see coop_path_rec): host, once after a part switch indexed new triggers
+static void coop_trig_sweep(uint32_t world)
+{
+    if (!g_sweep_n || g_cfg.coop_role != 1) return;
+    int n = g_sweep_n; g_sweep_n = 0;
+    uint64_t now = GetTickCount64();
+    int fired = 0, tested = 0;
+    char tl[640]; int tl_n = 0; tl[0] = 0;
+    for (int k = 0; k < n; k++) {
+        int i = g_sweep_idx[k];
+        if (i >= g_trig_n) continue;
+        uint32_t o = g_trig_obj[i], vt = 0, ty = 1, sub = 1; uint8_t armed = 0;
+        if (!o || !coop_safe_copy(&vt, o, 4) || vt != 0x0028EF88) continue;                  // class A: the swept volume test
+        coop_safe_copy(&ty, o + 0x120, 4); coop_safe_copy(&sub, o + 0x124, 4); coop_safe_copy(&armed, o + 0x11C, 1);
+        if (ty != 0 || sub != 0 || !armed || coop_trig_env_only(o)) continue;              // armed one-shots (sub 1 / 2 = part requests)
+        tested++;
+        if (tl_n < 600) tl_n += snprintf(tl + tl_n, sizeof tl - tl_n, " #%d %08x", i, o);
+        for (int who = 0; who < 2 && armed; who++) {
+            int cnt = g_path_n[who], w = g_path_w[who];
+            for (int s = 1; s < cnt; s++) {
+                const PathPt &a = g_path[who][(w - cnt + s - 1 + 2048) % 1024], &b = g_path[who][(w - cnt + s + 2048) % 1024];
+                if (now - a.ms > 30000) continue;
+                __declspec(align(16)) static float prev[4], cur[4], keep[4], jrow[4], orow[4];
+                memcpy(prev, a.p, 16); memcpy(cur, b.p, 16);
+                memcpy(keep, (const void *)(uintptr_t)(world + 0x1C0), 16);
+                memcpy((void *)(uintptr_t)(world + 0x1C0), prev, 16);
+                bool row = false;
+                if (who == 1 && g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) {   // the joiner's: its position as the player row
+                    coop_safe_copy(orow, world + 0x40, 16); coop_safe_copy(jrow, g_p10_gdst + 0xA0, 12); jrow[3] = orow[3];
+                    memcpy((void *)(uintptr_t)(world + 0x40), jrow, 16); row = true;
+                }
+                g_tc_fn = *(volatile uint32_t *)(uintptr_t)(vt + 0x48); g_tc_this = o;
+                g_tc_a1 = (uint32_t)(uintptr_t)cur; g_tc_a2 = world + 0x30; g_tc_ret = 0;
+                coop_thunk_trig_test();
+                if (row) memcpy((void *)(uintptr_t)(world + 0x40), orow, 16);
+                memcpy((void *)(uintptr_t)(world + 0x1C0), keep, 16);
+                if (g_tc_ret) {
+                    *(volatile uint8_t *)(uintptr_t)(o + 0x11C) = 0;   // as the game's loop does
+                    armed = 0; fired++;
+                    if (who == 1) { g_trig_stats[0]++; g_fj_obj = o; g_fj_ms = GetTickCount64(); g_cp_who = 2; g_cp_ms = g_fj_ms; }
+                    logf("coop: trigger sync: part-load sweep - trigger #%d %08x lay on the %s path (%.1f %.1f %.1f, %.1f s ago) before this part's triggers existed - fired now",
+                         i, o, who ? "JOINER's" : "HOST's", b.p[0], b.p[1], b.p[2], (float)(now - b.ms) / 1000.0f);
+                    break;
+                }
+            }
+        }
+    }
+    float back[2] = {0, 0};
+    for (int who = 0; who < 2; who++) if (g_path_n[who]) back[who] = (float)(now - g_path[who][(g_path_w[who] - g_path_n[who] + 2048) % 1024].ms) / 1000.0f;
+    logf("coop: trigger sync: part-load sweep - %d new one-shot(s) tested along the paths (host %d points / %.1f s, joiner %d points / %.1f s), %d fired:%s",
+         tested, g_path_n[0], back[0], g_path_n[1], back[1], fired, tl);
+}
 // every frame, both roles (after the receive loop)
 void coop_trig_step(uint32_t obj)
 {
@@ -1028,6 +1184,7 @@ void coop_trig_step(uint32_t obj)
     coop_react_tick();  // the in-combat waits (co-op difficulty)
     coop_spawner_dump();
     if (g_trig_sync != 1 || !g_cfg.coop_role || obj < 0x80000000 || obj >= 0x84000000) return;
+    coop_path_rec();   // the part-load sweep's paths (host)
     coop_trig_table();
     if (!g_trig_n) return;
     uint32_t world = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
@@ -1040,7 +1197,7 @@ void coop_trig_step(uint32_t obj)
             int i = g_trig_req_in[q];
             if (i >= g_trig_n) continue;
             uint32_t o = g_trig_obj[i], vt = 0, ty = 0; uint8_t armed = 0;
-            if (!o || !coop_trig_synced(o)) continue;
+            if (!o || !coop_trig_synced(o) || coop_trig_env_only(o)) continue;   // fog / light stay local (an older joiner's request)
             coop_safe_copy(&vt, o, 4); coop_safe_copy(&ty, o + 0x120, 4); coop_safe_copy(&armed, o + 0x11C, 1);
             if (ty == 0 && (g_trig_cnt[i] > 0 || !armed)) {
                 static int dl;
@@ -1077,6 +1234,7 @@ void coop_trig_step(uint32_t obj)
             logf("coop: trigger sync: HOST fired trigger #%d %08x (type %u) on the JOINER's request", i, o, ty);
         }
         g_trig_req_in_n = 0;
+        coop_trig_sweep(world);   // after a part switch: the new one-shots along both players' recent paths
         // the joiner's feet through the game's own test (class A one-shots that are still armed)
         uint32_t c = g_p10_gdst;
         static float prev[4]; static int prev_ok;
@@ -1093,7 +1251,7 @@ void coop_trig_step(uint32_t obj)
                     coop_safe_copy(&vt, o, 4);
                     if (vt != 0x0028EF88) continue;                                   // class A (the swept volume test)
                     coop_safe_copy(&armed, o + 0x11C, 1);
-                    if (!armed) continue;
+                    if (!armed || coop_trig_env_only(o)) continue;                    // fog / light: the joiner's own copy runs it
                     g_tc_fn = *(volatile uint32_t *)(uintptr_t)(vt + 0x48); g_tc_this = o;
                     g_tc_a1 = (uint32_t)(uintptr_t)cur; g_tc_a2 = world + 0x30; g_tc_ret = 0;
                     coop_thunk_trig_test();
@@ -2848,9 +3006,44 @@ static PropMsg g_ph_out[64]; static int g_ph_out_n; static uint64_t g_ph_out_ms[
 static PropMsg g_ph_in[128]; static uint64_t g_ph_in_ms[128]; static int g_ph_in_n;
 volatile int g_ph_in_n_pub;   // the hitch log reads the queue length
 static uint32_t g_ph_stats[5];   // sent, dropped (joiner), replayed, not found, host overflow
+static uint32_t g_ph_by_idx, g_ph_by_idx_far;   // joiner: host pieces found by their index (of them: lying over 0.4 m from the host's position)
 struct PieceSeen { uint32_t addr; float pos[3]; uint64_t ms; };
 static PieceSeen g_ph_seen[512]; static int g_ph_seen_n, g_ph_seen_w;
 static uint32_t g_ph_seen_wld;
+// PIECE IDENTITY BY INDEX (owner 20261203 on -155: "the joiner triggered an explosion that should destroy a fence, it doesn't
+// destroy the fence for the joiner"). Joiner log 456.4 s (host ~524 s): the host's hits on six fence pieces (-28..-30, 6.2,
+// 109) were all skipped - "no piece near it here" - the joiner's own copies of that fence stood 2.6 - 4.2 m away (-32.1 7.3
+// 110): the host's pieces had already moved (knocked loose - each copy runs its own piece physics), and the joiner looks a
+// host piece up by POSITION. 255 host hits were skipped that way over the session. A level part's pieces are one native
+// array per part (level part object +0x18, stride 0x1D0); the part objects and the piece order are the same on both copies
+// (host 00f2c7e0 / joiner 031508c0, host 00f29e30 / joiner 0314df10, ...: every pair is the same index in a base that differs
+// per copy). The host now sends each piece's part number (+4 of the part object) and index; the joiner takes the piece at the
+// same index of the same part, wherever it lies now - the position search stays for the world's pooled pieces.
+static uint32_t coop_pk_index_of(uint32_t pc)
+{
+    uint32_t best = 0, bestarr = 0;
+    for (int i = 0; i < g_lvl_objs_n; i++) {   // the part whose array starts nearest below the piece
+        uint32_t o = g_lvl_objs[i], arr = 0, part = 0; int cnt = 0;
+        if (!coop_safe_copy(&arr, o + 0x18, 4) || !coop_safe_copy(&part, o + 4, 4) || !arr || part > 0xFF) continue;
+        coop_safe_copy(&cnt, o + 0x30, 4);
+        if (cnt <= 0 || cnt > 4096) cnt = 4096;
+        if (pc < arr || pc >= arr + (uint32_t)cnt * 0x1D0 || (pc - arr) % 0x1D0 || arr <= bestarr) continue;
+        bestarr = arr; best = 0x80000000u | (part << 16) | ((pc - arr) / 0x1D0);
+    }
+    return best;
+}
+static uint32_t coop_pk_by_index(uint32_t pidx)
+{
+    if (!(pidx & 0x80000000u)) return 0;
+    uint32_t part = (pidx >> 16) & 0xFF, idx = pidx & 0xFFFF;
+    for (int i = 0; i < g_lvl_objs_n; i++) {
+        uint32_t o = g_lvl_objs[i], arr = 0, p = 0xFFFFFFFF, vt = 0;
+        if (!coop_safe_copy(&p, o + 4, 4) || p != part || !coop_safe_copy(&arr, o + 0x18, 4) || !arr) continue;
+        uint32_t a = arr + idx * 0x1D0;
+        if (coop_safe_copy(&vt, a, 4) && vt == 0x0028ECA8) return a;
+    }
+    return 0;
+}
 extern "C" void coop_pk_check(void)
 {
     g_ph_skip = 0;
@@ -2890,6 +3083,7 @@ extern "C" void coop_pk_check(void)
     memset(&m, 0, sizeof m);
     m.prop = pc; m.slot = slots[w]; m.nargs = (uint32_t)nargs[w];
     memcpy(m.pos, pos, 12);
+    m.pidx = coop_pk_index_of(pc);   // the piece's part + index: found on the joiner even after it moved (see coop_pk_index_of)
     for (int i = 0; i < nargs[w]; i++) {
         uint32_t v = a[1 + i], ovt = 0; m.raw[i] = v;
         bool heap = v >= 0x80000000 && v < 0x84000000, lowp = v >= 0x00100000 && v < 0x80000000;
@@ -3023,7 +3217,15 @@ void coop_pk_step(void)
         if (wld0 != map_wld) { map_wld = wld0; memset(hit_map, 0, sizeof hit_map); memset(miss, 0, sizeof miss); }
         for (int i = 0; i < g_ph_in_n; i++) {
             PropMsg m = g_ph_in[i];
-            uint32_t found = 0;
+            uint32_t found = coop_pk_by_index(m.pidx);   // a level piece: the same index of the same part (see coop_pk_index_of)
+            if (found) {
+                float q[3] = {0, 0, 0}; coop_safe_copy(q, found + 0xA0, 12);
+                float dx = q[0] - m.pos[0], dy = q[1] - m.pos[1], dz = q[2] - m.pos[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
+                static int il;
+                g_ph_by_idx++; if (d > 0.4f) g_ph_by_idx_far++;
+                if (d > 0.4f && il++ < 40) logf("coop: piece host: host piece %08x (part %u #%u) -> ours %08x by its index - the two lie %.2f m apart (host %.1f %.1f %.1f, here %.1f %.1f %.1f)",
+                                                 m.prop, (m.pidx >> 16) & 0xFF, m.pidx & 0xFFFF, found, d, m.pos[0], m.pos[1], m.pos[2], q[0], q[1], q[2]);
+            }
             for (int h = 0; h < 128 && !found; h++) if (hit_map[h].host == m.prop && hit_map[h].ours) {   // matched before: check it still is
                 uint32_t vt = 0; float q[3];
                 if (coop_safe_copy(&vt, hit_map[h].ours, 4) && vt == 0x0028ECA8 && coop_safe_copy(q, hit_map[h].ours + 0xA0, 12) &&
@@ -3088,7 +3290,7 @@ void coop_pk_step(void)
     uint64_t now2 = GetTickCount64();
     if (now2 - last > 30000 && (g_ph_stats[0] | g_ph_stats[1] | g_ph_stats[2])) {
         last = now2;
-        logf("coop: piece host: host sent %u | joiner dropped %u replayed %u not found %u | host overflow %u", g_ph_stats[0], g_ph_stats[1], g_ph_stats[2], g_ph_stats[3], g_ph_stats[4]);
+        logf("coop: piece host: host sent %u | joiner dropped %u replayed %u not found %u | host overflow %u | found by index %u (%u of them moved away)", g_ph_stats[0], g_ph_stats[1], g_ph_stats[2], g_ph_stats[3], g_ph_stats[4], g_ph_by_idx, g_ph_by_idx_far);
     }
 }
 void coop_pk_recv(const uint8_t *raw, int len)
@@ -3426,3 +3628,58 @@ volatile uint32_t g_preq_resume;
 // the two pieces of the game's pause kept in a session (FUN_0020d400 0x20d531 / 0x20d54f): the input devices' notice and
 // the pause menu page; everything else there (paused flag, sound channels, music, streams, render flag) is left out
 volatile uint32_t g_pp_fe, g_pp_in, g_pp_flag;
+
+// SOUND ZONE fix (see k_file.cpp awd_merged_size_level): FUN_0013ef10's entry (push ebx; mov ebx,[0x2D0D60] - 7 bytes) jumps
+// here first; for a LEVEL layout (ECX not 1 / 2: the sizes come from the level object) the enemy-weapon zone's size (level
+// object +0x2FC) is raised to the merged bank's size, so the layout gives it the room and moves the later zones down.
+// COOP_SOUND_ZONE=0 = off.
+uint32_t awd_merged_size_level(int level, int stage);
+void awd_premerge_all(void);
+volatile uint32_t g_zone_ecx, g_zone_resume;
+extern "C" void coop_zone_fix(void)
+{
+    if (g_zone_ecx >= 1 && g_zone_ecx <= 2) return;
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, lv = 0;
+    if (wld < 0x80000000 || wld >= 0x84000000 || !coop_safe_copy(&lv, wld + 0x5B2C, 4) || lv < 0x80000000 || lv >= 0x84000000) return;
+    int level = *(volatile char *)(uintptr_t)(wld + 0x5AEC), stage = *(volatile char *)(uintptr_t)(wld + 0x5AED);
+    // called every frame: the merged size is looked up once per level object / level / stage
+    static uint32_t k_lv; static int k_level = -1, k_stage = -1; static uint32_t want;
+    if (lv != k_lv || level != k_level || stage != k_stage) {
+        k_lv = lv; k_level = level; k_stage = stage;
+        uint32_t ms = awd_merged_size_level(level, stage);
+        want = ms ? (ms + 0x7FF) & ~0x7FFu : 0;
+        logf("sound zones: level %d stage %d - the enemy-weapon zone %#x, the merged bank %#x%s", level, stage,
+             *(volatile uint32_t *)(uintptr_t)(lv + 0x2FC), ms, want > *(volatile uint32_t *)(uintptr_t)(lv + 0x2FC) ? " - raised" : "");
+    }
+    volatile uint32_t *zs = (volatile uint32_t *)(uintptr_t)(lv + 0x2FC);
+    if (want && *zs < want) *zs = want;
+}
+__declspec(naked) void coop_thunk_zone()
+{
+    __asm {
+        mov dword ptr [g_zone_ecx], ecx
+        pushfd
+        pushad
+        call coop_zone_fix
+        popad
+        popfd
+        push ebx
+        mov ebx, dword ptr ds:[0x2D0D60]
+        jmp dword ptr [g_zone_resume]
+    }
+}
+void install_sound_zone_fix(void)
+{
+    static bool done; if (done) return; done = true;
+    char e[8] = {0};
+    if (GetEnvironmentVariableA("COOP_SOUND_ZONE", e, sizeof e) && e[0] == '0') return;
+    uint32_t a = xbe_va(0x0013EF10);
+    uint8_t *c = (uint8_t *)(uintptr_t)a;
+    static const uint8_t want[7] = {0x53, 0x8B, 0x1D, 0x60, 0x0D, 0x2D, 0x00};
+    if (memcmp(c, want, 7) != 0) { logf("sound zones: FUN_0013ef10 bytes mismatch - zone fix not installed"); return; }
+    g_zone_resume = a + 7;
+    DWORD old = 0; VirtualProtect(c, 7, PAGE_EXECUTE_READWRITE, &old);
+    c[0] = 0xE9; int32_t rel = (int32_t)((uintptr_t)coop_thunk_zone - (a + 5)); memcpy(c + 1, &rel, 4); c[5] = 0x90; c[6] = 0x90;
+    VirtualProtect(c, 7, old, &old);
+    logf("sound zones: zone fix installed at FUN_0013ef10 (the enemy-weapon zone follows the merged bank)");
+}

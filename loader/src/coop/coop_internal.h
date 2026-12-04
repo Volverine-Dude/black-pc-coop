@@ -71,7 +71,7 @@ struct AiUpd { uint32_t body; uint32_t n; uint32_t idx[0x7F8]; uint32_t val[0x7F
 struct g_ex_recent_t { uint32_t kind; float c[3]; uint64_t ms; uint8_t replay; };
 struct PjMsg { uint32_t seq, kind, w1, w2; float mat[16], vel[4]; uint32_t fn; };
 struct g_pj_rep_t { uint32_t obj; uint64_t ms; };
-struct PropMsg { uint32_t prop, slot, nargs, kinds; uint32_t raw[7]; float vec[7][4]; float pos[3]; };
+struct PropMsg { uint32_t prop, slot, nargs, kinds; uint32_t raw[7]; float vec[7][4]; float pos[3]; uint32_t pidx; };   // pidx: a level piece's part + index (piece host), 0 = none
 typedef void(__cdecl *rt_fn)(void);
 
 // ---- shared constants ----
@@ -265,6 +265,8 @@ extern uint64_t g_enray_ms[128];
 extern int g_enray_r, g_enray_w;
 extern uint32_t g_enray_stats[5];
 bool is_enemy(uint32_t b, uint32_t pobj);
+bool is_ally_npc(uint32_t b, uint32_t pobj);     // a squadmate / friendly NPC (ally sync, coop_enemies.cpp)
+bool is_synced_npc(uint32_t b, uint32_t pobj);   // host-driven on the joiner: an enemy or an ally
 extern volatile uint64_t g_cp_forced_enter_ms;
 uint32_t enemy_slots(uint32_t out[16]);
 extern uint32_t g_kill_dbg_victim;

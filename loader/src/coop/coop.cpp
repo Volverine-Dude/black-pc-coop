@@ -20,6 +20,7 @@
 //   position projected through the guest's camera (eye/player rows at +0x100/+0xD0/...);
 //   the draw is a ColorFill on the host back buffer, so no game render state is touched.
 #include "coop/coop_internal.h"
+int coop_fp_bank_index(uint32_t W);   // coop_partner.cpp: our gun's player bank (index + 1) for the packet
 
 
 extern "C" {
@@ -858,6 +859,12 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             uint32_t W = *(volatile uint32_t *)(uintptr_t)(g_p10_gdst + 0x278 + 0x28);
             if (W >= 0x80000000 && W < 0x84000000 && g_coop_peer_anim_ms && GetTickCount64() - g_coop_peer_anim_ms < 500) {   // SILENCER sync (+0x108)
                 uint8_t want = (g_coop_peer_anim & 4) ? 1 : 0;
+                {   // COOP_TEST_PEER_UNSIL=<from>-<to> (test, seconds since the session start): the partner's silencer reads OFF then
+                    static float u0 = -2.0f, u1 = -1.0f;
+                    if (u0 < -1.5f) { char e[32] = {0}; u0 = -1.0f; if (GetEnvironmentVariableA("COOP_TEST_PEER_UNSIL", e, sizeof e)) sscanf(e, "%f-%f", &u0, &u1); }
+                    float ts = g_coop_t0 ? (float)(GetTickCount64() - g_coop_t0) / 1000.0f : -1.0f;
+                    if (u0 >= 0.0f && ts >= u0 && ts <= u1) want = 0;
+                }
                 if (*(volatile uint8_t *)(uintptr_t)(W + 0x108) != want) {
                     *(volatile uint8_t *)(uintptr_t)(W + 0x108) = want;
                     static int sl; if (sl++ < 20) logf("coop: silencer: the partner's weapon is %s - their clone's weapon %08x follows", want ? "SILENCED" : "not silenced", W);
@@ -1448,6 +1455,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             int wst = (Wa >= 0x80000000 && Wa < 0x84000000) ? *(volatile int *)(uintptr_t)(Wa + 0xD8) : 0;
             pkt.anim = (g_coop_sprinting ? 1u : 0u) | (wst == 4 ? 2u : 0u);
             if (Wa >= 0x80000000 && Wa < 0x84000000 && *(volatile uint8_t *)(uintptr_t)(Wa + 0x108)) pkt.anim |= 4u;   // our weapon is SILENCED
+            { pkt.anim |= (uint32_t)(coop_fp_bank_index(Wa) & 0xFF) << 16; }   // our gun's bank (its silenced shot on the partner's copy)
             // owner 20261120: "sync the model with the crouch status of each player" - our controller +0x40 = crouching
             // (FUN_001CC490 picks the crouch speeds from it; the same byte the AI link uses -> body +0x3A1)
             if (ctrl >= 0x80000000 && ctrl < 0x84000000 && *(volatile uint8_t *)(uintptr_t)(ctrl + 0x40)) pkt.anim |= 8u;
@@ -1821,6 +1829,7 @@ void install_coop_features()
     if (g_cfg.coop_clone) install_damage_hook();   // clone shield + relay: bullets on the clone are skipped (and relayed on the host)
     if (g_cfg.coop_clone) { install_weapon_guard(); install_null_guard(); install_target_guard(); install_dying_guard(); install_coop_rules(); install_react_scale(); install_body_guard(); install_puppet_brain(); install_lookup_guard(); install_trigger_sync(); install_spawn_gate(); install_retire_guard(); install_death_guard(); install_pick_guard(); coop_jp_install(); install_anim_sync(); install_projectile_sync(); install_ammo_guard(); install_agent_list_guard(); install_reg_once(); install_throw_trace(); install_objective_sync(); install_prop_sync(); install_piece_sync(); install_pickup_sync(); install_drop_sync(); if (g_cfg.coop_role) { install_no_pause(); install_restart_rule(); } install_clone_shield(); install_explosion_log(); }  // null-weapon guard; clone shield: explosions/stealth damage on the clone is skipped
     install_sight_trace();   // COOP_SIGHT_TRACE=1: every awareness record + its caller chain
+    { extern void install_sound_zone_fix(void); install_sound_zone_fix(); }   // the enemy-weapon sound zone holds the merged bank (any mode)
     if (g_cfg.as_log) install_as_log();   // HUD clip discovery
     if (g_cfg.coop_downed || g_cfg.hide_test || g_cfg.msg_test) install_render_gates();   // hide HUD/viewmodel while downed
     install_exit_sync();   // the shared level exit (needs a co-op role)
@@ -1887,6 +1896,13 @@ void coop_activate(int role, uint32_t peer_ip)
     g_load_wait_since = 0; g_load_send_ms = 0; g_load_go_ms = 0; g_coop_load_ui = 0;
     g_snap_w = 0;
     g_an_last_in = 0; g_ob_last_in = 0; g_pj_last_in = 0;
+    // two-PC play 20261203 on -156 (joiner crash 0x810e9, coop_thunk_objective, at the start of mission 4 played a second time):
+    // the joiner's g_ob_last_in went back to 0 here but the HOST kept resending its last 16 objective actions of the mission
+    // before ("CLOB", every 10th frame) - the joiner replayed them on the new level. After mission 1 -> 4 those addresses held
+    // other objects ("not an objective node here - skipped"); after 4 -> 4 the same addresses were objective nodes again, not set
+    // up yet (+0x20 = 0x32) -> the replay read 0x3E. The host's history belongs to its mission: cleared here (its sequence
+    // numbers keep counting up).
+    memset(g_ob_hist, 0, sizeof g_ob_hist); g_ob_hist_w = 0;
     g_coop_peer_skip = 0; g_coop_peer_intro = 0;
     // rj3 (owner two-PC play 20261121 on -88: "they got disconnected after loading the mission after the joiner rejoined
     // the lobby"): the joiner's LEAVE LOBBY sent CLQT; the host (session still on, in its lobby) kept "the partner left"

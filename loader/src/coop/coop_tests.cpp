@@ -638,7 +638,7 @@ extern "C" void coop_log_pawn_def(void)
 volatile uint32_t g_skip_player;
 void coop_arm_survey()
 {
-    static int on = -1; static FILE *af; static int saved_shot, saved_rel, nlog;
+    static int on = -1; static FILE *af; static int saved_shot, saved_rel, saved_run, nlog;
     if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_ARM_SURVEY", e, sizeof e) && e[0] == '1'; }   // tests only
     if (!on || !g_cfg.coop_role) return;
     uint32_t s[16]; uint32_t ns = enemy_slots(s);
@@ -657,16 +657,25 @@ void coop_arm_survey()
         if (have) for (int k = 0; k < 25 && have; k++) for (int q = 12; q < 15; q++) if (!(fabsf(m[k][q]) < 10.0f)) have = false;
         int ev = 0;
         if (a.last_clip >= 0 && clip >= 0 && clip != a.last_clip) ev = clip < a.last_clip ? 1 : 2;
+        // RUN (owner 20261201: "it's probably a whole body animation rig where we just need the upper body part"): a soldier
+        // moving over 3 m/s in its normal run - its main clip is not the vault (be3de8e1/2/3) nor the dodge (be3ce8a6/a7)
+        uint32_t runh = 0; float rsp = 0.0f;
+        if (!ev && blk) {
+            coop_safe_copy(&runh, blk + 0x10, 4); coop_safe_copy(&rsp, b + 0x2D8, 4);
+            bool skip = (runh & 0xFFFFFFF0u) == 0xBE3DE8E0u || runh == 0xBE3CE8A6u || runh == 0xBE3CE8A7u;
+            if (rsp > 3.0f && !skip) ev = 3;
+        }
         a.last_clip = clip;
         if (ev && have && !a.on) {
             a.on = 1; a.tag = ev; a.t0 = now; a.frames = 0; a.wtype = (uint32_t)weapon_type(W); a.maxd[0] = a.maxd[1] = 0;
             for (int h = 0; h < 2; h++) for (int q = 0; q < 3; q++) a.base[h][q] = m[23 + h][12 + q];
             bool shotgun = a.wtype == 1 || a.wtype == 13;
             a.saving = 0;
-            if ((ev == 1 && shotgun && saved_shot < 6) || (ev == 2 && saved_rel < 6)) {
+            if ((ev == 1 && shotgun && saved_shot < 6) || (ev == 2 && saved_rel < 6) || (ev == 3 && saved_run < 8)) {
                 if (!af) af = fopen("arm_survey.bin", "wb");
-                if (af) { a.saving = 1; if (ev == 1) saved_shot++; else saved_rel++; }
+                if (af) { a.saving = 1; if (ev == 1) saved_shot++; else if (ev == 2) saved_rel++; else saved_run++; }
             }
+            if (ev == 3 && nlog < 300) logf("coop: arm survey: soldier %08x RUN starts at %.1f m/s, clip %08x", b, rsp, runh);
         }
         if (!a.on) continue;
         if (have) {
@@ -682,7 +691,7 @@ void coop_arm_survey()
             a.on = 0;
             if (nlog++ < 300)
                 logf("coop: arm survey: soldier %08x weapon type %u %s: hands moved up to %.0f / %.0f cm in 1.5 s (%u frames%s)",
-                     b, a.wtype, a.tag == 1 ? "SHOT" : "RELOAD", a.maxd[0] * 100.0f, a.maxd[1] * 100.0f, a.frames, a.saving ? ", saved" : "");
+                     b, a.wtype, a.tag == 1 ? "SHOT" : a.tag == 2 ? "RELOAD" : "RUN", a.maxd[0] * 100.0f, a.maxd[1] * 100.0f, a.frames, a.saving ? ", saved" : "");
         }
     }
 }
@@ -1007,6 +1016,11 @@ void coop_wave_list(void)   // COOP_WAVE_LIST=1 (test): every LOADED wave row (c
             char nm2[40] = {0}; coop_safe_copy(nm2, r[0] - 0x20, 39);   // wider: the file entry's name field (16 bytes) around it
             for (char &c : nm2) if (!c) c = '|'; else if (c < 32 || c > 126) c = '.';
             uint32_t q[8] = {0}; coop_safe_copy(q, r[0] - 0x30, 32);
+            { uint32_t z[24] = {0}; coop_safe_copy(z, r[0], 96);   // what the row points at (the wave's format: rate / size?)
+              logf("coop: wave list: desc %08x +40: %08x %08x %08x %08x %08x %08x %08x %08x", r[0], z[16], z[17], z[18], z[19], z[20], z[21], z[22], z[23]);
+              uint32_t pv[2] = {0, 0}; coop_safe_copy(pv, a + i - 0x10, 8);
+              logf("coop: wave list: prev id %08x %08x (before row %08x)", pv[0], pv[1], a + i);
+              logf("coop: wave list: id %08x %08x -> [%08x]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", r[4], r[5], r[0], z[0], z[1], z[2], z[3], z[4], z[5], z[6], z[7], z[8], z[9], z[10], z[11]); }
             logf("coop: wave list: %08x row %08x %08x %08x %08x id %08x %08x %08x %08x name '%s' | around [%s] | -30: %08x %08x %08x %08x %08x %08x %08x %08x",
                  a + i, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], nm, nm2, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]); n++;
         }

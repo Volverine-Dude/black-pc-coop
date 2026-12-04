@@ -338,8 +338,9 @@ extern "C" void coop_on_pellet(void)
     // puppet's pellet takes the next host ray for that body (fresh < 400 ms), so a host
     // bullet that would hit the joiner's clone hits the joiner's real player here.
     if (g_cfg.coop_role && owner && owner != g_p10_gdst && is_enemy(owner, pobj)) coop_shot_sound_probe(ctx, W, "enemy");
-    if ((g_cfg.coop_role || g_cfg.enemy_test_clone) && owner && is_enemy(owner, pobj)) {
-        {   // ENEMY ACCURACY (owner 20261120: "make the enemies slightly more accurate"). FUN_001cef40 aims an NPC pellet at
+    if ((g_cfg.coop_role || g_cfg.enemy_test_clone) && owner && is_synced_npc(owner, pobj)) {
+        const bool foe = is_enemy(owner, pobj);   // ally sync: a squadmate's rays ride CLER too; the rest below is for enemies
+        if (foe) {   // ENEMY ACCURACY (owner 20261120: "make the enemies slightly more accurate"). FUN_001cef40 aims an NPC pellet at
             // the weapon's aim point (W +0x10, a float4 like the origin) and scatters it by W +0xE4; here the scatter is
             // pulled in: dir = aim + (dir - aim) * k, renormalised. HOST (it decides the bullets), CO-OP difficulty only,
             // k = COOP_ENEMY_SPREAD (default 0.8 = 20 % tighter; 1 = off; when set it applies in any mode).
@@ -372,7 +373,7 @@ extern "C" void coop_on_pellet(void)
             // walls still stop it (the game's ray test runs after this). 0 = off.
             static float hbr = -1.0f;
             if (hbr < 0.0f) { char e[16] = {0}; hbr = GetEnvironmentVariableA("COOP_CLONE_HITBOX", e, sizeof e) ? (float)atof(e) : 0.5f; if (hbr < 0.0f) hbr = 0.0f; }
-            if (hbr > 0.0f && g_cfg.coop_role == 1 && g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000 && owner != g_p10_gdst &&
+            if (foe && hbr > 0.0f && g_cfg.coop_role == 1 && g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000 && owner != g_p10_gdst &&
                 *(volatile uint32_t *)(uintptr_t)(g_p10_gdst + 0x384) == 0 && *(volatile float *)(uintptr_t)(g_p10_gdst + 0x2F0) > 0.0f) {
                 float f[3];
                 if (coop_safe_copy(f, g_p10_gdst + 0xA0, 12)) {
@@ -396,9 +397,11 @@ extern "C" void coop_on_pellet(void)
                 }
             }
         }
-        coop_hr_shot(owner, pobj);
-        coop_aim_miss(owner, pobj, W, o, d);   // diagnostics: how far enemy rays miss each player
-        coop_react_shot(owner);   // the reaction probe (diagnostics)
+        if (foe) {
+            coop_hr_shot(owner, pobj);
+            coop_aim_miss(owner, pobj, W, o, d);   // diagnostics: how far enemy rays miss each player
+            coop_react_shot(owner);   // the reaction probe (diagnostics)
+        }
         if (g_cfg.coop_role == 0 && g_cfg.enemy_test_clone) {
             // solo variant: aim at the LOCAL player's chest - do enemy bullets damage a player at all?
             const volatile float *pf = (const volatile float *)(uintptr_t)(pobj + 0xA0);
