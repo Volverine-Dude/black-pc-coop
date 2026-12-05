@@ -6,10 +6,87 @@
 
 #include "d3d/ppl.h"
 
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 
 namespace xd3d {
 namespace {
+
+bool ident_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+bool has_token(const std::string &s, const char *tok)
+{
+    const size_t n = strlen(tok);
+    for (size_t p = s.find(tok); p != std::string::npos; p = s.find(tok, p + 1))
+        if ((p == 0 || !ident_char(s[p - 1])) && (p + n >= s.size() || !ident_char(s[p + n]))) return true;
+    return false;
+}
+
+// a combiner block's C0 / C1 locals, only those its code reads (a declared constant is a reserved one: compact_ps2_constants)
+std::string combiner_consts(const std::string &body, unsigned c0, unsigned c1)
+{
+    const bool u0 = has_token(body, "C0"), u1 = has_token(body, "C1");
+    if (!u0 && !u1) return "";
+    char b[64];
+    if (u0 && u1) snprintf(b, sizeof b, "    float4 C0 = pc[%u], C1 = pc[%u];\n", c0, c1);
+    else snprintf(b, sizeof b, "    float4 %s = pc[%u];\n", u0 ? "C0" : "C1", u0 ? c0 : c1);
+    return b;
+}
+
+// owner (Linux, Steam Proton): "with the lighting ... at LOW or higher gets corrupted rendering". Wine's HLSL compiler
+// (vkd3d-shader, what d3dcompiler_47 is under Wine) reserves every register a register(cN) declaration names, read or
+// not, and puts the shader's literal numbers after the highest one. The shader model 2 lit shaders declared all of
+// c0-c31 (pc[18], fogColor, bumpMat[4], the lighting's c23-c31), so its literals went to c32-c48: past ps_2_x's 32
+// constants. Windows' D3D9 refuses such a shader; DXVK refused the c48 ones and drew the rest with wrong numbers
+// (reproduced on Windows with vkd3d 1.18 + DXVK 3.2: bleached pink ground, black trunks). Microsoft's compiler puts its
+// literals in the declared-but-unread registers. Shader model 2 shaders now declare only the pc / bumpMat / fogColor
+// registers they read, one register each - the most any of them reads plus Wine's literals is 30 of the 32.
+void compact_ps2_constants(std::string &s)
+{
+    const std::string orig = s;
+    std::string decls;
+    struct Arr { const char *name; unsigned base, count; };
+    for (const Arr &a : {Arr{"pc", 0, 18}, Arr{"bumpMat", 19, 4}}) {
+        char whole[64];
+        snprintf(whole, sizeof whole, "float4 %s[%u] : register(c%u);\n", a.name, a.count, a.base);
+        const size_t at = s.find(whole);
+        if (at == std::string::npos) continue;
+        s.erase(at, strlen(whole));
+        bool used[32] = {};
+        const std::string open = std::string(a.name) + "[";
+        for (size_t p = s.find(open); p != std::string::npos; p = s.find(open, p)) {
+            if (p > 0 && ident_char(s[p - 1])) { p += open.size(); continue; }
+            const size_t q = p + open.size(), close = s.find(']', q);
+            if (close == std::string::npos || close == q || !isdigit((unsigned char)s[q])) { s = orig; return; } // not a literal index
+            const unsigned idx = (unsigned)atoi(s.c_str() + q);
+            if (idx >= a.count) { s = orig; return; }
+            used[idx] = true;
+            const std::string one = std::string(a.name) + "_" + std::to_string(idx);
+            s.replace(p, close + 1 - p, one);
+            p += one.size();
+        }
+        for (unsigned i = 0; i < a.count; i++) {
+            if (!used[i]) continue;
+            char d[64];
+            snprintf(d, sizeof d, "float4 %s_%u : register(c%u);\n", a.name, i, a.base + i);
+            decls += d;
+        }
+    }
+    const char *fogr = "  float4 FOGR = float4(fogColor.rgb, 1);\n";
+    const size_t f = s.find(fogr);
+    if (f != std::string::npos) {
+        s.erase(f, strlen(fogr));
+        if (has_token(s, "FOGR")) s.insert(f, fogr);
+    }
+    const char *fogdecl = "float4 fogColor : register(c18);\n";
+    const size_t fd = s.find(fogdecl);
+    if (fd != std::string::npos) {
+        s.erase(fd, strlen(fogdecl));
+        if (has_token(s, "fogColor")) decls += fogdecl;
+    }
+    s.insert(0, decls);
+}
 
 const char *reg_name(uint32_t reg)
 {
@@ -201,8 +278,9 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
     // AB/CD mux: MSB tests r0.a >= 0.5, LSB tests the low bit of the 8-bit r0.a
     const char *mux = (d.PSCombinerCount & 0x100) ? "(r0.a >= 0.5)" : "(fmod(floor(saturate(r0.a) * 255 + 0.5), 2) >= 1)";
     for (uint32_t i = 0; i < stages; i++) {
-        snprintf(b, sizeof b, "  { // stage %u\n    float4 C0 = pc[%u], C1 = pc[%u];\n", i, unique_c0 ? i : 0, 8 + (unique_c1 ? i : 0));
+        snprintf(b, sizeof b, "  { // stage %u\n", i);
         s += b;
+        const size_t body_at = s.size();
         uint32_t ri = d.PSRGBInputs[i], ro = d.PSRGBOutputs[i], ai = d.PSAlphaInputs[i], ao = d.PSAlphaOutputs[i];
         uint32_t rflags = ro >> 12, aflags = ao >> 12;
         // RGB portion
@@ -231,13 +309,15 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
         if (writable(a_sum)) s += std::string("    ") + reg_name(a_sum) + ".a = sma;\n";
         if ((rflags & 0x80) && writable(r_ab)) s += std::string("    ") + reg_name(r_ab) + ".a = ab.b;\n"; // AB blue to alpha
         if ((rflags & 0x40) && writable(r_cd)) s += std::string("    ") + reg_name(r_cd) + ".a = cd.b;\n"; // CD blue to alpha
+        s.insert(body_at, combiner_consts(s.substr(body_at), unique_c0 ? i : 0, 8 + (unique_c1 ? i : 0)));
         s += "  }\n";
     }
     // ---- final combiner ----
     if (d.PSFinalCombinerInputsABCD || d.PSFinalCombinerInputsEFG) {
         uint32_t abcd = d.PSFinalCombinerInputsABCD, efg = d.PSFinalCombinerInputsEFG;
         uint32_t flags = efg & 0xFF;
-        s += "  { // final combiner\n    float4 C0 = pc[16], C1 = pc[17];\n";
+        s += "  { // final combiner\n";
+        const size_t body_at = s.size();
         snprintf(b, sizeof b, "    float4 V1R0 = float4(%s + %s, 0);\n", (flags & 0x40) ? "(1 - v1.rgb)" : "v1.rgb",
                  (flags & 0x20) ? "(1 - r0.rgb)" : "r0.rgb");
         s += b;
@@ -248,11 +328,13 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
         s += "    float G = " + final_input((efg >> 8) & 0xFF, false) + ";\n";
         if (ppl) s += std::string("    float4 res = saturate(float4(A * B + (1 - A) * C + D, G));\n") + ppl_ps_epilogue(pmode) + "    return res;\n  }\n";
         else s += "    return saturate(float4(A * B + (1 - A) * C + D, G));\n  }\n";
+        s.insert(body_at, combiner_consts(s.substr(body_at), 16, 17));
     } else {
         if (ppl) s += std::string("  float4 res = saturate(r0);\n") + ppl_ps_epilogue(pmode) + "  return res;\n";
         else s += "  return saturate(r0);\n";
     }
     s += "}\n";
+    if (!sm3) compact_ps2_constants(s);
     return s;
 }
 

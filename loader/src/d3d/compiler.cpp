@@ -6,6 +6,9 @@
 
 #include "common.h"
 
+#include <cstring>
+#include <vector>
+
 namespace xd3d {
 namespace {
 
@@ -14,15 +17,40 @@ const char *g_name;
 
 } // namespace
 
+// owner (Linux, Steam Proton): "with the lighting ... at LOW or higher gets corrupted rendering". Under Wine the system's
+// d3dcompiler_47 is Wine's own HLSL compiler, not Microsoft's - the lit shaders are the port's largest. The log now says
+// which compiler file was taken, whether it is a Wine builtin, and the Wine version; a d3dcompiler_47.dll next to
+// black.exe is taken first by its full path (Microsoft's 32-bit one copied there: the test, and the way round it).
 bool compiler_load()
 {
     if (g_compile) return true;
-    for (const char *name : {"d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll"}) {
-        HMODULE m = LoadLibraryA(name);
+    static char path[MAX_PATH];
+    std::string local;
+    if (GetModuleFileNameA(nullptr, path, MAX_PATH)) {
+        local = path;
+        const size_t slash = local.find_last_of("\\/");
+        local = (slash == std::string::npos ? std::string() : local.substr(0, slash + 1)) + "d3dcompiler_47.dll";
+        if (GetFileAttributesA(local.c_str()) == INVALID_FILE_ATTRIBUTES) local.clear();
+    }
+    std::vector<std::string> names;
+    if (!local.empty()) names.push_back(local);
+    for (const char *name : {"d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll"}) names.push_back(name);
+    typedef const char *(__cdecl * WineVersion)();
+    const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    const WineVersion wine = ntdll ? (WineVersion)GetProcAddress(ntdll, "wine_get_version") : nullptr;
+    for (const std::string &name : names) {
+        HMODULE m = LoadLibraryA(name.c_str());
         if (!m) continue;
         if ((g_compile = (pD3DCompile)GetProcAddress(m, "D3DCompile"))) {
-            g_name = name;
-            logf("[d3d] HLSL compiler: %s", name);
+            static std::string kept;
+            kept = name;
+            g_name = kept.c_str();
+            char file[MAX_PATH] = "?";
+            GetModuleFileNameA(m, file, MAX_PATH);
+            // Wine marks its own DLLs in the DOS stub: "Wine builtin DLL" at offset 0x40
+            const bool builtin = memcmp((const char *)m + 0x40, "Wine builtin DLL", 16) == 0;
+            logf("[d3d] HLSL compiler: %s (%s)%s%s%s", name.c_str(), file, wine ? " - Wine " : "", wine ? wine() : "",
+                 builtin ? ", Wine's own compiler (its HLSL output can differ from Microsoft's)" : "");
             return true;
         }
     }
