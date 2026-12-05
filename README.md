@@ -19,7 +19,7 @@ What co-op does:
 - Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
 - Host lobby options:
   - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
-  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them.
+  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them. Soldiers keep at least 0.6 m apart, so a copy never stands on top of its original.
   - SPRINT, SPECIAL WEAPONS (silver / gold weapons on or off) and REVIVE COST.
   - On the CO-OP page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
@@ -30,10 +30,10 @@ What co-op does:
 - Squadmates are synced: the host's squad drives the joiner's, so they stand, move and fight the same on both screens and follow the host.
 - Fences and other breakables break for both players. Fog and light changes stay with the player who walks into them.
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
-- Co-op sprint, a hit marker, and shared cinematic skips.
+- Co-op sprint, a hit marker, and shared cinematic skips (they skip for both players whatever each player's own SKIP ANY MOVIE setting).
 - The pause key only opens the menu: the game keeps running for both players, nothing is paused.
 - Leaving the lobby after a mission and joining again works without restarting the game.
-- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props.
+- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
 - **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
 
 ## Setup and playing
