@@ -93,6 +93,23 @@ IDirect3DPixelShader9 *ps_host_shader()
     if (ppl_this_draw() && g_ppl_sm3_want) { // ps_3_0: 12 world lights, fog in the shader (its vs_3_0 partner compiled)
         std::string lit = psh_to_hlsl(def, cube, true, true);
         ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
+        // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
+        // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell
+        // back to shader model 2. The same shader with every loop unrolled (its branches are flattened anyway) compiles:
+        // ~4300-42600 instructions where Microsoft's has ~660-2700 with loops, yet under DXVK it is the FAST one - the
+        // m5 corridor at ULTRA, 3840x2160, RTX 3060: Microsoft's + Windows D3D9 9.2 ms, Microsoft's + DXVK 41.4 ms (40 %
+        // game speed), this + DXVK 8.8 ms, shader model 2 + DXVK 7.4 ms; the picture matches Microsoft's (0.1-0.25 / 255
+        // at the mission 1 rock). Only when the plain compile fails (Microsoft's compiler never takes this);
+        // BLACK_PPL_SM3_FLAT=0: off (the shader model 2 fallback)
+        static const bool flat = !(getenv("BLACK_PPL_SM3_FLAT") && getenv("BLACK_PPL_SM3_FLAT")[0] == '0');
+        if (!ok && flat) {
+            std::string err2;
+            ok = sm3 = compile_cached("#define loop unroll\n"
+                                      "#define texCUBElod(s, c) texCUBEgrad(s, (c).xyz, float3(0, 0, 0), float3(0, 0, 0))\n" + lit,
+                                      "nv2a_psh", {"ps_3_0"}, code, err2);
+            static int nff;
+            if (nff++ < 3) logf("[ppl] ps_3_0 light pass, unrolled form: %s", ok ? "compiled" : err2.c_str());
+        }
         static int nf3;
         if (!ok && nf3++ < 3) logf("[ppl] ps_3_0 light pass compile failed, shader model 2 instead: %s", errors.c_str());
     }
