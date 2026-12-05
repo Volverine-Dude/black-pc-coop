@@ -1181,6 +1181,7 @@ void coop_trig_step(uint32_t obj)
     coop_spawn_track();
     coop_spawn_force();
     coop_copy_step();   // the enemy copies (co-op difficulty, host)
+    coop_enemy_spacing();   // no two soldiers on one spot (host)
     coop_react_tick();  // the in-combat waits (co-op difficulty)
     coop_spawner_dump();
     if (g_trig_sync != 1 || !g_cfg.coop_role || obj < 0x80000000 || obj >= 0x84000000) return;

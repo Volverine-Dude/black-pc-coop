@@ -457,6 +457,57 @@ void coop_copy_step(void)   // HOST: make the planned copies
         return;   // one per frame
     }
 }
+// ENEMY SPACING (owner 20261205: "Yes build it"). The joiner crash at 0x69955 (see COLLISION GUARD, coop_combat.cpp):
+// an ENEMY MULTIPLIERS copy comes from the same spawner as its original, walks to the same post and stands on the very
+// same spot (mission 1: 801e7960 and its copy 801e48a0 at 8.9 9.6 -11.3 for 40 s, gap 0.00 m on the joiner). Live
+// soldiers on one spot pass, but their deaths start two physics bodies on top of each other and the game's shape test
+// finds no direction between them. The original game never puts two soldiers on one post. HOST: every frame, two live
+// soldiers (enemies or squadmates) closer than 0.6 m (and within 1 m in height) are moved apart along the line between
+// them (a fixed direction from their addresses when they share the spot exactly), up to 5 cm each per frame, feet +0xA0
+// and the tick snapshot +0x190 together (no speed seen). The joiner's puppets follow the host's feet, so both copies
+// keep the gap. COOP_SPACING=0 = off.
+void coop_enemy_spacing(void)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_SPACING", e, sizeof e) && e[0] == '0'); logf("coop: enemy spacing %s", on ? "ON (host: two soldiers on one spot are moved 0.6 m apart)" : "OFF (COOP_SPACING=0)"); }
+    if (!on || g_cfg.coop_role != 1) return;
+    uint32_t pobj = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+    uint32_t s[16], b[16]; float p[16][3]; int n = 0;
+    uint32_t ns = enemy_slots(s);
+    for (uint32_t i = 0; i < ns; i++) {
+        uint32_t o = s[i], vt = 0, life = 2; float hp = 0.0f, f[3];
+        if (o == g_p10_gdst || o == pobj) continue;
+        if (!coop_safe_copy(&vt, o, 4) || vt != 0x0028C1E8) continue;
+        if (!coop_safe_copy(&hp, o + 0x2F0, 4) || !(hp > 0.0f) || !coop_safe_copy(&life, o + 0x384, 4) || life > 1) continue;
+        if (!coop_safe_copy(f, o + 0xA0, 12) || !(fabsf(f[0]) < 1e6f && fabsf(f[1]) < 1e6f && fabsf(f[2]) < 1e6f)) continue;
+        b[n] = o; p[n][0] = f[0]; p[n][1] = f[1]; p[n][2] = f[2]; n++;
+    }
+    const float MIN = 0.6f, STEP = 0.05f;
+    static int nl; static uint64_t lt;
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+        float dx = p[j][0] - p[i][0], dz = p[j][2] - p[i][2], dy = p[j][1] - p[i][1];
+        if (dy > 1.0f || dy < -1.0f) continue;
+        float d2 = dx * dx + dz * dz;
+        if (d2 >= MIN * MIN) continue;
+        float d = sqrtf(d2), ux, uz;
+        if (d < 0.001f) { float a = (float)((b[i] ^ b[j]) >> 4 & 0xFF) * (6.2831853f / 256.0f); ux = cosf(a); uz = sinf(a); }
+        else { ux = dx / d; uz = dz / d; }
+        float m = (MIN - d) * 0.5f; if (m > STEP) m = STEP;
+        uint64_t now = GetTickCount64();
+        if (nl < 40 && now - lt > 2000) {
+            nl++; lt = now;
+            logf("coop: enemy spacing: %08x and %08x stood %.3f m apart at %.2f %.2f %.2f -> moved apart (keeps 0.6 m; %d soldiers checked)",
+                 b[i], b[j], d, p[i][0], p[i][1], p[i][2], n);
+        }
+        const uint32_t who[2] = {b[i], b[j]}; const float sg[2] = {-m, m};
+        for (int k = 0; k < 2; k++) {
+            volatile float *f = (volatile float *)(uintptr_t)(who[k] + 0xA0), *pv = (volatile float *)(uintptr_t)(who[k] + 0x190);
+            f[0] += sg[k] * ux; f[2] += sg[k] * uz;
+            pv[0] += sg[k] * ux; pv[2] += sg[k] * uz;
+        }
+        p[i][0] -= m * ux; p[i][2] -= m * uz; p[j][0] += m * ux; p[j][2] += m * uz;
+    }
+}
 // JOINER: a spawner behind the host whose enemy still lives = the host made a copy -> make ours once that enemy left the
 // spawn point (the forced spawn's catch-up handles the case where it is gone)
 void coop_copy_mark(uint32_t o)   // the joiner's copy: its spawn is not an original

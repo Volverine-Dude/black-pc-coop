@@ -767,6 +767,11 @@ static bool g_skip_wait, g_skip_pass, g_skip_was_down;
 static ULONGLONG g_mv_since, g_mv_try;   // SKIP MOVIES: the movie's start, the last skip press (cleared between movies)
 static int g_skip_inject;
 bool coop_skip_holding() { return g_cfg.coop_role && movies_playing() && !g_skip_pass && g_skip_inject == 0; }
+// sk6 (owner two-PC play 20261204, Linux host + Windows joiner: "the one on windows successfully skip the movie but is stuck
+// in the loading screen while the host is stuck watching the movie"; the host's own SKIP ANY MOVIE was off): the co-op skip
+// (SKIP MOVIES or both pressed) only sent an A press, and that press stops a movie only with SKIP ANY MOVIE on or once the
+// profile has earned that movie (the original game's rule). Co-op decided: the movie stops either way (input/movies.cpp).
+bool coop_skip_passing() { return g_cfg.coop_role && g_skip_pass && movies_playing(); }
 void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
 {
     bool movie = g_cfg.coop_role && movies_playing();

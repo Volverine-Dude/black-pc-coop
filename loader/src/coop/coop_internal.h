@@ -809,6 +809,7 @@ void coop_copy_on_spawn(uint32_t o, uint32_t b);
 int coop_copy_ready(CopyJob *j, uint64_t now);
 uint32_t coop_copy_spawn(uint32_t o);
 void coop_copy_step(void);
+void coop_enemy_spacing(void);   // host: two soldiers on one spot moved apart (coop_enemies.cpp)
 void coop_spawn_track(void);
 void coop_call_unregister();
 void coop_registry_valve(void);
@@ -996,6 +997,7 @@ void coop_thunk_projectile();
 void coop_thunk_pj_replay();
 void coop_partner_rocket_replay_sound(void);
 void install_projectile_sync(void);
+void install_sat_guard(void);   // the game's shape test with no direction (coop_combat.cpp)
 void coop_thunk_tt0();
 void coop_thunk_tt1();
 void install_throw_trace(void);

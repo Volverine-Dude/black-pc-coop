@@ -35,6 +35,8 @@ bool playing_once(const uint8_t *p) { return *(const int32_t *)(p + kState) == k
 
 } // namespace
 
+bool coop_skip_passing();   // fe/coop_menu.cpp: co-op decided to skip this movie (both players / SKIP MOVIES)
+
 bool movie_playing()
 {
     const uint8_t *p = g_cfg.supported_build ? player() : nullptr;
@@ -60,7 +62,8 @@ void movies_poll(uint16_t buttons, const uint8_t analog[8], bool enter)
     bool down = analog[0] > 30 || (buttons & 0x10) || enter; // A, START or Enter
     bool press = down && !g_was_down;
     g_was_down = down;
-    if (!g_cfg.skip_movies || !g_cfg.supported_build) return;
+    bool coop = coop_skip_passing();   // co-op's skip stops the movie even with SKIP ANY MOVIE off (sk6)
+    if ((!g_cfg.skip_movies && !coop) || !g_cfg.supported_build) return;
     uint8_t *p = player();
     if (!p) return;
     static bool told;
@@ -74,6 +77,6 @@ void movies_poll(uint16_t buttons, const uint8_t analog[8], bool enter)
     }
     if (g_wait && --g_wait == 0 && playing_once(p) && strncmp((const char *)(p + kName), g_name, sizeof g_name - 1) == 0) {
         p[kStop] = 1; // what the game's own stop does (FUN_001F3610); the player winds down and reports it finished
-        logf("movies: skipped %s", g_name);
+        logf("movies: skipped %s%s", g_name, g_cfg.skip_movies ? "" : " (the co-op skip; SKIP ANY MOVIE is off here)");
     }
 }

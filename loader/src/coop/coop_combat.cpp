@@ -1759,6 +1759,80 @@ void install_projectile_sync(void)
     }
     logf("coop: projectile sync installed at the weapon calls 0x1e878f / 0x1e87fd and the grenade throw 0x1e7bb7 (rockets and grenades fly on both copies; the thrower's blast is the real one)");
 }
+// COLLISION AXES GUARD (owner 20261205: a joiner on 0.9.9 crashed in mission 1, "UNHANDLED ACCESS_VIOLATION at 00069955",
+// read of 036c0000 = the end of the game thread's stack). The game's shape-vs-shape test FUN_00071cc0 asks FUN_00071770 for
+// the candidate separating directions (both shapes' own axes and their cross products, then the centre-to-centre line) and
+// counts them as (end - buf) / 16. When every candidate is shorter than the game's epsilon - two shapes on the very same spot
+// with parallel axes, or a shape at a broken (NaN) position - FUN_00071770 returns NULL: the count becomes -(buf / 16)
+// (edi ffc9409f in the crash) and the projection loop FUN_00069930 walks up the stack until it faults. A count of 0 is no
+// way out either: FUN_00071cc0 then reads its best axis through a NULL pointer. The original game never puts two shapes in
+// one spot; in co-op something does (unknown yet). This hook is the LOGGED BACKSTOP and the probe: on NULL it hands the
+// test one direction, straight up (the two shapes separate vertically), and logs both shapes and the characters standing
+// at them, so the next report names the cause. COOP_SAT_GUARD=0 = off (the game's own behaviour).
+static uint32_t g_sat_fn;          // FUN_00071770
+static uint32_t g_sat_hits;
+typedef uint32_t (__cdecl *SatAxesFn)(uint32_t out, uint32_t a, uint32_t b);
+static void coop_sat_who(char *buf, size_t n, const float c[4])
+{
+    size_t bo = 0; buf[0] = 0;
+    uint32_t list[24]; const char *tag[24]; int nl = 0;
+    uint32_t s[16]; uint32_t ns = enemy_slots(s);
+    for (uint32_t i = 0; i < ns && nl < 20; i++) { list[nl] = s[i]; tag[nl++] = "npc"; }
+    if (g_p10_gdst) { list[nl] = g_p10_gdst; tag[nl++] = "PARTNER CLONE"; }
+    if (g_coop_self_body) { list[nl] = g_coop_self_body; tag[nl++] = "self model"; }
+    uint32_t R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0;
+    if (R >= 0x80000000 && R < 0x84000000 && coop_safe_copy(&me, R + 0x22980, 4) && me >= 0x80000000 && me < 0x84000000) { list[nl] = me; tag[nl++] = "OUR PLAYER"; }
+    for (int i = 0; i < nl && bo + 120 < n; i++) {
+        float p[3] = {0, 0, 0}; uint32_t vt = 0, team = 0, life = 0; float hp = 0;
+        if (!coop_safe_copy(p, list[i] + 0xA0, 12)) continue;
+        float dx = p[0] - c[0], dz = p[2] - c[2], dy = c[1] - p[1];
+        if (!(dx * dx + dz * dz < 1.5f * 1.5f && dy > -1.0f && dy < 3.0f)) continue;
+        coop_safe_copy(&vt, list[i], 4); coop_safe_copy(&team, list[i] + 0x39C, 4); coop_safe_copy(&life, list[i] + 0x384, 4); coop_safe_copy(&hp, list[i] + 0x2F0, 4);
+        bo += snprintf(buf + bo, n - bo, " [%s %08x vt %08x team %u life %u hp %.2f at %.2f %.2f %.2f]", tag[i], list[i], vt, team, life, hp, p[0], p[1], p[2]);
+    }
+    if (!bo) snprintf(buf, n, " (no character within 1.5 m)");
+}
+extern "C" uint32_t __cdecl coop_sat_axes(uint32_t out, uint32_t a, uint32_t b)
+{
+    uint32_t end = ((SatAxesFn)(uintptr_t)g_sat_fn)(out, a, b);
+    if (end) return end;
+    g_sat_hits++;
+    static int nl;
+    if (nl < 40 || (g_sat_hits % 100) == 0) {
+        nl++;
+        float ca[4] = {0}, cb[4] = {0}; uint32_t ta = 0, tb = 0, ka = 0, kb = 0;
+        coop_safe_copy(ca, a, 16); coop_safe_copy(cb, b, 16);
+        coop_safe_copy(&ta, a + 0x88, 4); coop_safe_copy(&tb, b + 0x88, 4);
+        coop_safe_copy(&ka, a + 0x8C, 4); coop_safe_copy(&kb, b + 0x8C, 4);
+        char wa[700], wb[700]; coop_sat_who(wa, sizeof wa, ca); coop_sat_who(wb, sizeof wb, cb);
+        logf("coop: COLLISION GUARD #%u: the game's shape test found no direction between shape %08x (type %u, %u axes, at %.3f %.3f %.3f) "
+             "and shape %08x (type %u, %u axes, at %.3f %.3f %.3f) - the game would crash here; tested straight up instead | at A:%s | at B:%s",
+             g_sat_hits, a, ta, ka, ca[0], ca[1], ca[2], b, tb, kb, cb[0], cb[1], cb[2], wa, wb);
+        const uint32_t *sp = (const uint32_t *)_AddressOfReturnAddress();
+        char rb[200]; int ro = 0, cnt = 0;
+        for (int i = 0; i < 0x300 && cnt < 10 && ro < 160; i++) {
+            uint32_t v = 0;
+            if (!coop_safe_copy(&v, (uint32_t)(uintptr_t)(sp + i), 4)) break;
+            if (v >= 0x00011000 && v < 0x00230000) { ro += snprintf(rb + ro, sizeof rb - ro, " %06x", v); cnt++; }
+        }
+        logf("coop: COLLISION GUARD #%u: game returns:%s", g_sat_hits, rb);
+    }
+    float *o = (float *)(uintptr_t)out;
+    o[0] = 0.0f; o[1] = 1.0f; o[2] = 0.0f; o[3] = 0.0f;
+    return out + 16;
+}
+void install_sat_guard(void)
+{
+    char e[8] = {0};
+    if (GetEnvironmentVariableA("COOP_SAT_GUARD", e, sizeof e) && e[0] == '0') { logf("coop: collision guard OFF (COOP_SAT_GUARD=0)"); return; }
+    uint32_t c = xbe_va(0x00071CDF), fn = xbe_va(0x00071770);
+    auto *pc = (uint8_t *)(uintptr_t)c;
+    int32_t r = 0; memcpy(&r, pc + 1, 4);
+    if (pc[0] != 0xE8 || c + 5 + r != fn) { logf("coop: collision guard: call site %08x is not a call to FUN_00071770 - not installed", c); return; }
+    g_sat_fn = fn;
+    int32_t n = (int32_t)((uintptr_t)coop_sat_axes - (c + 5)); memcpy(pc + 1, &n, 4);
+    logf("coop: collision guard installed at 0x71cdf (FUN_00071cc0's direction list: an empty list is logged and tested straight up instead of crashing)");
+}
 // THROWABLE TRACE (grenade sync RE): FUN_001dce60 / FUN_001dd000 put a 0x120-byte object into the list at
 // EDI (+0x3700 used flags x32, +0x3600 + i*4 = arg 3); grenades explode from that list (FUN_001e3680, EBP =
 // the object). Log-only entry hooks (55 8B EC 83 E4 F0 re-executed; their loops jump back to +0x10).
