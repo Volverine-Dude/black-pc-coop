@@ -3961,7 +3961,12 @@ bool g_ppl_ps_sm3, g_ppl_sm3_want;
 // Lit draws as a vs_3_0 / ps_3_0 pair (224 pixel constants): 12 world lights, the fog done in the shader (shader model
 // 3 has no fixed-function fog). BLACK_PPL_SM3=0: the shader model 2 pass (5 lights, 3 on bump-mapped surfaces).
 bool ppl_sm3_on() { static const bool on = !(getenv("BLACK_PPL_SM3") && getenv("BLACK_PPL_SM3")[0] == '0'); return on && ppl_med(); }
-int ppl_max_slots() { return ppl_sm3_on() ? (ppl_level() >= 5 ? 31 : 32) : (ppl_level() >= 5 ? 4 : 5); } // (shader model 3 was 12; 5: the test head lamp)
+bool g_ppl_flat;
+int ppl_max_slots() // (shader model 3 was 12; 5: the test head lamp; the unrolled form: 4 + kFlatExtra, ppl_sm3_flat)
+{
+    const int sm3 = g_ppl_flat ? 4 + kFlatExtra : 32;
+    return ppl_sm3_on() ? (ppl_level() >= 5 ? sm3 - 1 : sm3) : (ppl_level() >= 5 ? 4 : 5);
+}
 // The CO-OP page's LIGHTING (owner): 0 OFF; 1 LOW = the 0.9.0 lighting (muzzle flashes - the player's, the
 // partner's, the enemies' - explosions, the wall check, shadows, bump; shader model 2); 2 MED = everything since:
 // shader model 3 with 12 lights, spark flashes, flame-effect fires, lamp-halo glints, the world light, the lamp map;
@@ -4898,6 +4903,31 @@ static std::string build_sm3(bool ultra)
     swap("float3 Ls = float3(I.tc4.w, I.tc5.w, I.tc6.w); float sk = I.tc7.w;", "float3 Ls = pplSunS.xyz; float sk = pplSunS.w;");
     glint_tokens(s);
     return s;
+}
+
+// The ps_3_0 light pass for a compiler that builds no loop it cannot unroll and has no texCUBElod: Wine's (vkd3d-shader
+// 1.18, Proton; pshader.cpp takes this when the plain compile fails). Every loop unrolled and every branch flattened,
+// the full pass came to ~9000 instructions at ULTRA (~4500 HIGH), and DXVK builds a pipeline per shader and render-state
+// set on the render thread: owner (Linux host, ULTRA): "lots of stuttering on the host side on Linux, even freezing for
+// 2 s on some intense scenes" - 1.3-3.8 s stalls after a teleport into a new area (reproduced on Windows with vkd3d +
+// DXVK: a 6.3 s freeze, then 1.7 s stalls). So this form draws kFlatExtra world lights past the 4 slots (ppl_max_slots
+// picks that many: the strongest; the 29 were ~3700 instructions) and no screen-space shadows (~2750); the soft cube
+// shadows stay.
+std::string ppl_sm3_flat(const std::string &lit)
+{
+    std::string s = lit;
+    static int miss;
+    auto rep = [&](const char *a, const char *b, bool must) {
+        const size_t p = s.find(a);
+        if (p != std::string::npos) s.replace(p, strlen(a), b);
+        else if (must && miss++ < 3) logf("[ppl] unrolled light pass: a piece was not found (%.40s) - check ppl_sm3_flat", a);
+    };
+    char n[64];
+    snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", kFlatExtra);
+    rep("[loop] for (int lk = 0; lk < 29; lk++) {\n", n, true);
+    rep("ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit);", "ssv = 1;", s.find("pplDepth") != std::string::npos); // ULTRA only
+    return "#define loop unroll\n"
+           "#define texCUBElod(s, c) texCUBEgrad(s, (c).xyz, float3(0, 0, 0), float3(0, 0, 0))\n" + s;
 }
 
 const char *ppl_ps_epilogue(int mode)
