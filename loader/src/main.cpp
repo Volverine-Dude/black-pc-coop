@@ -37,6 +37,7 @@
 
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 namespace {
 
@@ -525,6 +526,44 @@ void pin_to_one_cpu()
 
 } // namespace
 
+// Threads the port did not start for the game (the graphics driver's above all: 28 % of a CPU on an Athlon II with an
+// HD 6800) may land on the game's CPU and hold the game up. Every 5 s they are moved to the other CPUs.
+// BLACK_HOST_ANYCPU=1: leave them alone.
+static DWORD WINAPI host_threads_off_game_cpu(void *)
+{
+    DWORD_PTR proc = 0, sys = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+    const DWORD_PTR others = proc & ~g_game_cpu;
+    if (!others) return 0;
+    SetThreadAffinityMask(GetCurrentThread(), others);
+    auto is_game = [](DWORD tid) {
+        for (XThread *t : xthread_all())
+            if (t->host_tid == tid) return true;
+        return false;
+    };
+    std::vector<DWORD> done;
+    for (;;) {
+        Sleep(5000);
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        THREADENTRY32 te = {sizeof te};
+        std::vector<DWORD> now;
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            const DWORD tid = te.th32ThreadID;
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || is_game(tid)) continue;
+            now.push_back(tid);
+            if (std::find(done.begin(), done.end(), tid) != done.end()) continue;
+            if (HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid)) {
+                SetThreadAffinityMask(h, others);
+                if (is_game(tid)) SetThreadAffinityMask(h, g_game_cpu); // became a game thread meanwhile
+                CloseHandle(h);
+            }
+        }
+        CloseHandle(snap);
+        done.swap(now);
+    }
+}
+
 void request_exit(int code, const char *why)
 {
     int expected = -1;
@@ -669,6 +708,9 @@ int run(void *reserve, unsigned reserve_size)
         logf("could not start the kernel DPC/timer thread");
         return 1;
     }
+
+    if (g_game_cpu && !getenv("BLACK_HOST_ANYCPU"))
+        if (HANDLE t = CreateThread(nullptr, 0, host_threads_off_game_cpu, nullptr, 0, nullptr)) CloseHandle(t);
 
     logf("starting XBE entry point 0x%08x", g_xbe.entry);
     HANDLE boot = nullptr;

@@ -146,6 +146,17 @@ bool g_psc_ok;
 void upload_ps_constants(IDirect3DDevice9 *d)
 {
     const uint32_t *rs = render_state();
+    // Nothing to do when the values these constants are made of are the ones last sent (and still in the device).
+    uint32_t raw[35];
+    memcpy(raw, rs + XRS_PSCONSTANT0_0, 8 * 4);
+    memcpy(raw + 8, rs + XRS_PSCONSTANT1_0, 8 * 4);
+    raw[16] = rs[43];
+    raw[17] = rs[44];
+    raw[18] = rs[XRS_FOGCOLOR];
+    for (int s = 0; s < 4; s++) memcpy(raw + 19 + 4 * s, texture_state(s) + 22, 4 * 4); // BUMPENVMAT
+    static uint32_t sent[35];
+    if (g_psc_ok && !ppl_level() && !memcmp(sent, raw, sizeof raw)) return; // (the lighting writes c19-c22 itself)
+    memcpy(sent, raw, sizeof raw);
     float c[23][4];
     for (int i = 0; i < 8; i++) {
         unpack_color(rs[XRS_PSCONSTANT0_0 + i], c[i]);
@@ -161,9 +172,6 @@ void upload_ps_constants(IDirect3DDevice9 *d)
         memcpy(&c[19 + s][2], &ts[25], 4); // BUMPENVMAT10
         memcpy(&c[19 + s][3], &ts[24], 4); // BUMPENVMAT11
     }
-    static float sent[23][4];
-    if (g_psc_ok && !ppl_level() && !memcmp(sent, c, sizeof c)) return; // (the lighting writes c19-c22 itself)
-    memcpy(sent, c, sizeof c);
     g_psc_ok = !ppl_level();
     d->SetPixelShaderConstantF(0, &c[0][0], 23);
 }

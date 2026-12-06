@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include <emmintrin.h>
 #include <wincodec.h>
 
 #include <cstring>
@@ -397,6 +398,40 @@ const uint16_t *quad_indices(uint32_t quads)
     return g_quad_indices.data();
 }
 
+// The lowest and highest index of a draw.
+void index_range(const uint16_t *idx, uint32_t n, uint32_t *lo, uint32_t *hi)
+{
+    uint32_t mn = 0xFFFF, mx = 0, i = 0;
+    if (n >= 16) { // SSE2 has signed 16-bit min / max only: flip the top bit
+        const __m128i flip = _mm_set1_epi16((short)0x8000);
+        __m128i a = _mm_xor_si128(_mm_loadu_si128((const __m128i *)idx), flip), b = a;
+        for (i = 8; i + 8 <= n; i += 8) {
+            const __m128i v = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(idx + i)), flip);
+            a = _mm_min_epi16(a, v);
+            b = _mm_max_epi16(b, v);
+        }
+        uint16_t l[8], h[8];
+        _mm_storeu_si128((__m128i *)l, _mm_xor_si128(a, flip));
+        _mm_storeu_si128((__m128i *)h, _mm_xor_si128(b, flip));
+        for (int k = 0; k < 8; k++) {
+            if (l[k] < mn) mn = l[k];
+            if (h[k] > mx) mx = h[k];
+        }
+    }
+    for (; i < n; i++) {
+        if (idx[i] < mn) mn = idx[i];
+        if (idx[i] > mx) mx = idx[i];
+    }
+    *lo = mn;
+    *hi = mx;
+}
+
+// Two constant registers hold the same bits.
+inline bool same_reg(const float *a, const float *b)
+{
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b))) == 0xFFFF;
+}
+
 // ---- programmable vertex path: Xbox elements -> one float4 per register ----
 
 // Decode one Xbox D3DVSDT_* element to float4 (missing components default to 0,0,0,1).
@@ -759,8 +794,8 @@ void upload_vs_constants(IDirect3DDevice9 *d)
         int lo = 0, hi = 191;
         static const bool nocache = getenv("BLACK_PPL_NOCACHE") && (atoi(getenv("BLACK_PPL_NOCACHE")) & 4); // tests: send every time
         if (g_vsc_ok && !nocache) {
-            while (lo < 192 && memcmp(c[lo], g_vsc_sent[lo], 16) == 0) lo++;
-            while (hi > lo && memcmp(c[hi], g_vsc_sent[hi], 16) == 0) hi--;
+            while (lo < 192 && same_reg(c[lo], g_vsc_sent[lo])) lo++;
+            while (hi > lo && same_reg(c[hi], g_vsc_sent[hi])) hi--;
         }
         if (lo < 192) {
             d->SetVertexShaderConstantF(lo, &c[lo][0], hi - lo + 1);
@@ -1378,11 +1413,8 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
     DrawCtx ctx;
     if (!begin_draw(ctx) || !pIndexData || !VertexCount) return;
     if (ctx.path == Path::Prog) {
-        uint32_t mn = 0xFFFF, mx = 0;
-        for (uint32_t i = 0; i < VertexCount; i++) {
-            if (pIndexData[i] < mn) mn = pIndexData[i];
-            if (pIndexData[i] > mx) mx = pIndexData[i];
-        }
+        uint32_t mn, mx;
+        index_range(pIndexData, VertexCount, &mn, &mx);
         if (!ppl_level() && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
         uint32_t stride = convert_vertices(ctx.vs, mn, mx - mn + 1, nullptr, 0);
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, mx - mn + 1, g_conv.data(), stride / 4); // (the converted vertices: the index count read past them)

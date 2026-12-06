@@ -249,13 +249,20 @@ IDirect3DPixelShader9 *compile_ps(const char *src, const char *name, const char 
 // Draw a full-screen quad with `ps` sampling `src` into (color, depth); restores the game's device state.
 // w, h: the size of `color` (the quad covers it, or only `dst` when given); linear: filter `src` (for
 // scaling), else point-sample.
+// One state block kept for every pass (making one costs more than capturing into it; several passes a frame). Released
+// with the host targets: it holds references to them, and none may be left at a Reset.
+IDirect3DStateBlock9 *g_pass_block;
+
 void fullscreen_pass(IDirect3DPixelShader9 *ps, IDirect3DBaseTexture9 *src, IDirect3DSurface9 *color, IDirect3DSurface9 *depth,
                      uint32_t w, uint32_t h, bool write_depth, const float *c0 = nullptr, bool linear = false,
                      const RECT *dst = nullptr, IDirect3DBaseTexture9 *src2 = nullptr)
 {
     IDirect3DDevice9 *d = host3d::dev();
-    IDirect3DStateBlock9 *sb = nullptr;
-    d->CreateStateBlock(D3DSBT_ALL, &sb);
+    if (g_pass_block && FAILED(g_pass_block->Capture())) {
+        g_pass_block->Release();
+        g_pass_block = nullptr;
+    }
+    if (!g_pass_block) d->CreateStateBlock(D3DSBT_ALL, &g_pass_block); // (captures too)
     IDirect3DSurface9 *old_rt = nullptr, *old_z = nullptr;
     d->GetRenderTarget(0, &old_rt);
     d->GetDepthStencilSurface(&old_z);
@@ -295,10 +302,7 @@ void fullscreen_pass(IDirect3DPixelShader9 *ps, IDirect3DBaseTexture9 *src, IDir
     d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
     d->SetRenderTarget(0, old_rt);
     d->SetDepthStencilSurface(old_z);
-    if (sb) {
-        sb->Apply(); // viewport, shaders, textures and states as the game left them
-        sb->Release();
-    }
+    if (g_pass_block) g_pass_block->Apply(); // viewport, shaders, textures and states as the game left them
     forget_sent_shaders();
     if (old_rt) old_rt->Release();
     if (old_z) old_z->Release();
@@ -1148,6 +1152,10 @@ namespace {
 void release_host_targets()
 {
     host3d::end_scene();
+    if (g_pass_block) {
+        g_pass_block->Release();
+        g_pass_block = nullptr;
+    }
     IDirect3DDevice9 *d = host3d::dev();
     d->SetRenderTarget(0, g_host_backbuffer);
     d->SetDepthStencilSurface(g_host_depth);
