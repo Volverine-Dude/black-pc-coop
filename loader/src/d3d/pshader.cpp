@@ -141,6 +141,8 @@ IDirect3DPixelShader9 *ps_host_shader()
     return last_ps = ps;
 }
 
+bool g_psc_ok;
+
 void upload_ps_constants(IDirect3DDevice9 *d)
 {
     const uint32_t *rs = render_state();
@@ -159,6 +161,10 @@ void upload_ps_constants(IDirect3DDevice9 *d)
         memcpy(&c[19 + s][2], &ts[25], 4); // BUMPENVMAT10
         memcpy(&c[19 + s][3], &ts[24], 4); // BUMPENVMAT11
     }
+    static float sent[23][4];
+    if (g_psc_ok && !ppl_level() && !memcmp(sent, c, sizeof c)) return; // (the lighting writes c19-c22 itself)
+    memcpy(sent, c, sizeof c);
+    g_psc_ok = !ppl_level();
     d->SetPixelShaderConstantF(0, &c[0][0], 23);
 }
 

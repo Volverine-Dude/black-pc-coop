@@ -729,6 +729,7 @@ extern bool g_vsc_ok;
 
 void upload_vs_constants(IDirect3DDevice9 *d)
 {
+    const bool same_vs = g_vsc_ok; // nothing was bound over the constants since the last draw (c192-c200 below)
     bone_scan();
     if (g_coop_skin_mark == 2) {   // COOP_GUN_MARK: the clone body draw -> keep its model->clip rows
         memcpy((void *)g_clone_mvp, g_st.vs_constants[10], 64);
@@ -803,6 +804,9 @@ void upload_vs_constants(IDirect3DDevice9 *d)
             k[35] = -0.38f * b;
         }
     }
+    static float sent[36];
+    if (same_vs && !memcmp(sent, k, sizeof k)) return;
+    memcpy(sent, k, sizeof k);
     d->SetVertexShaderConstantF(192, k, 9);
 }
 
@@ -1041,6 +1045,7 @@ void set_ps(IDirect3DDevice9 *d, IDirect3DPixelShader9 *ps)
 {
     if (ps == g_ps_sent) return;
     d->SetPixelShader(g_ps_sent = ps);
+    g_psc_ok = false;
     ppl_shader_changed(true);
 }
 
@@ -1255,6 +1260,8 @@ const uint8_t *stream_data(uint32_t stream)
     return vb ? (const uint8_t *)phys_to_virt(vb->Data) : nullptr;
 }
 
+#include "d3d/vcache.inc" // geometry cache (vc_draw)
+
 } // namespace
 
 // Pre-transformed (XYZRHW) vertices carry Xbox screen pixels, but host render targets are scale_x/y() times
@@ -1371,6 +1378,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
             if (pIndexData[i] < mn) mn = pIndexData[i];
             if (pIndexData[i] > mx) mx = pIndexData[i];
         }
+        if (!ppl_level() && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
         uint32_t stride = convert_vertices(ctx.vs, mn, mx - mn + 1, nullptr, 0);
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, mx - mn + 1, g_conv.data(), stride / 4); // (the converted vertices: the index count read past them)
         if (ppl_level()) // lighting: static level geometry into the shadow cache

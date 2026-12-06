@@ -35,7 +35,7 @@ foreach ($f in "$bin\black.exe", "$bin\blackrt.dll") {
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "black-win7-$PID"
 $port = "$tmp\out\port"
 New-Item -ItemType Directory -Force $port, "$root\dist" | Out-Null
-Copy-Item "$bin\black.exe", "$bin\blackrt.dll" $port
+Copy-Item "$bin\black.exe", "$bin\blackrt.dll", "$bin\blackrt.pdb" $port # the PDB names functions in performance reports
 Copy-Item "$root\README.md" $port
 Copy-Item "$root\LICENSE" "$port\LICENSE.txt"
 

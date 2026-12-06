@@ -606,6 +606,22 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
         return nullptr;
     }
     if (!r->Data) return nullptr;
+    {   // old CPUs: a texture already checked (this frame, or a stable one not due) needs no probes of its data
+        auto *pc = (PixelContainer *)r;
+        const uint32_t frame = g_frame_count.load(std::memory_order_relaxed);
+        IDirect3DBaseTexture9 *t = nullptr;
+        EnterCriticalSection(&g_cs);
+        auto it = g_cache.find(r);
+        if (it != g_cache.end()) {
+            const Entry &e = it->second;
+            const bool skip = e.checked_frame == frame || (e.stable >= kStableChecks && ((frame + ((uintptr_t)r >> 6)) & 15) != 0);
+            if (skip && e.tex && !e.dirty && e.data == pc->Data && e.format == pc->Format && e.size == pc->Size &&
+                e.palette == (pal ? phys_to_virt(pal->Data) : nullptr))
+                t = e.tex;
+        }
+        LeaveCriticalSection(&g_cs);
+        if (t) return t;
+    }
     {
         auto *pc0 = (PixelContainer *)r;
         uint32_t bytes0 = total_bytes(pc0);
