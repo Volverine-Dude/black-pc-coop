@@ -1,0 +1,19 @@
+name: Build for Windows 7
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022 # Visual Studio 2022: newer ones no longer target Windows 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, check and pack
+        shell: pwsh
+        run: ./tools/build_win7.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: black-pc-coop-win7
+          path: dist/black-pc-coop-win7.zip
+          if-no-files-found: error
