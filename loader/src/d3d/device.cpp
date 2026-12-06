@@ -1156,6 +1156,7 @@ void release_host_targets()
         g_pass_block->Release();
         g_pass_block = nullptr;
     }
+    release_dynamic_buffers();
     IDirect3DDevice9 *d = host3d::dev();
     d->SetRenderTarget(0, g_host_backbuffer);
     d->SetDepthStencilSurface(g_host_depth);

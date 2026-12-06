@@ -755,7 +755,9 @@ void scripted()
 Scope::Scope(Cat c) : cat(c), on(g_on)
 {
     if (!on) return;
-    int64_t now = qpc();
+    // The time-stamp counter, not QueryPerformanceCounter: that is a system call of ~1 us on Windows 7 PCs that use the
+    // HPET, several a draw, and the recording slowed down what it measured.
+    int64_t now = (int64_t)__rdtsc();
     parent = t_top;
     if (parent) parent->pause(now);
     start = now;
@@ -765,7 +767,7 @@ Scope::Scope(Cat c) : cat(c), on(g_on)
 Scope::~Scope()
 {
     if (!on) return;
-    int64_t now = qpc();
+    int64_t now = (int64_t)__rdtsc();
     g_cat_ticks[cat] += now - start;
     t_top = parent;
     if (parent) parent->start = now;
@@ -802,7 +804,11 @@ void frame_end(uint32_t render_w, uint32_t render_h)
         f.work = ms(g_t_swap - g_t_work);
         f.pace = ms(g_t_pace - g_t_swap);
         f.present = ms(now - g_t_pace);
-        for (int c = 0; c < kCatCount; c++) f.cat[c] = ms(g_cat_ticks[c].exchange(0));
+        const double cycles = (double)(__rdtsc() - g_tsc0), since = (now - g_t0) * tick_ms(); // this recording so far
+        for (int c = 0; c < kCatCount; c++) {
+            const double t = (double)g_cat_ticks[c].exchange(0);
+            f.cat[c] = cycles > 0 ? (float)(t * since / cycles) : 0.0f;
+        }
         f.others_kcyc = others_delta() / 1000.0f;
         f.draws = g_draws.exchange(0);
         f.verts = g_verts.exchange(0);

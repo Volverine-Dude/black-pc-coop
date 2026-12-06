@@ -1249,12 +1249,15 @@ bool begin_draw(DrawCtx &ctx)
     return true;
 }
 
+#include "d3d/dynbuf.inc" // ring buffers for changing geometry (dyn_draw)
+
 void draw_up(uint32_t xprim, uint32_t verts, const void *data, uint32_t stride)
 {
     Prim p = conv_prim(xprim, verts);
     if (!p.count) return;
     perf::add_draw(verts, verts * stride);
     IDirect3DDevice9 *d = host3d::dev();
+    if (dyn_draw(d, p.type, p.count, data, verts, stride, p.quads ? quad_indices(verts / 4) : nullptr, p.count * 3)) return;
     if (p.quads)
         d->DrawIndexedPrimitiveUP(p.type, 0, verts, p.count, quad_indices(verts / 4), D3DFMT_INDEX16, data, stride);
     else
@@ -1290,6 +1293,9 @@ void draw_indexed_up(uint32_t xprim, uint32_t nidx, const uint16_t *idx, const v
         for (uint32_t i = 0; i < nidx; i++) g_tmp_indices[i] = idx[i] - base;
         idx = g_tmp_indices.data();
     }
+    if (dyn_draw(host3d::dev(), p.type, p.count, (const uint8_t *)verts + (size_t)mn * stride, mx - mn + 1, stride, idx,
+                 p.quads ? p.count * 3 : nidx))
+        return;
     host3d::dev()->DrawIndexedPrimitiveUP(p.type, 0, mx - mn + 1, p.count, idx, D3DFMT_INDEX16,
                                           (const uint8_t *)verts + (size_t)mn * stride, stride);
 }
@@ -1303,6 +1309,20 @@ const uint8_t *stream_data(uint32_t stream)
 #include "d3d/vcache.inc" // geometry cache (vc_draw)
 
 } // namespace
+
+void release_dynamic_buffers()
+{
+    IDirect3DDevice9 *d = host3d::dev();
+    if (d) {
+        d->SetStreamSource(0, nullptr, 0, 0);
+        d->SetIndices(nullptr);
+    }
+    if (g_dyn_vb) g_dyn_vb->Release();
+    if (g_dyn_ib) g_dyn_ib->Release();
+    g_dyn_vb = nullptr;
+    g_dyn_ib = nullptr;
+    g_dyn_failed = false;
+}
 
 // Pre-transformed (XYZRHW) vertices carry Xbox screen pixels, but host render targets are scale_x/y() times
 // larger: copy vertices [first, first+count) with x/y scaled. Returns a pointer usable with the original
