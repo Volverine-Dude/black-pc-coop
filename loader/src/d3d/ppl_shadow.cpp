@@ -149,25 +149,37 @@ bool ensure_targets()
 
 } // namespace
 
-void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
-                 uint32_t stride_bytes, uint64_t key)
+// This draw's vertices are not needed for the shadows: it casts none, or its piece is in the cache already (its last use
+// is noted, as ppl_capture does). *pos: the position's element. For the geometry cache (vcache.inc), which then draws
+// without converting any vertices.
+bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int *pos)
 {
     static const bool off = getenv("BLACK_PPL_SHADOWS") && getenv("BLACK_PPL_SHADOWS")[0] == '0';
-    if (off || !ppl_level() || !vs || !conv || count < 3) return;
+    if (off || !ppl_level() || !vs || count < 3) return true;
     const uint32_t *rs = render_state();
-    if (rs[XRS_ALPHABLENDENABLE] || !rs[XRS_ZWRITEENABLE]) return; // casters: opaque surfaces only
+    if (rs[XRS_ALPHABLENDENABLE] || !rs[XRS_ZWRITEENABLE]) return true; // casters: opaque surfaces only
     int pe = -1;
     for (uint32_t i = 0; i < vs->num_elements; i++)
         if (vs->elements[i].reg == 0) pe = vs->elements[i].xtype == 0x32 || vs->elements[i].xtype == 0x42 ? (int)i : -2;
-    if (pe < 0 || !ppl_draw_in_world_space()) return;
+    if (pe < 0 || !ppl_draw_in_world_space()) return true;
+    if (pos) *pos = pe;
     uint32_t f = g_frame_count.load();
     if (g_last_capture_frame && f - g_last_capture_frame > 90) reset_cache("level drawing paused (a load)");
     g_last_capture_frame = f;
     auto it = g_entries.find(key);
     if (it != g_entries.end()) {
         it->second.last_seen = f;
-        return;
+        return true;
     }
+    return false;
+}
+
+void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
+                 uint32_t stride_bytes, uint64_t key)
+{
+    int pe = -1;
+    if (!conv || ppl_capture_done(vs, count, key, &pe) || pe < 0) return;
+    const uint32_t f = g_frame_count.load();
     static std::vector<uint32_t> tri;
     static std::vector<uint32_t> list;
     triangulate(xprim, count, tri);

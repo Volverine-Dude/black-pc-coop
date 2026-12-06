@@ -13,6 +13,7 @@ struct PixelShaderDef;
 // Host translation of the program currently in the render states (cached by content), or null.
 IDirect3DPixelShader9 *ps_host_shader();
 // c0-c17 combiner constants, c18 fog color, c19-c22 bump-env matrices.
+extern int g_ps19; // what c19-c22 hold: 0 unknown (after a shader bind), 1 the game's bump matrices, 2 the lighting's lights
 extern bool g_psc_ok; // the pixel constants last sent are still in the device (false after a shader bind)
 void upload_ps_constants(IDirect3DDevice9 *d);
 // What the library's SetPixelShaderConstant does: pack to ARGB8 and route through the shader's

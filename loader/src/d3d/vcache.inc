@@ -3,7 +3,7 @@
 // same are converted once into a static vertex buffer instead of being converted and sent with DrawIndexedPrimitiveUP
 // on every draw. Source data is hashed: in the first checks every frame, later every 4th frame (a change shows at most
 // 3 frames late); indices are hashed at every draw. Data that keeps changing stays on the old path.
-// BLACK_VCACHE=0 turns it off. Not used with LIGHTING on (it needs the converted vertices of every draw).
+// BLACK_VCACHE=0 turns it off. Not used with LIGHTING at MED or more (which reads the converted vertices of every draw).
 
 struct VcVerts {
     IDirect3DVertexBuffer9 *vb = nullptr;

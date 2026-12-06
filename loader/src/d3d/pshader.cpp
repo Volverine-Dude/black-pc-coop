@@ -142,6 +142,7 @@ IDirect3DPixelShader9 *ps_host_shader()
 }
 
 bool g_psc_ok;
+int g_ps19;
 
 void upload_ps_constants(IDirect3DDevice9 *d)
 {
@@ -154,9 +155,12 @@ void upload_ps_constants(IDirect3DDevice9 *d)
     raw[17] = rs[44];
     raw[18] = rs[XRS_FOGCOLOR];
     for (int s = 0; s < 4; s++) memcpy(raw + 19 + 4 * s, texture_state(s) + 22, 4 * 4); // BUMPENVMAT
-    static uint32_t sent[35];
-    if (g_psc_ok && !ppl_level() && !memcmp(sent, raw, sizeof raw)) return; // (the lighting writes c19-c22 itself)
-    memcpy(sent, raw, sizeof raw);
+    static uint32_t sent[35]; // 0-18: c0-c18, 19-34: c19-c22
+    const bool send_a = !g_psc_ok || memcmp(sent, raw, 19 * 4) != 0;
+    // a lit draw (shader model 2, no bump stage) puts lights in c19-c22 instead: ppl_upload
+    const bool lights19 = ppl_this_draw() && !g_ppl_ps_sm3 && !ppl_ps_bump(rs[XRS_PSTEXTUREMODES]);
+    const bool send_b = !lights19 && (g_ps19 != 1 || memcmp(sent + 19, raw + 19, 16 * 4) != 0);
+    if (!send_a && !send_b) return;
     float c[23][4];
     for (int i = 0; i < 8; i++) {
         unpack_color(rs[XRS_PSCONSTANT0_0 + i], c[i]);
@@ -172,8 +176,16 @@ void upload_ps_constants(IDirect3DDevice9 *d)
         memcpy(&c[19 + s][2], &ts[25], 4); // BUMPENVMAT10
         memcpy(&c[19 + s][3], &ts[24], 4); // BUMPENVMAT11
     }
-    g_psc_ok = !ppl_level();
-    d->SetPixelShaderConstantF(0, &c[0][0], 23);
+    if (send_a) {
+        d->SetPixelShaderConstantF(0, &c[0][0], 19);
+        memcpy(sent, raw, 19 * 4);
+        g_psc_ok = true;
+    }
+    if (send_b) {
+        d->SetPixelShaderConstantF(19, &c[19][0], 4);
+        memcpy(sent + 19, raw + 19, 16 * 4);
+        g_ps19 = 1;
+    }
 }
 
 void ps_set_constant(const PixelShaderDef *def, uint32_t reg, const float *v)

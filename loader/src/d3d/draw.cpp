@@ -1086,6 +1086,7 @@ void set_ps(IDirect3DDevice9 *d, IDirect3DPixelShader9 *ps)
     if (ps == g_ps_sent) return;
     d->SetPixelShader(g_ps_sent = ps);
     g_psc_ok = false;
+    g_ps19 = 0;
     ppl_shader_changed(true);
 }
 
@@ -1435,12 +1436,13 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
     if (ctx.path == Path::Prog) {
         uint32_t mn, mx;
         index_range(pIndexData, VertexCount, &mn, &mx);
-        if (!ppl_level() && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
+        const uint64_t shadow_key = ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount;
+        // LIGHTING LOW only needs the vertices of a piece its shadows have not seen; MED and up read them at every draw
+        if (!ppl_med() && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
         uint32_t stride = convert_vertices(ctx.vs, mn, mx - mn + 1, nullptr, 0);
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, mx - mn + 1, g_conv.data(), stride / 4); // (the converted vertices: the index count read past them)
         if (ppl_level()) // lighting: static level geometry into the shadow cache
-            ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride,
-                        ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount);
+            ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
         if (ppl_level()) ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
             dump_packed_normal_geometry(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx);

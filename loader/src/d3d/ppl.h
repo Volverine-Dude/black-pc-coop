@@ -31,6 +31,7 @@ bool ppl_draw_in_world_space();
 // ppl_shadow.cpp
 void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
                  uint32_t stride_bytes, uint64_t key);
+bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int *pos = nullptr); // ppl_capture needs no vertices from this draw
 bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach);
 bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3]);
 void ppl_release_targets();

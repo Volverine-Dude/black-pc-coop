@@ -4363,6 +4363,8 @@ void ppl_before_present(IDirect3DDevice9 *d, int w, int h)
 
 // Everything is in view space (x right, y up, z forward, metres; the eye at 0): the vertex shader rebuilds it
 // from its clip position, so skinned arms and the gun work like level geometry and no world matrix is needed.
+extern int g_ps19; // pshader.h
+
 void ppl_upload(IDirect3DDevice9 *d)
 {
     static const float bump = env_f("BLACK_PPL_BUMP", 0.03f);   // height of full white over black, metres
@@ -4469,7 +4471,12 @@ void ppl_upload(IDirect3DDevice9 *d)
             memcpy(x[i], v.pos, 12), x[i][3] = v.spec_only ? -v.reach : v.reach;
             x[2 + i][0] = v.col[0] * gain, x[2 + i][1] = v.col[1] * gain, x[2 + i][2] = v.col[2] * gain;
         }
-        d->SetPixelShaderConstantF(19, &x[0][0], 4);
+        static float sent[4][4];
+        if (g_ps19 != 2 || memcmp(sent, x, sizeof x) != 0) {
+            d->SetPixelShaderConstantF(19, &x[0][0], 4);
+            memcpy(sent, x, sizeof x);
+            g_ps19 = 2;
+        }
     }
     lampmap_bind(d);
     send_consts(d, true, 23, &k[0][0], 9);
