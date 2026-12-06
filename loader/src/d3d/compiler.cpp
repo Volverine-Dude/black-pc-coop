@@ -25,16 +25,20 @@ bool compiler_load()
 {
     if (g_compile) return true;
     static char path[MAX_PATH];
-    std::string local;
+    std::string local, bundled;
     if (GetModuleFileNameA(nullptr, path, MAX_PATH)) {
         local = path;
         const size_t slash = local.find_last_of("\\/");
-        local = (slash == std::string::npos ? std::string() : local.substr(0, slash + 1)) + "d3dcompiler_47.dll";
+        const std::string dir = slash == std::string::npos ? std::string() : local.substr(0, slash + 1);
+        local = dir + "d3dcompiler_47.dll";
+        bundled = dir + "win7\\d3dcompiler_47.dll"; // the Windows 7 package's: only when the system has none (Wine keeps its own)
         if (GetFileAttributesA(local.c_str()) == INVALID_FILE_ATTRIBUTES) local.clear();
     }
     std::vector<std::string> names;
     if (!local.empty()) names.push_back(local);
-    for (const char *name : {"d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll"}) names.push_back(name);
+    names.push_back("d3dcompiler_47.dll");
+    if (!bundled.empty() && GetFileAttributesA(bundled.c_str()) != INVALID_FILE_ATTRIBUTES) names.push_back(bundled);
+    for (const char *name : {"d3dcompiler_46.dll", "d3dcompiler_43.dll"}) names.push_back(name);
     typedef const char *(__cdecl * WineVersion)();
     const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     const WineVersion wine = ntdll ? (WineVersion)GetProcAddress(ntdll, "wine_get_version") : nullptr;

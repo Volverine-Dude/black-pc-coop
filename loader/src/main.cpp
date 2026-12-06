@@ -637,7 +637,7 @@ int run(void *reserve, unsigned reserve_size)
 
     if (!xd3d::compiler_load()) { // Windows 8.1 and newer include it; Windows 8.0 does not (d3d/compiler.cpp)
         startup_error("The Direct3D shader compiler (d3dcompiler_47.dll) is missing. Windows 8.1 and newer include it; on "
-                      "Windows 7 and 8, keep the d3dcompiler_47.dll of the Windows 7 package next to black.exe, or install the "
+                      "Windows 7 and 8, keep the win7 folder of the Windows 7 package next to black.exe, or install the "
                       "DirectX End-User Runtime (June 2010) from Microsoft.");
         return 1;
     }

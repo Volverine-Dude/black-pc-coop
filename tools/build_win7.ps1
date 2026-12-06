@@ -1,5 +1,5 @@
 # Builds the loader for Windows 7 SP1 and newer: dist\black-pc-coop-win7.zip, one folder port\ with black.exe, blackrt.dll
-# and the two Microsoft DLLs Windows 7 lacks (XAudio2 2.9, the HLSL compiler). Nothing game-derived.
+# and the two Microsoft DLLs Windows 7 lacks (XAudio2 2.9; the HLSL compiler, in win7\). Nothing game-derived.
 # Needs CMake and Visual Studio with the v143 toolset (VS 2022 C++ tools) and a Windows 10/11 SDK.
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -55,7 +55,10 @@ if (-not $d3d) { throw 'd3dcompiler_47.dll (x86) not found in the Windows SDK' }
 foreach ($f in $xa, $d3d) {
     $sig = Get-AuthenticodeSignature $f.FullName
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "$($f.Name) is not signed by Microsoft" }
-    Copy-Item $f.FullName $port
+    # the compiler in win7\: next to black.exe it would be taken before Wine's own, which the Linux lighting shaders need
+    $to = if ($f.Name -eq 'd3dcompiler_47.dll') { "$port\win7" } else { $port }
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Copy-Item $f.FullName $to
     Write-Host "packed $($f.FullName)"
 }
 

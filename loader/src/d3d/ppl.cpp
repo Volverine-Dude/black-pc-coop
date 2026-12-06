@@ -96,8 +96,15 @@ float flash_intensity()
     static uint32_t seen;
     static double pulse_at = -1e9;
     static float peak;
-    double now = now_ms();
     uint32_t shots = g_ppl_player_shots;
+    // Once a frame and round: every lit draw asked the clock (a system call of ~1 us on Windows 7 PCs that use the HPET),
+    // and while a flash faded each draw got another value, so its constants were sent again.
+    static uint32_t last_frame = ~0u;
+    static float last;
+    const uint32_t frame = g_frame_count.load(std::memory_order_relaxed);
+    if (frame == last_frame && shots == seen) return last;
+    last_frame = frame;
+    double now = now_ms();
     if (shots != seen) {
         seen = shots;
         if (now - pulse_at > 25.0) { // one pulse per frame-ish, whatever the round count
@@ -134,7 +141,7 @@ float flash_intensity()
         }
     }
     double t = now - pulse_at;
-    return t > 6.0 * g_flash.decay_ms ? 0.0f : g_flash.gain * peak * (float)exp(-t / g_flash.decay_ms);
+    return last = t > 6.0 * g_flash.decay_ms ? 0.0f : g_flash.gain * peak * (float)exp(-t / g_flash.decay_ms);
 }
 
 // The camera in the draw's object space: the point where clip x = y = w = 0 for the model->clip rows c10..c13.
