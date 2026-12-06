@@ -550,6 +550,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             if (buf.magic == 0x4B434C43 && r >= 20) { coop_real_cp_recv(buf.raw, r); continue; }   // "CLCK" the partner reached a real checkpoint
             if (buf.magic == 0x4D484C43 && r >= 8) { coop_hm_recv(buf.raw, r); continue; }          // "CLHM" the host saw our hit / kill
             if ((buf.magic == 0x54584C43 || buf.magic == 0x45584C43) && r >= 8) { coop_exit_recv(buf.raw, r); continue; }   // "CLXT" / "CLXE" the level exit (timer / end)   // "CLLR" the partner finished a level load
+            if (buf.magic == 0x4C524C43) { coop_return_recv(); continue; }   // "CLRL" the partner chose RETURN TO LOBBY
             if (buf.magic == 0x54494C43) { g_coop_peer_intro = 1; g_coop_peer_intro_ms = GetTickCount64(); continue; }   // "CLIT" the partner skipped the intro text
             if (buf.magic == 0x4B534C43 && r >= 4) { if (!g_coop_peer_skip) logf("coop: skip: the partner wants to skip the cinematic"); g_coop_peer_skip = 1; g_coop_peer_skip_ms = GetTickCount64(); continue; }   // "CLSK"
             if (buf.magic == 0x50524C43 && r >= 12) { coop_prop_recv(buf.raw, r); continue; }
@@ -1904,6 +1905,7 @@ void coop_activate(int role, uint32_t peer_ip)
     // numbers keep counting up).
     memset(g_ob_hist, 0, sizeof g_ob_hist); g_ob_hist_w = 0;
     g_coop_peer_skip = 0; g_coop_peer_intro = 0;
+    coop_return_reset();   // RETURN TO LOBBY: a new mission
     // rj3 (owner two-PC play 20261121 on -88: "they got disconnected after loading the mission after the joiner rejoined
     // the lobby"): the joiner's LEAVE LOBBY sent CLQT; the host (session still on, in its lobby) kept "the partner left"
     // set, and 4 s into the next mission its play tick acted on it (QuitLevel, session ended). A mission start clears it.

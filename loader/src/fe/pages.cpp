@@ -881,6 +881,46 @@ void dump_depths(const Movie &mv, uint32_t sprite, const char *tag)
     }
 }
 
+// one-off page survey (BLACK_FE_SURVEY=<movie name>): every sprite's placements (depth, character, name, y) by frame,
+// every text's initial text / variable, and the readable strings of the movie (button and function names)
+void survey_movie(const Movie &mv, const std::string &tag)
+{
+    std::vector<uint32_t> ch = mv.characters();
+    for (size_t id = 0; id < ch.size(); id++) {
+        uint32_t c = ch[id];
+        if (!c || c + 8 > mv.apt.size()) continue;
+        uint32_t type = rd(mv.apt, c);
+        if (type == 2) {
+            uint32_t it = rd(mv.apt, c + 52), va = rd(mv.apt, c + 56);
+            logf("fe: survey %s char %zu TEXT '%s' var '%s'", tag.c_str(), id, it ? mv.str(it).c_str() : "", va ? mv.str(va).c_str() : "");
+            continue;
+        }
+        if (type != 5 && type != 9) continue;
+        int frames = (int)rd(mv.apt, c + 8);
+        for (int f = 0; f < frames && f < 80; f++) {
+            std::string line;
+            for (uint32_t k : mv.controls(c, f)) {
+                uint32_t kt = rd(mv.apt, k);
+                if (kt == 1) { line += " [action]"; continue; }
+                if (kt != 3) continue;
+                uint32_t nm = rd(mv.apt, k + 52);
+                char buf[160];
+                snprintf(buf, sizeof buf, " d%u%s/c%d%s%s y%.1f", rd(mv.apt, k + 8), (rd(mv.apt, k + 4) & 1) ? "m" : "", (int)rd(mv.apt, k + 12),
+                         nm ? " '" : "", nm ? (mv.str(nm) + "'").c_str() : "", (rd(mv.apt, k + 4) & 4) ? rdf(mv.apt, k + 36) : 0.0f);
+                line += buf;
+            }
+            if (!line.empty()) logf("fe: survey %s char %zu frame %d:%s", tag.c_str(), id, f, line.c_str());
+        }
+    }
+    std::string cur, all;
+    for (uint8_t b : mv.apt) {
+        if (b >= 32 && b < 127) { cur += (char)b; continue; }
+        if (cur.size() >= 5) all += " " + cur;
+        cur.clear();
+    }
+    for (size_t i = 0; i < all.size(); i += 900) logf("fe: survey %s strings:%s", tag.c_str(), all.substr(i, 900).c_str());
+}
+
 // CO-OP (day 15, owner: "start the very next big step, the co-op menu"): the title menus get CO-OP (opens the CO-OP
 // page) and QUIT below it, both in the up / down ring between the last and the first button. Depths (BLACK_FE_DEPTHS
 // survey): blacktitlemenu rows 1/3/5, bars 7/9/11, decoration 13/15 -> CO-OP row 4 bar 14, QUIT row 2 bar 12;
@@ -1161,6 +1201,107 @@ void require_free(const Movie &mv, uint32_t sprite, uint32_t depth)
             if (rd(mv.apt, c) == 3 && rd(mv.apt, c + 8) == depth) throw Error("depth " + std::to_string(depth) + " is in use");
 }
 
+// RETURN TO LOBBY (owner 20261205: "add a Return to Lobby option in the pause menu and in the mission failed menu"; 20261206:
+// "put return to lobby above quit"; "only the host can activate return to the lobby", "that goes for the mission failed
+// menu too"): a row right above QUIT, shown only to the co-op HOST (externObject.FEPCCoopSession = 1 for the host; the
+// joiner follows the host's choice); select = PCCoop(50) (fe/coop_menu.cpp -> coop_return_to_lobby: both players leave the
+// mission for the lobby, the session stays). The pages are loaded once at the start (InGameOn.bin), so the joiner and solo
+// play get the same layout. There a second QUIT row (the game's own QUIT row, placed again in RETURN TO LOBBY's slot:
+// "QuitUp") shows instead, with QUIT's action, and the real QUIT row is hidden - no gap at the bottom. Moving QUIT by script
+// (_y) made it vanish (the solo and joiner tests): rows are only shown / hidden. lobby_row_script: the PagePrepare part.
+void lobby_row_script(Asm &f)
+{
+    at({"_global", "externObject", "FEPCCoopSession"})(f);
+    size_t host = f.branch(0x9D);
+    // joiner / solo: QuitUp is QUIT
+    set(f, {"Main", "ReturnLobby"}, "_visible", [](Asm &g) { g.push(Value::I(0)); });
+    set(f, {"Main", "Quit"}, "_visible", [](Asm &g) { g.push(Value::I(0)); });
+    make(f, "quitUpButton", "BkMenuButton", {at({"Main", "QuitUp"})});
+    // QUIT's select: the page's own GoToQuitConfirm (copying quitButton's action fields did nothing in the joiner test)
+    set(f, {"quitUpButton"}, "actionSelectFunction", [](Asm &g) {
+        g.function2("", [](Asm &h) { call_function(h, "GoToQuitConfirm"); });
+    });
+    set(f, {"quitUpButton"}, "buttonUp", at({"quitButton", "buttonUp"}));
+    set(f, {"quitUpButton"}, "buttonDown", at({"quitButton", "buttonDown"}));
+    set(f, {"quitButton", "buttonUp"}, "buttonDown", at({"quitUpButton"}));
+    set(f, {"quitButton", "buttonDown"}, "buttonUp", at({"quitUpButton"}));
+    size_t done = f.branch(0x99);
+    f.land(host);
+    set(f, {"Main", "QuitUp"}, "_visible", [](Asm &g) { g.push(Value::I(0)); });
+    make(f, "lobbyButton", "BkMenuButton", {at({"Main", "ReturnLobby"})});
+    set(f, {"lobbyButton"}, "buttonUp", at({"quitButton", "buttonUp"}));   // what came before QUIT -> RETURN TO LOBBY -> QUIT
+    set(f, {"quitButton", "buttonUp"}, "buttonDown", at({"lobbyButton"}));
+    set(f, {"quitButton"}, "buttonUp", at({"lobbyButton"}));
+    set(f, {"lobbyButton"}, "buttonDown", at({"quitButton"}));
+    set(f, {"lobbyButton"}, "actionSelectFunction", [](Asm &g) {
+        g.function2("", [](Asm &h) { trigger(h, "PCCoop", {I(50)}); });
+    });
+    f.land(done);
+}
+void lobby_row_release(Asm &f)
+{
+    call(f, {"lobbyButton"}, "Release");
+    call(f, {"quitUpButton"}, "Release");
+}
+void lobby_row_destruct(Asm &f)
+{
+    f.push(Value::S("lobbyButton")).delete2().pop();
+    f.push(Value::S("quitUpButton")).delete2().pop();
+}
+
+// the rows themselves, dy from QUIT (one row above: -25), with QUIT's slide-in moves: RETURN TO LOBBY (text / label / row
+// sprites cloned from a row's) at depth, and QuitUp (QUIT's own row sprite placed again) at up_depth. The caller then
+// moves the rows above QUIT up one row (QUIT and the list's bottom stay put).
+void lobby_row_place(Movie &mv, uint32_t main_clip, int text, int label, int row_sprite, uint32_t quit_depth, uint32_t depth,
+                     uint32_t up_depth, float dy)
+{
+    require_free(mv, main_clip, depth);
+    require_free(mv, main_clip, up_depth);
+    int lt = mv.add_character(mv.clone_text(mv.character(text), "RETURN TO LOBBY", "RETURN TO LOBBY"));
+    int ls = mv.add_character(mv.clone_sprite(mv.character(label), {{text, lt}}));
+    int row = mv.add_character(mv.clone_sprite(mv.character(row_sprite), {{label, ls}}));
+    auto moves = moves_of(mv, main_clip, quit_depth);
+    Bytes quit = body(mv, mv.find_place(main_clip, 0, quit_depth));
+    for (int k = 0; k < 2; k++) {
+        Bytes b = quit;
+        wr(b, 8, k ? up_depth : depth);
+        if (!k) wr(b, 12, (uint32_t)row);   // QuitUp keeps QUIT's own row character
+        wr(b, 52, mv.cstring(k ? "QuitUp" : "ReturnLobby"));
+        if (rd(b, 4) & 4) wrf(b, 36, rdf(b, 36) + dy);
+        mv.append_control(main_clip, 0, mv.alloc(b.data(), 64));
+        add_moves(mv, main_clip, moves, k ? up_depth : depth, dy);
+    }
+}
+
+// missionfailed (InGameOn.bin; BLACK_FE_SURVEY): Main char 22, rows Continue d65 y-88.8, Restart d63 y-63.8, Quit d61
+// y-38.8 (25 apart, no slide-in moves); the Quit row = sprite 11 <- label 10 <- text 9. RETURN TO LOBBY goes right
+// above Quit at d67 (y-63.8), QuitUp at d73 there too, and Continue / Restart move up one row. Its script keeps its own Update (the ring report is already in it) - only PagePrepare / Release / Destruct wrap.
+void missionfailed_lobby_row(Movie &mv)
+{
+    uint32_t main_clip = mv.character(22);
+    lobby_row_place(mv, main_clip, 9, 10, 11, 61, 67, 73, -25.0f);
+    for (uint32_t d : {65u, 63u}) shift_depth(mv, main_clip, d, -25.0f);
+    uint32_t script = mv.main_script();
+    for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct"}) mv.rename_function(script, f, std::string(f) + "0");
+    Asm a(mv);
+    a.push(Value::S("lobbyButton")).define_local2();
+    a.push(Value::S("quitUpButton")).define_local2();
+    a.function2("PagePrepare", [](Asm &f) {
+        call_function(f, "PagePrepare0");
+        lobby_row_script(f);
+        f.push_true().ret();
+    });
+    a.function2("PageRelease", [](Asm &f) {
+        call_function(f, "PageRelease0");
+        lobby_row_release(f);
+    });
+    a.function2("PageDestruct", [](Asm &f) {
+        call_function(f, "PageDestruct0");
+        lobby_row_destruct(f);
+    });
+    mv.append_control(mv.main, 0, mv.do_action(a.finish()));
+}
+
 // pausemenu: PC SETTINGS after OPTIONS (Main char 33; rows CONTINUE 89, OBJECTIVES STATUS 77, RESTART 87, OPTIONS 85
 // and QUIT 83, 25 apart): the four rows above QUIT move up a row, the new one takes OPTIONS' place and moves
 void pause_row(Movie &mv)
@@ -1179,6 +1320,9 @@ void pause_row(Movie &mv)
     mv.append_control(main_clip, 0, mv.alloc(b.data(), 64));
     add_moves(mv, main_clip, moves, kDepth, 0);
     for (uint32_t d : {89u, 77u, 87u, 85u}) shift_depth(mv, main_clip, d, -25.0f);
+    // RETURN TO LOBBY (co-op only) right above QUIT; every row above it (PC SETTINGS included) moves up one more
+    lobby_row_place(mv, main_clip, 18, 19, 20, 83, 99, 101, -25.0f);
+    for (uint32_t d : {89u, 77u, 87u, 85u, kDepth}) shift_depth(mv, main_clip, d, -25.0f);
 
     uint32_t script = mv.main_script();
     for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct", "Update"}) mv.rename_function(script, f, std::string(f) + "0");
@@ -1187,6 +1331,8 @@ void pause_row(Movie &mv)
     own_classes_script(a, classes, "pause");
     heal_update(a, "pcButton", classes, "pause", emit_ring_report);
     a.push(Value::S("pcButton")).define_local2();
+    a.push(Value::S("lobbyButton")).define_local2();
+    a.push(Value::S("quitUpButton")).define_local2();
     a.function2("PagePrepare", [](Asm &f) {
         call_function(f, "PagePrepare0");
         make(f, "pcButton", "BkMenuButton", {at({"Main", "PCSettings"})});
@@ -1195,15 +1341,18 @@ void pause_row(Movie &mv)
         set(f, {"pcButton"}, "buttonDown", at({"quitButton"}));
         set(f, {"quitButton"}, "buttonUp", at({"pcButton"}));
         set(f, {"pcButton"}, "actionSelectPage", S(ingame("PCPage")));
+        lobby_row_script(f);
         f.push_true().ret();
     });
     a.function2("PageRelease", [](Asm &f) {
         call_function(f, "PageRelease0");
         call(f, {"pcButton"}, "Release");
+        lobby_row_release(f);
     });
     a.function2("PageDestruct", [](Asm &f) {
         call_function(f, "PageDestruct0");
         f.push(Value::S("pcButton")).delete2().pop();
+        lobby_row_destruct(f);
     });
     mv.append_control(mv.main, 0, mv.do_action(a.finish()));
 }
@@ -1629,9 +1778,18 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
     Bytes on, pse;
     bool pause_ok = rebuild(game_dir, L"InGameOn.bin", [](Container &c) {
         ring_reports(c, {"pausemenu"}, "InGameOn.bin");
+        if (const char *sv = getenv("BLACK_FE_SURVEY")) {
+            std::string names;
+            for (const auto &n : c.order) names += " " + n;
+            logf("fe: survey InGameOn.bin movies:%s", names.c_str());
+            if (c.movies.count(sv)) { Movie m(movie(c, sv)); survey_movie(m, sv); }
+        }
         Movie root(movie(c, "pausemenu"));
         pause_row(root);
         c.movies["pausemenu"] = root.build();
+        Movie failed(movie(c, "missionfailed"));
+        missionfailed_lobby_row(failed);
+        c.movies["missionfailed"] = failed.build();
     }, on) && rebuild(game_dir, L"PseMenu.bin", [](Container &c) {
         Movie page(movie(c, "pausemenuoptionxbox"));
         pause_page(page);

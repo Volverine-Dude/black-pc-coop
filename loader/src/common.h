@@ -210,6 +210,7 @@ extern volatile int g_coop_bleed_left_ms;          // coop.cpp: our bleed-out co
 extern volatile int g_coop_revive_prog;            // coop.cpp: 0..1000 our revive of the downed partner
 extern volatile uint32_t g_coop_peer_bleed_ms;     // coop.cpp: the partner's countdown (their packet)
 extern volatile uint32_t g_coop_peer_revive;       // coop.cpp: the partner's revive of us, 0..1000 (their packet)
+extern volatile int g_coop_teardown;   // coop.cpp: the level is being left (session end / RETURN TO LOBBY) until the next load
 extern volatile uint32_t g_coop_mission_failed; // coop.cpp: both players went down -> the mission failed screen is up (no downed banner)
 bool coop_game_paused(void); // coop.cpp: co-op no-pause - the in-level pause menu is open (the world keeps running; no mouse-look)
 void coop_notify_x_press(unsigned char analogButtons[8]); // coop.cpp, called from read_pad AFTER the key bindings: the SURVIVOR's X revives the downed peer (and is eaten)

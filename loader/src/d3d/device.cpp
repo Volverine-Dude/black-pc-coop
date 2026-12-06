@@ -1780,7 +1780,7 @@ void D3DDevice_Swap_after_compose()
     // position dot. Cheap ColorFills on the host back buffer; no game render state.
     bool marker_on = g_coop_marker_on != 0 && !g_cfg.no_markers; // --no-markers: boxes covered bodies
     bool clone_on = g_coop_clone_on != 0 && !g_cfg.no_markers;
-    bool downed_hud = (g_coop_downed || g_coop_peer_downed) != 0 && coop_in_mission() && !g_coop_mission_failed;   // owner 20261130: the DOWNED banner stayed up in the menus // DOWNED cue: independent of --no-markers (not over the mission failed screen)
+    bool downed_hud = (g_coop_downed || g_coop_peer_downed) != 0 && coop_in_mission() && !g_coop_mission_failed && !g_coop_teardown;   // not while the level is being left (RETURN TO LOBBY: the partner's packets still say downed)   // owner 20261130: the DOWNED banner stayed up in the menus // DOWNED cue: independent of --no-markers (not over the mission failed screen)
     // --msg-test (solo): show the downed banner from frame 4300, then the survivor one from 4600
     int banner_test = 0;
     if (g_cfg.msg_test && g_frame_count.load() >= 4300) banner_test = g_frame_count.load() < 4600 ? 1 : 2;

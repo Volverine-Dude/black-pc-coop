@@ -13,6 +13,10 @@ void coop_poll_control();   // during a briefing video: read the partner's CLSK 
 // SESSION END (day 15): reason 0 = we left (CLQT to the partner), 1 = the partner left, 2 = the connection was lost.
 // Co-op goes off on this copy, the menus go to the title with a message.
 void coop_session_end(int reason);
+void coop_return_recv();             // RETURN TO LOBBY (coop_session.cpp): the partner's CLRL
+void coop_return_reset();            // a new mission
+void coop_return_to_lobby(int partner);
+void coop_menu_control_step();       // the front end's poll: the partner's CLRL / CLQT outside the play tick
 void coop_on_exit();         // the process is closing: tell the partner (CLQT)
 bool coop_in_mission();      // the game's current mode is the mission (the play receive loop owns the co-op socket)
 extern volatile uint32_t g_coop_peer_skip;

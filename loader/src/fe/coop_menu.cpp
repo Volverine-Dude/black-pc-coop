@@ -590,6 +590,10 @@ void coop_menu_action(int id)
         coop_activate(1, g_joiner.sin_addr.s_addr);
         fe_goto("MissionModeSelect");
         break;
+    case 50:   // RETURN TO LOBBY (pause menu / mission failed screen; fe/pages.cpp): both players back to the lobby
+        logf("coop menu: RETURN TO LOBBY selected");
+        coop_return_to_lobby(0);
+        break;
     default: logf("coop menu: action %d", id); break;
     }
 }
@@ -711,6 +715,8 @@ void coop_menu_poll()
     // too (HUD / pause) and coop_poll_control drops everything but control messages (play 20261114_164423: the
     // joiner's enemy / anim / AI packets were eaten - "joiner enemies didn't sync at all")
     if (g_cfg.coop_role && !coop_in_mission()) coop_poll_control();
+    fe_int_set("FEPCCoopSession", g_cfg.coop_role == 1 ? 1 : 0);   // the RETURN TO LOBBY rows: the co-op HOST only (owner 20261206)
+    coop_menu_control_step();
     if (g_to_title) {   // the session ended: from mission select or a co-op page, to the title
         uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
         const char *page = fe ? (const char *)(uintptr_t)(fe + 0x3840) : "";
@@ -725,9 +731,10 @@ void coop_menu_poll()
     if (g_back_role) {   // after a co-op mission: the game's mission select becomes our lobby page
         uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
         const char *page = fe ? (const char *)(uintptr_t)(fe + 0x3840) : "";
-        if (_strnicmp(page, "MissionModeSelect", 17) == 0) {
+        // RETURN TO LOBBY leaves through the game's quit, which ends on the title (BlackTitleMenu) instead
+        if (_strnicmp(page, "MissionModeSelect", 17) == 0 || _strnicmp(page, "BlackTitleMenu", 14) == 0) {
             const char *to = g_back_role == 1 ? "CoopLobby" : "CoopCode";
-            logf("coop menu: mission select after a co-op mission -> %s", to);
+            logf("coop menu: %s after a co-op mission -> %s", page, to);
             g_rejoin = true;
             g_back_role = 0;
             fe_goto(to);
@@ -771,6 +778,8 @@ bool coop_skip_holding() { return g_cfg.coop_role && movies_playing() && !g_skip
 // in the loading screen while the host is stuck watching the movie"; the host's own SKIP ANY MOVIE was off): the co-op skip
 // (SKIP MOVIES or both pressed) only sent an A press, and that press stops a movie only with SKIP ANY MOVIE on or once the
 // profile has earned that movie (the original game's rule). Co-op decided: the movie stops either way (input/movies.cpp).
+void coop_send_skip_done();   // coop/coop_session.cpp: "CLSA"
+bool coop_skip_waiting() { return g_cfg.coop_role && g_skip_wait && !g_skip_pass; }   // sk7: we pressed, the partner not yet
 bool coop_skip_passing() { return g_cfg.coop_role && g_skip_pass && movies_playing(); }
 void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
 {
@@ -786,7 +795,14 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
         g_mv_since = g_mv_try = 0;
         g_skip_wait = g_skip_pass = false;
         g_skip_inject = 0;
-        if (g_coop_peer_skip && off_since && now - off_since > 5000) g_coop_peer_skip = 0;
+        // sk7 (owner two-PC play 20261205, Linux host: the joiner pressed while the host's movie had not started yet -
+        // the host's movie test read "no movie" for 11 s after the page opened): the joiner's press was dropped every
+        // frame as stale (off_since was the end of the PREVIOUS movie, minutes before). A press is stale only when it
+        // came during a movie of ours that has ended since; one that came after waits for our movie (60 s at most).
+        if (g_coop_peer_skip && ((off_since && now - off_since > 5000 && g_coop_peer_skip_ms < off_since) || now - g_coop_peer_skip_ms > 60000)) {
+            g_coop_peer_skip = 0;
+            logf("coop: skip: the partner's skip press is dropped (stale)");
+        }
         g_coop_skip_ui = 0;
         return;
     }
@@ -808,6 +824,7 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
     if (g_coop_peer_skip && now - g_coop_peer_skip_ms > 60000) g_coop_peer_skip = 0;
     if (g_skip_wait && g_coop_peer_skip && !g_skip_inject) {   // both pressed: one real A press for the game
         logf("coop: skip: both players pressed - the movie is skipped");
+        coop_send_skip_done();   // sk7: the partner may still wait for OUR press (it can have reached it before its wait began)
         g_skip_wait = false;
         g_coop_peer_skip = 0;
         g_skip_pass = true;

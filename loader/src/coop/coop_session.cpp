@@ -444,6 +444,27 @@ void coop_pause_gate()
     bool p = g_cfg.coop_role && coop_game_paused();
     if (p != (g_skip_player != 0)) logf("coop: pause: the pause menu is %s - our player's update %s", p ? "OPEN" : "closed", p ? "is held (no move / fire / throw)" : "runs again");
     g_skip_player = p ? 1 : 0;
+    // pm1 (owner 20261206: "players can still move while bringing up the pause menu"): holding the player's update left
+    // its last movement request in the player's controller (= our body's link +0x324: +0x20 speed 4.50, +0x60 direction) -
+    // a player running when the menu opened ran on at 4.5 m/s under the menu (test w4/w5: 4.6 m into a wall). While the
+    // menu is up the requested speed is zeroed every frame (w7: stopped at once, START closed the menu, walking resumed);
+    // the update writes a fresh one once it runs again.
+    static uint64_t pm_lt; static int pm_n;
+    if (!p) pm_n = 0;
+    if (p) {
+        uint32_t R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0, L = 0;
+        if (R >= 0x80000000 && R < 0x84000000 && coop_safe_copy(&me, R + 0x22980, 4) && me >= 0x80000000 && me < 0x84000000 &&
+            coop_safe_copy(&L, me + 0x324, 4) && L >= 0x80000000 && L < 0x84000000) {
+            volatile float *c = (volatile float *)(uintptr_t)L;
+            c[0x20 / 4] = 0.0f;   // the requested speed only (zeroing more of the controller - +0x41 / +0x60.. - kept START from closing the menu)
+            uint64_t now = GetTickCount64();
+            if (pm_n < 6 && now - pm_lt >= 250) {   // the first 1.5 s of each menu: where we stand
+                float f[3] = {0, 0, 0}; coop_safe_copy(f, me + 0xA0, 12);
+                pm_lt = now; pm_n++;
+                logf("coop: pause: menu up - our feet %.3f %.3f %.3f (movement request zeroed, controller %08x)", f[0], f[1], f[2], L);
+            }
+        }
+    }
 }
 bool coop_game_paused(void)   // the in-level pause menu is open (input layer: no mouse-look while it is)
 {
@@ -628,6 +649,15 @@ void coop_send_intro_skip()
     uint32_t m = 0x54494C43;   // "CLIT"
     for (int i = 0; i < 3; i++) sendto(g_coop_sock, (const char *)&m, 4, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
 }
+// sk7: "CLSA" = we skipped on BOTH presses. A partner that still waits for our press (it can have reached it before its own
+// wait began) completes; anything else ignores it, so no request lingers into the next movie.
+bool coop_skip_waiting();   // fe/coop_menu.cpp
+void coop_send_skip_done()
+{
+    if (g_coop_sock == INVALID_SOCKET) return;
+    uint32_t m = 0x41534C43;   // "CLSA"
+    for (int i = 0; i < 3; i++) sendto(g_coop_sock, (const char *)&m, 4, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+}
 void coop_send_skip()
 {
     if (g_coop_sock == INVALID_SOCKET) return;
@@ -698,10 +728,72 @@ void coop_session_end(int reason)
     g_coop_host_ms = 0;
     coop_menu_session_ended(reason);
 }
+// RETURN TO LOBBY (owner 20261205: "add a Return to Lobby option in the pause menu and in the mission failed menu"): the
+// row (fe/pages.cpp, co-op only) calls PCCoop(50) -> coop_return_to_lobby(0): "CLRL" (x5) to the partner, then this copy
+// leaves the mission with the game's own handler - QuitLevel FUN_00124850 from the pause menu, QuitFromMissionFailed
+// FUN_00124750 on the mission failed screen - and the menus open the lobby instead of the title (coop_menu_after_mission:
+// the host's lobby with the same code, the joiner rejoins it, as after the results). The session stays on (role, sockets).
+// The partner: its play tick (coop_quit_step) or, on the mission failed screen, its menu poll does the same with the
+// partner flag. Cleared at every mission start (coop_return_reset from coop_activate).
+void coop_exit_reset();   // below (the shared level exit)
+volatile int g_rl_in;     // the partner's CLRL came
+static bool g_rl_done;    // this mission already returns to the lobby
+void coop_send_return()
+{
+    if (g_coop_sock == INVALID_SOCKET) return;
+    uint32_t m = 0x4C524C43;   // "CLRL"
+    for (int i = 0; i < 5; i++) sendto(g_coop_sock, (const char *)&m, 4, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+}
+void coop_return_recv()
+{
+    if (g_cfg.coop_role != 2 || g_session_over || g_rl_in || g_rl_done) return;   // the host decides (owner 20261206)
+    g_rl_in = 1;
+    logf("coop: return to lobby: the partner chose RETURN TO LOBBY (CLRL)");
+}
+void coop_return_reset() { g_rl_in = 0; g_rl_done = false; }
+void coop_return_to_lobby(int partner)
+{
+    if (!g_cfg.coop_role || g_session_over || g_rl_done) return;
+    if (!partner && g_cfg.coop_role != 1) { logf("coop: return to lobby: only the host can choose it - ignored"); return; }   // owner 20261206
+    if (!coop_in_mission()) { logf("coop: return to lobby: not in a mission - nothing to leave"); g_rl_in = 0; return; }
+    g_rl_done = true; g_rl_in = 0;
+    bool failed = g_coop_mission_failed != 0;
+    if (!partner) coop_send_return();
+    logf("coop: return to lobby: %s - both players leave the mission for the lobby (from the %s)", partner ? "the partner chose it" : "we chose it",
+         failed ? "mission failed screen" : "pause menu");
+    g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
+    g_coop_teardown = 1;   // no AI update / weapon re-arm while the level is torn down (as the session-end quit)
+    {   // rs5: leaving from the pause menu skips the unpause request - drop the menu-only pause's input block
+        uint32_t I = *(volatile uint32_t *)(uintptr_t)0x002D45E8;
+        if (I >= 0x80000000 && I < 0x84000000) *(volatile uint8_t *)(uintptr_t)(I + 0xAEC) = 0;
+    }
+    coop_exit_reset();
+    g_coop_load_ui = 0;
+    strncpy(g_coop_end_msg, partner ? "YOUR PARTNER RETURNED TO THE LOBBY" : "RETURNING TO THE LOBBY", sizeof g_coop_end_msg - 1);
+    g_coop_end_msg_until = GetTickCount64() + 8000;
+    coop_menu_after_mission(g_cfg.coop_role);   // the next title / mission select page becomes the lobby
+    typedef void(__cdecl * Handler)(const char *);
+    ((Handler)(uintptr_t)xbe_va(failed ? 0x00124750 : 0x00124850))("");
+    g_coop_mission_failed = 0;
+}
+// the front end's poll (fe/coop_menu.cpp): what the play tick cannot do because it does not run
+void coop_menu_control_step()
+{
+    if (!g_cfg.coop_role || g_session_over) return;
+    if (g_rl_in && coop_in_mission()) coop_return_to_lobby(1);   // e.g. on the mission failed screen
+    // owner (two-PC play 20261205: "leaving the lobby didn't end the coop session"): the partner's CLQT reached a copy in
+    // the menus (a lobby after a mission) and only set g_quit_in - the session end ran in the play tick alone. Now it ends
+    // here too: co-op off, the title with "YOUR PARTNER LEFT THE CO-OP SESSION".
+    if (g_quit_in && !coop_in_mission()) {
+        logf("coop: session: the partner left while we are in the menus - the session ends here too");
+        coop_session_end(1);
+    }
+}
 // play tick: the partner left (or went silent for 20 s) while we are in a level -> quit it here
 void coop_quit_step()
 {
     if (!g_cfg.coop_role || g_session_over) return;
+    if (g_rl_in) { coop_return_to_lobby(1); return; }   // the partner chose RETURN TO LOBBY
     uint64_t nowq = GetTickCount64();
     coop_heartbeat_send();
     // two-PC play 20261117 (-26, mission 6 again): the heartbeat went out, but the receive loop runs only in PLAY - during
@@ -975,8 +1067,14 @@ void coop_poll_control()
         g_peer_alive_ms = GetTickCount64();
         if (*(const uint32_t *)buf == 0x524C4C43 && r >= 8) coop_load_recv(*(const uint32_t *)(buf + 4));
         if (*(const uint32_t *)buf == 0x54514C43) coop_quit_recv();
+        if (*(const uint32_t *)buf == 0x4C524C43) coop_return_recv();   // "CLRL"
         if (*(const uint32_t *)buf == 0x4B534C43) {
             if (!g_coop_peer_skip) logf("coop: skip: the partner wants to skip the cinematic");
+            g_coop_peer_skip = 1;
+            g_coop_peer_skip_ms = GetTickCount64();
+        }
+        if (*(const uint32_t *)buf == 0x41534C43 && coop_skip_waiting()) {   // "CLSA" (sk7)
+            logf("coop: skip: the partner skipped on both presses - ours completes");
             g_coop_peer_skip = 1;
             g_coop_peer_skip_ms = GetTickCount64();
         }
