@@ -3915,6 +3915,31 @@ void census(const VertexShader *vs, const char *verdict)
 
 void ppl_cancel() { g_draw_on = g_draw_gun = false; }
 
+// LIGHTING LOW with no light to show: the light pass adds nothing (no world light, sheen or lamp map on LOW), but it ran on
+// every pixel all the same - an HD 6800 took 20 ms a frame in mission 1 at 1080p. Such draws take their plain shader. The
+// first draws of each of the game's pixel shaders stay lit, so the lit ones are made before the first shot, not at it.
+// BLACK_PPL_IDLE=0: lit all the time, as before.
+static bool low_lights_idle()
+{
+    static const bool off = env_f("BLACK_PPL_IDLE", 1.0f) <= 0.0f || env_f("BLACK_PPL_DEBUG", 0.0f) != 0.0f;
+    if (off || ppl_level() != 1) return false;
+    g_map_frame = 0; // a lamp map left from MED: not LOW's
+    static std::unordered_map<uint32_t, uint8_t> warm;
+    uint8_t &w = warm[g_st.pixel_shader];
+    if (w < 4) {
+        w++;
+        return false;
+    }
+    if (flash_intensity() > 0.0f) return false;
+    frame_world_lights();
+    for (int i = 0; i < g_vl_n; i++) {
+        const ViewLight &v = g_vl[i];
+        // (one wholly behind the camera's plane reaches nothing in view)
+        if (v.pos[2] > -fabsf(v.reach) && std::fmax(v.col[0], std::fmax(v.col[1], v.col[2])) > 0.0f) return false;
+    }
+    return true;
+}
+
 bool ppl_begin_draw(const VertexShader *vs, bool has_ps)
 {
     g_draw_on = false;
@@ -3947,6 +3972,7 @@ bool ppl_begin_draw(const VertexShader *vs, bool has_ps)
     if ((rs[XRS_PSTEXTUREMODES] & 0x1F) != 1) { census(vs, "stage 0 not 2D"); return false; }
     Resource *t = g_st.textures[0];
     if (!t || resource_type(t) != RTYPE_TEXTURE || (((PixelContainer *)t)->Format & FMT_CUBEMAP)) { census(vs, "no 2D texture 0"); return false; }
+    if (low_lights_idle()) { census(vs, "no light to show (LOW)"); return false; }
     census(vs, "LIT");
     g_draw_on = true;
     g_draw_gun = gun;
