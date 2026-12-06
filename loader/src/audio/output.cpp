@@ -124,6 +124,7 @@ bool load_xaudio()
     if (g_create) return true;
     HMODULE m = LoadLibraryW(L"xaudio2_9.dll");
     if (!m) m = LoadLibraryW(L"xaudio2_8.dll");
+    if (!m) m = LoadLibraryW(L"xaudio2_9redist.dll"); // Windows 7: Microsoft's redistributable, next to black.exe
     g_create = m ? (PFN_Create)GetProcAddress(m, "XAudio2Create") : nullptr;
     return g_create != nullptr;
 }

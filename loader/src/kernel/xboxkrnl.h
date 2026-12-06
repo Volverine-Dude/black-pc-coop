@@ -184,12 +184,38 @@ NTSTATUS kthread_create(HANDLE *out_handle, DWORD *out_tid, uint32_t stack_size,
 NTSTATUS image_load_section(struct XbeSectionHeader *section);
 NTSTATUS image_unload_section(struct XbeSectionHeader *section);
 
-// Time
+// Time. GetSystemTimePreciseAsFileTime is Windows 8 and newer: importing it stopped blackrt.dll from loading on
+// Windows 7, so it is found at run time. Without it: the system time at the first call plus the performance counter
+// since then (GetSystemTimeAsFileTime alone only moves every 1-16 ms).
 inline int64_t ktime_now_100ns()
 {
+    typedef VOID(WINAPI * GetTimeFn)(LPFILETIME);
+    static const GetTimeFn precise =
+        (GetTimeFn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetSystemTimePreciseAsFileTime");
     FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    return ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    if (precise) {
+        precise(&ft);
+        return ((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    }
+    struct Base {
+        int64_t time, counter, freq;
+        Base()
+        {
+            FILETIME t;
+            LARGE_INTEGER c, f;
+            QueryPerformanceFrequency(&f);
+            GetSystemTimeAsFileTime(&t);
+            QueryPerformanceCounter(&c);
+            time = ((int64_t)t.dwHighDateTime << 32) | t.dwLowDateTime;
+            counter = c.QuadPart;
+            freq = f.QuadPart;
+        }
+    };
+    static const Base base;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const int64_t d = now.QuadPart - base.counter;
+    return base.time + d / base.freq * 10000000 + d % base.freq * 10000000 / base.freq; // split: no overflow
 }
 
 // Converts an NT timeout (negative = relative 100ns units, positive = absolute) to milliseconds.
