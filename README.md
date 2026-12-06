@@ -31,7 +31,8 @@ What co-op does:
 - Fences and other breakables break for both players. Fog and light changes stay with the player who walks into them.
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
 - Co-op sprint, a hit marker, and shared cinematic skips (they skip for both players whatever each player's own SKIP ANY MOVIE setting).
-- The pause key only opens the menu: the game keeps running for both players, nothing is paused.
+- The pause key only opens the menu: the game keeps running for both players, nothing is paused. Your character stands still while your menu is open.
+- RETURN TO LOBBY (the host's pause menu and mission failed screen): both players leave the mission and go back to the lobby together.
 - Leaving the lobby after a mission and joining again works without restarting the game.
 - **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
 - **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
