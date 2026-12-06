@@ -95,6 +95,8 @@ target_include_directories(blackrt PRIVATE src)
 target_compile_definitions(blackrt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE
   BLACK_VERSION="${PROJECT_VERSION}")
 target_compile_options(blackrt PRIVATE /W3 /utf-8 /EHsc)
+# RelWithDebInfo only inlines what is marked inline (/Ob1): inline as a Release build does (hot lambdas and hash maps).
+target_compile_options(blackrt PRIVATE $<$<CONFIG:RelWithDebInfo>:/Ob2>)
 target_link_libraries(blackrt PRIVATE ntdll bcrypt d3d9 windowscodecs ole32 user32 gdi32 winmm dbghelp advapi32 shell32 ws2_32)
 # Xbox SEH handlers run through the same fs:[0] chain; no SafeSEH tables anywhere in the process.
 # Full links, unused code dropped: an incremental link kept the import of a function no longer called (BCryptHash,

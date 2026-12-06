@@ -606,6 +606,9 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
         return nullptr;
     }
     if (!r->Data) return nullptr;
+    // A stage keeps its palette when a texture of another format is bound: that palette never matched the cache entry's,
+    // so those textures were hashed again at every draw (15 % of a frame on an Athlon II).
+    if (fmt_of((const PixelContainer *)r) != XFMT_P8) pal = nullptr;
     {   // old CPUs: a texture already checked (this frame, or a stable one not due) needs no probes of its data
         auto *pc = (PixelContainer *)r;
         const uint32_t frame = g_frame_count.load(std::memory_order_relaxed);

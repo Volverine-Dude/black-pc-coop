@@ -198,9 +198,12 @@ uint32_t g_ts_sent[4][32];
 bool g_ts_valid[4][32];
 IDirect3DBaseTexture9 *g_tex_sent[4];
 
+// The game's state arrays for the draw being set up (render_state() / texture_state() look the address up on every call).
+const uint32_t *g_rs_now, *g_ts_now;
+
 template <typename F> void on_change(uint32_t state, F apply)
 {
-    uint32_t v = render_state()[state];
+    uint32_t v = g_rs_now[state];
     if (g_rs_valid[state] && g_rs_sent[state] == v) return;
     g_rs_valid[state] = true;
     g_rs_sent[state] = v;
@@ -209,6 +212,7 @@ template <typename F> void on_change(uint32_t state, F apply)
 
 void apply_render_states(IDirect3DDevice9 *d)
 {
+    g_rs_now = render_state();
     auto set = [&](D3DRENDERSTATETYPE s, DWORD v) { d->SetRenderState(s, v); };
     on_change(XRS_ZENABLE, [&](uint32_t v) { set(D3DRS_ZENABLE, v); });
     on_change(XRS_ZFUNC, [&](uint32_t v) { set(D3DRS_ZFUNC, conv_cmp(v)); });
@@ -258,7 +262,7 @@ void apply_render_states(IDirect3DDevice9 *d)
 
 template <typename F> void ts_on_change(int s, int t, F apply)
 {
-    uint32_t v = texture_state(s)[t];
+    uint32_t v = g_ts_now[s * 32 + t];
     if (g_ts_valid[s][t] && g_ts_sent[s][t] == v) return;
     g_ts_valid[s][t] = true;
     g_ts_sent[s][t] = v;
@@ -267,6 +271,7 @@ template <typename F> void ts_on_change(int s, int t, F apply)
 
 void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
 {
+    g_ts_now = texture_state(0);
     for (int s = 0; s < 4; s++) {
         IDirect3DBaseTexture9 *t = nullptr;
         if (Resource *r = g_st.textures[s]) {
