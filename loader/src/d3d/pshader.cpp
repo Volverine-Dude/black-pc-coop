@@ -71,6 +71,7 @@ IDirect3DPixelShader9 *ps_host_shader()
         if (!(i >= 10 && i <= 25) && i != 43 && i != 44) key[n++] = rs[i];
     key[n++] = def.PSTextureModes;
     key[n++] = cube | (ppl_this_draw() ? 0x100u : 0u) | (ppl_this_draw() && g_ppl_sm3_want ? 0x200u : 0u) | // the light pass (d3d/ppl.h), ps_3_0 or not
+               (ppl_this_draw() && ppl_level() == 1 ? (g_ppl_low_n <= 2 ? 0x800u : 0x1000u) : 0u) | // LIGHTING LOW's own forms
                (ppl_this_draw() && g_ppl_sm3_want && ppl_ultra_shader() ? 0x400u : 0u); // ... and its LIGHTING ULTRA variant (soft + screen-space shadows)
     static std::unordered_set<IDirect3DPixelShader9 *> sm3_shaders; // the ps_3_0 light passes (need the vs_3_0 partner)
     static uint32_t last_key[48], last_n;

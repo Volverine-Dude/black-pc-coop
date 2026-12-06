@@ -3919,25 +3919,31 @@ void ppl_cancel() { g_draw_on = g_draw_gun = false; }
 // every pixel all the same - an HD 6800 took 20 ms a frame in mission 1 at 1080p. Such draws take their plain shader. The
 // first draws of each of the game's pixel shaders stay lit, so the lit ones are made before the first shot, not at it.
 // BLACK_PPL_IDLE=0: lit all the time, as before.
+int g_ppl_low_n = 6; // the lights this lit LOW draw's shader has room for: 2 (the player's flash, the strongest light) or 6
+
 static bool low_lights_idle()
 {
     static const bool off = env_f("BLACK_PPL_IDLE", 1.0f) <= 0.0f || env_f("BLACK_PPL_DEBUG", 0.0f) != 0.0f;
+    g_ppl_low_n = 6;
     if (off || ppl_level() != 1) return false;
     g_map_frame = 0; // a lamp map left from MED: not LOW's
     static std::unordered_map<uint32_t, uint8_t> warm;
     uint8_t &w = warm[g_st.pixel_shader];
-    if (w < 4) {
+    if (w < 4) { // both forms of the lit shader
+        g_ppl_low_n = w & 1 ? 2 : 6;
         w++;
         return false;
     }
-    if (flash_intensity() > 0.0f) return false;
     frame_world_lights();
+    int last = -1; // the last light with something in view to reach
     for (int i = 0; i < g_vl_n; i++) {
         const ViewLight &v = g_vl[i];
         // (one wholly behind the camera's plane reaches nothing in view)
-        if (v.pos[2] > -fabsf(v.reach) && std::fmax(v.col[0], std::fmax(v.col[1], v.col[2])) > 0.0f) return false;
+        if (v.pos[2] > -fabsf(v.reach) && std::fmax(v.col[0], std::fmax(v.col[1], v.col[2])) > 0.0f) last = i;
     }
-    return true;
+    if (last < 0 && !(flash_intensity() > 0.0f)) return true;
+    g_ppl_low_n = last <= 0 ? 2 : 6;
+    return false;
 }
 
 bool ppl_begin_draw(const VertexShader *vs, bool has_ps)
@@ -4997,6 +5003,32 @@ const char *ppl_ps_epilogue(int mode)
         return s;
     }();
     return with2.c_str();
+}
+
+// LIGHTING LOW's light pass: without what LOW never shows (the lamp map, the world light and sheen, reflect-only lights),
+// and with 2 lights instead of 6 when no more are there - ps_2_a runs all of it on every pixel. The picture is the same.
+std::string ppl_low_epilogue(int lights, bool extra)
+{
+    std::string s = lights > 2 && extra ? ppl_ps_epilogue(1) : ppl_ps_epilogue(0);
+    const std::string full = s;
+    auto cut = [&](const char *from, const char *end) {
+        const size_t a = s.find(from), b = a == std::string::npos ? a : s.find(end, a);
+        if (b == std::string::npos) return false;
+        s.erase(a, b + strlen(end) - a);
+        return true;
+    };
+    bool ok = cut("    {\n      float4 lm = tex2D(pplMap", "* up * t0.rgb;\n    }\n") && cut("    {\n      float3 Ls = float3(", "upw * bake);\n    }\n");
+    while (cut("      float spb = ", ";\n")) {}
+    for (size_t a; (a = s.find(" : spb)")) != std::string::npos;) s.replace(a, 7, " : 0)");
+    if (lights <= 2) {
+        const size_t a = s.find("li < 4");
+        if (a != std::string::npos) s.replace(a, 6, "li < 2");
+        else ok = false;
+    }
+    if (ok) return s;
+    static int miss;
+    if (miss++ < 1) logf("[ppl] LOW shader: a piece was not found - the full light pass instead (check ppl_low_epilogue)");
+    return full;
 }
 
 static const char *ppl_ps_epilogue_raw();

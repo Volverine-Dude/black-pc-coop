@@ -64,6 +64,8 @@ const char *ppl_ps_epilogue(int mode);
 bool ppl_sm3_on();                     // BLACK_PPL_SM3 (default on): lit draws as a vs_3_0 / ps_3_0 pair
 int ppl_max_slots();
 constexpr int kFlatExtra = 8;          // ppl_sm3_flat: the world lights past the 4 slots in the unrolled light pass
+extern int g_ppl_low_n; // LIGHTING LOW: the lights this lit draw's shader has room for (2 or 6)
+std::string ppl_low_epilogue(int lights, bool extra); // LIGHTING LOW's light pass
 std::string ppl_sm3_flat(const std::string &lit); // the ps_3_0 light pass for Wine's compiler (no loops, no texCUBElod)
 extern bool g_ppl_flat;                // the light passes are in that form (pshader.cpp): ppl_max_slots picks 4 + kFlatExtra
 bool ppl_med();                       // the CO-OP page's LIGHTING is MED (2) or more                   // world-light slots this frame (12 with shader model 3, else 5)

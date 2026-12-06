@@ -167,6 +167,7 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
     char b[512];
     const bool extra = ppl && !sm3 && !ppl_ps_bump(d.PSTextureModes); // lighting: 2 more lights in the bump matrices' place
     const int pmode = !ppl ? 0 : sm3 ? (ppl_ultra_shader() ? 3 : 2) : extra ? 1 : 0; // ppl_ps_decls / _epilogue: 0 base, 1 +2 lights, 2 ps_3_0 (+9, fog), 3 ps_3_0 ULTRA
+    const std::string epilogue = !ppl ? std::string() : !sm3 && ppl_level() == 1 ? ppl_low_epilogue(g_ppl_low_n, extra) : std::string(ppl_ps_epilogue(pmode));
     s += "float4 pc[18] : register(c0);\n"  // c0-7 stage C0, c8-15 stage C1, c16/17 final C0/C1
          "float4 fogColor : register(c18);\n";
     if (!extra) s += "float4 bumpMat[4] : register(c19);\n";
@@ -326,11 +327,11 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
         s += "    float3 A = " + final_input(abcd >> 24, true) + ", B = " + final_input((abcd >> 16) & 0xFF, true) + ", C = " +
              final_input((abcd >> 8) & 0xFF, true) + ", D = " + final_input(abcd & 0xFF, true) + ";\n";
         s += "    float G = " + final_input((efg >> 8) & 0xFF, false) + ";\n";
-        if (ppl) s += std::string("    float4 res = saturate(float4(A * B + (1 - A) * C + D, G));\n") + ppl_ps_epilogue(pmode) + "    return res;\n  }\n";
+        if (ppl) s += std::string("    float4 res = saturate(float4(A * B + (1 - A) * C + D, G));\n") + epilogue + "    return res;\n  }\n";
         else s += "    return saturate(float4(A * B + (1 - A) * C + D, G));\n  }\n";
         s.insert(body_at, combiner_consts(s.substr(body_at), 16, 17));
     } else {
-        if (ppl) s += std::string("  float4 res = saturate(r0);\n") + ppl_ps_epilogue(pmode) + "  return res;\n";
+        if (ppl) s += std::string("  float4 res = saturate(r0);\n") + epilogue + "  return res;\n";
         else s += "  return saturate(r0);\n";
     }
     s += "}\n";
