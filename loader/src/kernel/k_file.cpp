@@ -20,6 +20,7 @@
 
 volatile char g_coop_fp_bank[16];   // the player gun bank opened last ("bg1_ak1"), see open_common
 volatile uint32_t g_coop_fp_bank_seq;   // +1 on each player gun bank open
+std::atomic<uint32_t> g_level_io_frame; // see open_common (the geometry cache, d3d/vcache.inc)
 namespace {
 
 constexpr uint32_t FILE_OPEN_ = 1, FILE_OPEN_IF_ = 3;
@@ -554,6 +555,8 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
             logf("[k] %s('%s') -> LO_n_US.xmv (--skip-videos)", what, req.c_str());
         }
     }
+    if (r.mount->readonly && lower(r.rest).find("levels\\") != std::string::npos) // a level part (or level) is loading
+        g_level_io_frame.store(g_frame_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
     {   // the player gun bank the game opened last (levels/level_NN/fpguns/bg1_xxx.db): the gun in hand - co-op sends it so the
         // partner's copy can play that gun's silenced shot (coop.cpp packet anim bits 16..23)
         std::string lp = lower(r.rest);

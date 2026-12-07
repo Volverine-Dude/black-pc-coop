@@ -3,6 +3,10 @@
 // same are converted once into a static vertex buffer instead of being converted and sent with DrawIndexedPrimitiveUP
 // on every draw. Source data is hashed: in the first checks every frame, later every 4th frame (a change shows at most
 // 3 frames late); indices are hashed at every draw. Data that keeps changing stays on the old path.
+// A level part that streams in reuses the memory of the one it replaces: a new piece of the same size at an old piece's
+// address would have drawn the old one's buffer for up to 3 frames. While level files are read and for kVcLoadFrames
+// after (g_level_io_frame, kernel/k_file.cpp) every piece is hashed at every draw again; after a pause in level drawing
+// (a load screen) the cache starts again.
 // BLACK_VCACHE=0 turns it off. Not used with LIGHTING at MED or more (which reads the converted vertices of every draw).
 
 struct VcVerts {
@@ -20,7 +24,7 @@ std::unordered_map<uint64_t, VcIndices> g_vc_indices;
 uint32_t g_vc_bytes;
 
 constexpr uint32_t kVcMaxBytes = 96u << 20, kVcMaxEntries = 20000;
-constexpr uint32_t kVcReady = 3, kVcStable = 30, kVcMaxChanges = 4, kVcRetryFrames = 600;
+constexpr uint32_t kVcReady = 3, kVcStable = 30, kVcMaxChanges = 4, kVcRetryFrames = 600, kVcLoadFrames = 300, kVcPauseFrames = 90;
 
 inline uint64_t vc_mix(uint64_t h, uint64_t v)
 {
@@ -81,6 +85,13 @@ bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16
         logf("[draw] geometry cache full (%u MB, %zu + %zu entries): starting again", g_vc_bytes >> 20, g_vc_verts.size(), g_vc_indices.size());
         vc_clear();
     }
+    static uint32_t last_frame;
+    if (last_frame && frame - last_frame > kVcPauseFrames && !g_vc_verts.empty()) {
+        logf("[draw] geometry cache: level drawing paused %u frames (a load): starting again", frame - last_frame);
+        vc_clear();
+    }
+    last_frame = frame;
+    const bool loading = frame - g_level_io_frame.load(std::memory_order_relaxed) < kVcLoadFrames;
 
     // what is drawn: the vertex layout, the streams and the range
     uint64_t key = vc_mix(vc_mix(0x5643, (uint64_t)mn << 32 | count), ne);
@@ -105,7 +116,7 @@ bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16
     }
     if (v.checked != frame) {
         v.checked = frame;
-        if (!v.vb || v.stable < kVcStable || ((frame + (uint32_t)key) & 3) == 0) {
+        if (!v.vb || v.stable < kVcStable || loading || ((frame + (uint32_t)key) & 3) == 0) {
             perf::Scope perf_scope(perf::kConvert);
             uint64_t h = 1;
             for (uint32_t s = 0; s < 16; s++)

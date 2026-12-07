@@ -215,6 +215,7 @@ extern volatile uint32_t g_coop_mission_failed; // coop.cpp: both players went d
 bool coop_game_paused(void); // coop.cpp: co-op no-pause - the in-level pause menu is open (the world keeps running; no mouse-look)
 void coop_notify_x_press(unsigned char analogButtons[8]); // coop.cpp, called from read_pad AFTER the key bindings: the SURVIVOR's X revives the downed peer (and is eaten)
 extern std::atomic<uint32_t> g_frame_count; // frames presented so far (d3d/device.cpp)
+extern std::atomic<uint32_t> g_level_io_frame; // the frame a level file on the disc was last opened (kernel/k_file.cpp)
 
 // Logging: every line goes to the log file and the console, prefixed with time and host thread id.
 void log_init(const std::wstring &path);
