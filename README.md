@@ -10,6 +10,7 @@ This is a fork of [black-pc](https://github.com/Spark198rus/black-pc) by **Spark
 
 - **All 8 missions can be finished in two-PC co-op**: every mission has been played through start to finish.
 - Latest release: [**BLACK co-op releases**](../../releases/latest) (the zip holds `port\black.exe`, `port\blackrt.dll`, README-COOP.txt and the license).
+- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC).
 - Both players must run the same release.
 
 What co-op does:
@@ -34,6 +35,7 @@ What co-op does:
 - The pause key only opens the menu: the game keeps running for both players, nothing is paused. Your character stands still while your menu is open.
 - RETURN TO LOBBY (the host's pause menu and mission failed screen): both players leave the mission and go back to the lobby together.
 - Leaving the lobby after a mission and joining again works without restarting the game.
+- Faster frames: a geometry cache and lighter per-frame drawing work (LIGHTING ULTRA at 1440p: 8.6 -> 6.6 ms a frame on our test PC; an older quad-core PC now holds full speed).
 - **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
 - **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
 
