@@ -4853,7 +4853,9 @@ static std::string build_sm3(bool ultra)
                  "      L *= rsqrt(max(d2, 1e-6));\n"
                  "      float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
                  "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), GLINT_EXP) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
-                 "      add += pplC3[lk].rgb * a * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + lk);\n"
+                 "      float3 lc = pplC3[lk].rgb * a * LSVIS(4 + lk);\n"
+                 "      add += lc * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : 0);\n"
+                 "      gl = max(gl, lc * spb * (pplL3[lk].w < 0));\n"
                  "      }\n"
                  "    }\n");
     // ULTRA: the slot lights' loop runs as a loop (was unrolled 4 times: the screen-space trace and the soft cube would be
@@ -4886,14 +4888,14 @@ static std::string build_sm3(bool ultra)
                      LSTAPU(8, 2, x));
         if (ultra) {
             // the slot lights: a screen-space shadow each (where they reach)
-            const char *u1 = "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;\n";
+            const char *u1 = "      float3 lc = pplC[li].rgb * a * sh;\n";
             size_t p1 = s.find(u1);
             if (p1 != std::string::npos)
                 s.replace(p1, strlen(u1),
                           "      float ssv = 1;\n"
                           // (not glint-only lights, not on characters / foliage, not where the light adds little)
                           "      [branch] if (chr == 0 && pplL[li].w > 0 && a * dot(pplC[li].rgb, LUM) > 0.01) { ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit); ssmin = min(ssmin, ssv); }\n"
-                          "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh * LSVIS(li) * ssv;\n");
+                          "      float3 lc = pplC[li].rgb * a * sh * LSVIS(li) * ssv;\n");
             // the strongest light's cube: contact-hardening soft shadow (was 4 taps at a fixed 1.5 % of the distance)
             const char *u2 = "        float vis = (texCUBE(pplShadow, sd + t1 * o).r > ref) + (texCUBE(pplShadow, sd - t1 * o).r > ref)\n"
                              "                  + (texCUBE(pplShadow, sd + t2 * o).r > ref) + (texCUBE(pplShadow, sd - t2 * o).r > ref);\n"
@@ -4907,9 +4909,9 @@ static std::string build_sm3(bool ultra)
             if ((p1 == std::string::npos || p2 == std::string::npos) && miss++ < 1)
                 logf("[ppl] ULTRA shader: a piece was not found (slots %d, cube %d) - check build_sm3", p1 != std::string::npos, p2 != std::string::npos);
         }
-        const char *b = "(pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;";
+        const char *b = "float3 lc = pplC[li].rgb * a * sh;";
         size_t a3 = s.find(b);
-        if (a3 != std::string::npos) s.replace(a3, strlen(b), "(pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh * LSVIS(li);");
+        if (a3 != std::string::npos) s.replace(a3, strlen(b), "float3 lc = pplC[li].rgb * a * sh * LSVIS(li);");
         const char *m = "LSVIS(";
         for (size_t a4; (a4 = s.find(m)) != std::string::npos;) { // LSVIS(x) -> the cube that is for light x, or 1
             size_t e = s.find(')', a4);
@@ -4997,7 +4999,9 @@ const char *ppl_ps_epilogue(int mode)
                      "      L *= rsqrt(max(d2, 1e-6));\n"
                      "      float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
                      "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), GLINT_EXP) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
-                     "      add += pplC2[lj].rgb * a * (pplL2[lj].w > 0 ? t0.rgb * ndl + sp : spb);\n"
+                     "      float3 lc = pplC2[lj].rgb * a;\n"
+                     "      add += lc * (pplL2[lj].w > 0 ? t0.rgb * ndl + sp : 0);\n"
+                     "      gl = max(gl, lc * spb * (pplL2[lj].w < 0));\n"
                      "    }\n");
         glint_tokens(s);
         return s;
@@ -5019,7 +5023,7 @@ std::string ppl_low_epilogue(int lights, bool extra)
     };
     bool ok = cut("    {\n      float4 lm = tex2D(pplMap", "* up * t0.rgb;\n    }\n") && cut("    {\n      float3 Ls = float3(", "upw * bake);\n    }\n");
     while (cut("      float spb = ", ";\n")) {}
-    for (size_t a; (a = s.find(" : spb)")) != std::string::npos;) s.replace(a, 7, " : 0)");
+    while (cut("      gl = max(gl, ", ";\n")) {} // (gl stays 0)
     if (lights <= 2) {
         const size_t a = s.find("li < 4");
         if (a != std::string::npos) s.replace(a, 6, "li < 2");
@@ -5075,6 +5079,7 @@ static const char *ppl_ps_epilogue_raw()
            "    V = normalize(V);\n"
            "    float gloss = dot(t0.rgb, LUM);\n"
            "    float3 add = 0; float shadowed = 0;\n"
+           "    float3 gl = 0;\n" // the reflect-only lights' glint: the brightest one
            "    [unroll] for (int li = 0; li < 4; li++) {\n"
            "      float3 L = pplL[li].xyz - P; float d2 = dot(L, L); float a = saturate(1 - d2 / (pplL[li].w * pplL[li].w)); a *= a;\n"
            "      L *= rsqrt(max(d2, 1e-6));\n"
@@ -5090,7 +5095,13 @@ static const char *ppl_ps_epilogue_raw()
            "        sh = lerp(1, vis * 0.25, pplC[1].w);\n"
            "        shadowed = (1 - sh) * (a > 0) * (ndl > 0);\n"
            "      }\n"
-           "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;\n"
+           // owner: "the glint from the windows are way too intense on ULTRA": mission 0's first room has 7 lamp halos
+           // over its windows (reflect-only lights 1.5-3 m apart, reach 10 m) and their glints were added up - every
+           // wall in the room took 7 broad highlights, a gold wash. Reflect-only lights now give the brightest glint at a
+           // pixel, not the sum (as the lamp map's pools: "a light source gets duplicated"); lights that light still add
+           "      float3 lc = pplC[li].rgb * a * sh;\n"
+           "      add += lc * (pplL[li].w > 0 ? t0.rgb * ndl + sp : 0);\n"
+           "      gl = max(gl, lc * spb * (pplL[li].w < 0));\n"
            "    }\n"
            // the lamp map: every lamp and fire, far ones too; flat (the lights hang above: floors full, walls 40 %)
            "    {\n"
@@ -5100,6 +5111,7 @@ static const char *ppl_ps_epilogue_raw()
            "      float up = 0.4 + 0.6 * saturate(dot(Nb, normalize(I.tc7.xyz)));\n"
            "      add += lm.rgb * 4 * hat * up * t0.rgb;\n"
            "    }\n"
+           "    add += gl;\n"
            "    res.rgb = saturate(res.rgb + add * pplTex.w);\n"
            // the world light (v12g): relief (bumped minus flat Lambert) and a highlight, scaled by the baked light
            "    {\n"
