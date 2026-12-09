@@ -3407,7 +3407,10 @@ void frame_world_lights()
         k.v.reach = l.reach;
         k.v.col[0] = l.r * lv, k.v.col[1] = l.g * lv, k.v.col[2] = l.b * lv;
         k.v.steady = false; // explosions and gunfire: no fade-in (a flash must be at full strength at once)
-        k.v.spec_only = false;
+        // (tests: BLACK_PPL_TEST_LAMP_REFLECT=1 makes the test lamp - the only light held for 1e9 ms - a lamp: reflections
+        // only, its light taken as baked in; the lamps' shadow test)
+        static const bool test_reflect = env_f("BLACK_PPL_TEST_LAMP_REFLECT", 0.0f) > 0.0f;
+        k.v.spec_only = test_reflect && l.hold_ms > 1e8f;
         k.v.spark = l.spark;
         k.score = lv * l.reach * l.reach / (d2 > 1.0f ? d2 : 1.0f);
         // owner: "sometimes sparks doesnt produce light": with 1.5 m they lost the transient slot to the enemies'
@@ -4430,7 +4433,7 @@ void ppl_upload(IDirect3DDevice9 *d)
     // c23 texel size of texture 0, bump height, this draw's light gain
     uint32_t w = 1, h = 1, dd, lv;
     pixel_container_dims((PixelContainer *)g_st.textures[0], &w, &h, &dd, &lv);
-    k[0][0] = 1.0f / (float)(w ? w : 1), k[0][1] = 1.0f / (float)(h ? h : 1), k[0][2] = g_draw_char || g_draw_foliage ? -1.0f : bump; // (foliage too: soft light, no bump)
+    k[0][0] = 1.0f / (float)(w ? w : 1), k[0][1] = 1.0f / (float)(h ? h : 1), k[0][2] = g_draw_char ? -1.0f : g_draw_foliage ? -2.0f : bump; // (foliage too: soft light, no bump; -2: it takes the lamps' shadow)
     // owner: "there is visible square on the clone model when ppl light come on": the pixel shader's normal is the
     // triangle's (ddx / ddy of the position), so a low-poly character lit its facets one by one, and the bump from a
     // low-res texture added texel squares. A draw with a vertex normal (characters, props, the gun) now sends -1 here:
@@ -4510,13 +4513,39 @@ void ppl_upload(IDirect3DDevice9 *d)
             static const float soft_ls = env_f("BLACK_PPL_SOFT_LAMP", 0.15f); // the lamps' (m)
             static const float ssdbg = env_f("BLACK_PPL_SSDBG", 0.0f);        // 1: the reprojection error (red), 2: screen-space shadow (magenta)
             static const bool ss_off = env_f("BLACK_PPL_SS", 1.0f) <= 0.0f;   // 0: no screen-space shadows (the soft cubes stay)
-            float u[5][4] = {};
+            float u[7][4] = {};
             IDirect3DTexture9 *dt = ss_off ? nullptr : ppl_depth_tex(u);
             u[3][0] = dt && !g_draw_gun ? 1.0f : 0.0f, u[3][1] = ss_len, u[3][2] = ss_thick, u[3][3] = soft1;
             static const float sunsh = env_f("BLACK_PPL_SUNSHADOW", 0.5f);  // the world light's shadow: share of the baked light taken (0: off)
             // (not on alpha-tested surfaces - grass, fences: the blades shadowed each other in specks, and they sway)
-            u[4][0] = soft_ls, u[4][1] = ssdbg, u[4][2] = render_state()[XRS_ALPHATESTENABLE] ? 0.0f : sunsh;
-            send_consts(d, true, 129, &u[0][0], 5);
+            static const float lampsh = env_f("BLACK_PPL_LAMPSHADOW", 0.5f); // the lamps' shadow: the same, for the strongest lamp here
+            const bool at = render_state()[XRS_ALPHATESTENABLE] != 0;
+            // (the lamps' on alpha-tested surfaces too: the m5 corridor's grating floor is one - and "foliage" (ppl_sun_sample:
+            // every alpha-tested draw but a character's) - and it is where a ceiling lamp puts a person's shadow)
+            u[4][0] = soft_ls, u[4][1] = ssdbg, u[4][2] = at ? 0.0f : sunsh, u[4][3] = lampsh;
+            // c134 the lamp that casts (view space, reach), c135 its shader light id (the cube wall test) and brightness: the
+            // strongest reflect-only light at the camera (g_vl is sorted by strength here). Picked here, not per pixel: a
+            // "strongest so far" carried through the shader's light loops made the m5 corridor 5x slower (41 ms against
+            // 7.2 ms; c2fa31a's "brightest glint" was the same)
+            u[5][3] = 1.0f, u[6][0] = -1.0f;
+            const ViewLight *cast = nullptr;
+            for (int i = 0; i < g_vl_n && i < slots + 29; i++) {
+                const ViewLight &v = g_vl[i];
+                if (!v.spec_only || v.spark) continue;
+                memcpy(u[5], v.pos, 12), u[5][3] = v.reach;
+                u[6][0] = i < slots ? 1.0f + i : 4.0f + (i - slots);
+                u[6][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain;
+                cast = &v;
+                break;
+            }
+            static float cast_w[3] = {1e9f, 1e9f, 1e9f};
+            static uint32_t cast_n;
+            if (lampsh > 0 && cast && cast_n < 200 && fabsf(cast->wpos[0] - cast_w[0]) + fabsf(cast->wpos[1] - cast_w[1]) + fabsf(cast->wpos[2] - cast_w[2]) > 0.5f) {
+                memcpy(cast_w, cast->wpos, 12), cast_n++; // a new lamp casts (the first 200)
+                logf("[ppl] lamp shadow: the lamp at %.1f %.1f %.1f casts (reach %.1f m, brightness %.2f, %.1f m away)", cast->wpos[0], cast->wpos[1], cast->wpos[2],
+                     cast->reach, u[6][1], sqrtf(u[5][0] * u[5][0] + u[5][1] * u[5][1] + u[5][2] * u[5][2]));
+            }
+            send_consts(d, true, 129, &u[0][0], 7);
             ppl_stage_bind(d, 15, dt, 3);
         }
     } else if (!ppl_ps_bump(render_state()[XRS_PSTEXTUREMODES])) {
@@ -4700,7 +4729,9 @@ bool ppl_ps_bump(uint32_t tex_modes)
 static const char *kUltraDecls =
     "float4 pplPV[3] : register(c129);\n" // the depth's frame: world -> clip x, y, w rows
     "float4 pplSS : register(c132);\n"    // x: screen-space shadows on (this draw), y: ray length (m), z: thickness (m), w: the strongest light's size (m)
-    "float4 pplSS2 : register(c133);\n"   // x: the lamps' size (m), y: debug (1 the reprojection, 2 the screen-space shadow), z: the world light's shadow
+    "float4 pplSS2 : register(c133);\n"   // x: the lamps' size (m), y: debug (1 the reprojection, 2 the screen-space shadow), z: the world light's shadow, w: the lamps'
+    "float4 pplLm : register(c134);\n"   // the lamp that casts: view-space position, reach
+    "float4 pplLmI : register(c135);\n"  // x: its shader light id (-1: none), y: its brightness
     "float3 pplDirW(float3 v) { return float3(dot(pplVW[0].xyz, v), dot(pplVW[1].xyz, v), dot(pplVW[2].xyz, v)); }\n"
     "static const float2 kPD[12] = {\n"   // a Poisson disc
     "  float2(-0.326212, -0.405805), float2(-0.840144, -0.073580), float2(-0.695914, 0.457137), float2(-0.203345, 0.620716),\n"
@@ -4855,6 +4886,18 @@ static void glint_tokens(std::string &t)
     put("GLINT_K", env_f("BLACK_PPL_GLINT_GAIN", 1.4f)); // (1.1: owner "need to be slightly brighter")
 }
 
+// owner: "make lamps cast shadows too": the lamps, bulbs and halos light nothing of their own (their light is in the
+// level's baked lighting: owner, v13r), so a character's or prop's shadow from one takes a share of the baked light, as
+// the world light's does (BLACK_PPL_LAMPSHADOW). The lamp: the one ppl_upload picks (c134-c135); its share at a pixel:
+// reach falloff x facing x brightness x its cube's wall test - level surfaces and alpha-tested ones (grating floors), not
+// characters. One trace a pixel, as before: toward the world light or toward the lamp, whichever's shadow would take
+// more there (in daylight mostly the sun's: it washes a lamp's shadow out). Cost (m5 corridor, 3840x2160, RTX 3060):
+// frame 7.5-7.9 -> 8.6-8.8 ms, the frames that wait on the GPU 85 -> 170-190 of 1190 (a second trace of its own cost
+// the same). ppl_sm3_flat: no trace (kShadowTrace) and no lamp weight (kLampWeight0 to 1).
+static const char *kLampWeight0 = "      float3 L0 = pplLm.xyz - P; float d0 = dot(L0, L0);\n";
+static const char *kLampWeight1 = " * (abs(pplTex.z + 1) > 0.5);\n"; // (pplTex.z -1: a character; level 0+, foliage -2)
+static const char *kShadowTrace = "sv = pplSsVis(Pw, kl > ks ? pplToW(pplLm.xyz) : Pw + normalize(pplDirW(Ls)) * 50, jit);";
+
 // The ps_3_0 epilogue (mode 2), and its LIGHTING ULTRA variant (mode 3: soft cube shadows, screen-space shadows)
 static std::string build_sm3(bool ultra)
 {
@@ -4928,14 +4971,19 @@ static std::string build_sm3(bool ultra)
             const char *u3 = "      float fb = saturate(dot(Nb, Ls)), ff = saturate(dot(N, Ls));\n";
             size_t p3 = s.find(u3);
             if (p3 != std::string::npos)
-                s.insert(p3 + strlen(u3),
+                s.insert(p3 + strlen(u3), std::string(kLampWeight0) +
+                         "      float kl = saturate(1 - d0 / (pplLm.w * pplLm.w)); kl *= kl;\n"
+                         "      kl = pplSS2.w * saturate(2 * kl * saturate(dot(N, L0) * rsqrt(max(d0, 1e-6)) * 4) * pplLmI.y * LSVIS(pplLmI.x))" + kLampWeight1 +
+                         "      float ks = pplSS2.z * saturate(sk * 1.25) * saturate(ff * 3) * (chr == 0 && sk > 0 && ff > 0.02);\n"
                          "      float sv = 1;\n"
-                         "      [branch] if (chr == 0 && sk > 0 && ff > 0.02 && pplSS2.z > 0) {\n"
-                         "        sv = pplSsVis(Pw, Pw + normalize(pplDirW(Ls)) * 50, jit); ssmin = min(ssmin, sv);\n"
+                         "      [branch] if (max(kl, ks) > 0.01) {\n"
+                         "        " + kShadowTrace + " ssmin = min(ssmin, sv);\n"
                          "      }\n"
-                         "      res.rgb *= 1 - pplSS2.z * saturate(sk * 1.25) * saturate(ff * 3) * (1 - sv);\n"
-                         "      if (pplSS2.y > 2.5) res.rgb = lerp(res.rgb, float3(0, 1, 1), (1 - sv) * 0.8);\n" // BLACK_PPL_SSDBG=3: it in cyan
-                         "      sk *= sv;\n");
+                         "      res.rgb *= 1 - max(kl, ks) * (1 - sv);\n"
+                         // BLACK_PPL_SSDBG=3: the world light's in cyan, the lamp's in orange; =4: the lamp's share (red), the shadow (blue)
+                         "      if (pplSS2.y > 2.5) res.rgb = lerp(res.rgb, kl > ks ? float3(1, 0.5, 0) : float3(0, 1, 1), (1 - sv) * 0.8);\n"
+                         "      if (pplSS2.y > 3.5) res.rgb = float3(saturate(kl * 2), 0, 1 - sv);\n"
+                         "      sk *= kl > ks ? 1 : sv;\n");
             static int miss;
             if ((p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) && miss++ < 1)
                 logf("[ppl] ULTRA shader: a piece was not found (slots %d, cube %d, world light %d) - check build_sm3", p1 != std::string::npos,
@@ -5006,7 +5054,12 @@ std::string ppl_sm3_flat(const std::string &lit)
     snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", kFlatExtra);
     rep("[loop] for (int lk = 0; lk < 29; lk++) {\n", n, true);
     rep("ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit);", "ssv = 1;", s.find("pplDepth") != std::string::npos); // ULTRA only
-    rep("sv = pplSsVis(Pw, Pw + normalize(pplDirW(Ls)) * 50, jit);", "sv = 1;", s.find("pplDepth") != std::string::npos); // (the world light's too)
+    if (s.find("pplDepth") != std::string::npos) { // (the world light's and the lamp's too: no trace, no lamp weight)
+        rep(kShadowTrace, "sv = 1;", true);
+        const size_t a = s.find(kLampWeight0), e = a == std::string::npos ? a : s.find(kLampWeight1, a);
+        if (e != std::string::npos) s.replace(a, e + strlen(kLampWeight1) - a, "      float kl = 0;\n");
+        else if (miss++ < 3) logf("[ppl] unrolled light pass: the lamp's shadow weight was not found - check ppl_sm3_flat");
+    }
     return "#define loop unroll\n"
            "#define texCUBElod(s, c) texCUBEgrad(s, (c).xyz, float3(0, 0, 0), float3(0, 0, 0))\n" + s;
 }
