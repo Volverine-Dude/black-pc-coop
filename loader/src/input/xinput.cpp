@@ -11,6 +11,7 @@
 #include "input/mouselook.h"
 #include "input/movies.h"
 #include "fe/coop_menu.h"
+#include "coop/coop.h"
 #include "xbe.h"
 
 #include <algorithm>
@@ -350,6 +351,9 @@ void read_pad(uint32_t port, XGamepad &g)
     int wheel = mouse_look(live, &raw_wheel);
     if (!bindings::capture_poll(focus, raw_wheel)) // while the key bindings page waits for a key, keys bind instead
         bindings::apply(g.wButtons, g.bAnalogButtons, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY, focus, live, wheel);
+    // the co-op PARTNER tag: the Show objectives action (36; the pad's BACK, the keyboard's Space by default) held in play
+    // - read before the downed wipe below, so a downed player can find the partner too (coop/coop.cpp)
+    if (g_cfg.coop_role) coop_partner_tag_input(bindings::in_play() && bindings::action_down(36, g.wButtons, g.bAnalogButtons));
     // DOWNED (co-op): runs AFTER every input source is merged - pad, scripted presses
     // AND the keyboard/mouse bindings - so a downed keyboard player is locked out too
     // and a keyboard survivor's X key revives. The downed player has no control

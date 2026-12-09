@@ -27,6 +27,8 @@ void ppl_upload(IDirect3DDevice9 *d);         // pixel shader c24..c29 for this 
 void ppl_upload_vs(IDirect3DDevice9 *d);
 void ppl_frame_prepare(const VertexShader *vs); // once a frame, before a draw applies its state: world lights + shadow cube
 bool ppl_world_rows(float rows[3][4], float inv[2]);
+void ppl_capture_camera(const VertexShader *vs);   // LIGHTING off: keep the frame's world -> clip rows (the co-op PARTNER tag)
+bool ppl_world_to_picture(const float X[3], float out[2]);   // a world point -> fractions of the picture; false = behind / no rows
 bool ppl_draw_in_world_space();
 // ppl_shadow.cpp
 void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,

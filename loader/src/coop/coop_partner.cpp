@@ -110,6 +110,267 @@ uint32_t coop_place_body(uint32_t body, float bx, float by, float bz, const floa
     return donor;
 }
 
+// THE OUT POSE (owner 20261207: "maybe we can put the downed player self model in ragdoll once he is out" -> "there is
+// [a death animation] when you melee an enemy unseen"). A death is a ragdoll followed by a despawn - a body that has to get
+// up again cannot die. The stealth-kill death's clip is an animation, though: COOP_STEALTH_KILL_AT (sk2) killed an enemy
+// from behind through its own +0x48 and it played bd41c9df (offered death styles 3 / 4 / 0); on a live clone it plays
+// ~1.75 s and then holds its last frame (da1). So an OUT player's model plays that clip once and holds it: the partner's
+// clone on their partner's screen (peer downed 2), our self model on ours (g_coop_bled). While posed: the clone's own clip
+// calls are dropped (g_an_clone_lock), no aim / twist bends, no stance, and NO clip events (coop_anim_event_call: the clip
+// drops the weapon - da2 crashed the host 3 s in, the clone's AI reading the missing gun at 0x18e382). Back up -> the
+// clip the clone's graph asked for last. COOP_OUT_POSE=0 = off (the crouch, as before).
+volatile uint32_t g_out_pose_body[2];
+float g_out_pose_off[2][2];
+static uint32_t g_out_gun[2][2];
+static uint32_t g_out_mode[2][2];
+// THE FACING (owner 20261207: "the rotation of the fall is wrong, it starts almost 180 rotated from where the model is
+// facing"): the clip's body faces its own way. The hips' facing (bone 1 row 0, model space) is read from the crouch just
+// before the clip starts and from the clip's first bone pass; the model's facing (+0x10) turns by the difference.
+// state: 0 none, 1 crouch read (waiting for the clip's pass), 2 difference measured, 3 applied.
+static float g_out_yaw0[2];
+static volatile float g_out_face_d[2];
+static volatile int g_out_face_state[2];
+static float bone_yaw(uint32_t a50, int b)
+{
+    float r0[3] = {0, 0, 0};
+    if (a50 < 0x80000000 || a50 >= 0x84000000 || !coop_safe_copy(r0, a50 + 64 * b, 12)) return 1000.0f;
+    if (fabsf(r0[0]) + fabsf(r0[2]) < 1e-3f) return 1000.0f;
+    return 57.2957795f * atan2f(r0[0], r0[2]);
+}
+// THE CROSSFADE (owner 20261207, "Start / transition" needs work): the game's own fade from the crouch into the clip lasts a
+// few frames and the facing turn lands at once - the model popped. The crouch's bones are kept at the start (model space)
+// and for COOP_OUT_POSE_BLEND ms (500) every bone goes from them to the clip (smoothstep; positions mixed, axes mixed and
+// re-orthonormalised); once the model has turned, the kept crouch is turned back by the same angle about the hips, so it
+// stays where it was in the world.
+static float g_out_crouch[2][25][16];
+static volatile int g_out_crouch_ok[2];
+static uint64_t g_out_start_ms[2];
+static volatile float g_out_relax_w[2];   // the arms' relax weight (0 -> 1 over the second half of the fall), coop_out_relax_arms        // the anim controller's mode {address, old value} - put back at the end         // the hidden gun: {attachment (body +0x258), its model (+0x0C)} - put back at the end            // the hips' horizontal offset taken off the feet while posed (x, z)
+volatile uint32_t g_out_pose_blk[2];   // their anim blocks: the self model's own clip calls are dropped while posed (o3: the game
+                                       // asked it for 138bc554, then the idle, 0.5 s into the death)
+static bool out_pose_on()
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_OUT_POSE", e, sizeof e) && e[0] == '0'); }
+    return on != 0;
+}
+// rs1: the restart ended the clone's pose and the same frame posed it again - the partner's packets still said "out" (they
+// were sent before the joiner's restart). For 3 s after a restart no pose starts (coop_restart_reset).
+volatile uint64_t g_out_pose_block_until;
+bool coop_out_pose(uint32_t body, int which)
+{
+    static const uint32_t kOutClip = 0xBD41C9DFu;   // the stealth-kill death
+    if (!out_pose_on() || body < 0x80000000 || body >= 0x84000000) return false;
+    if (g_out_pose_body[which] != body && GetTickCount64() < g_out_pose_block_until) return false;   // just restarted
+    uint32_t blk = coop_anim_blk(body);
+    if (!blk) return false;
+    if (which == 0) g_an_clone_lock = blk;           // (the partner clip stage lets go of it when the partner is down)
+    // THE CLIP TIME IS OURS while posed (owner 20261207: "transition the animation from the crouch to the last half of the
+    // frames of the death animation"). A single jump of the game's clip time was fragile (the game then stopped advancing it
+    // at 104.98 / 120 / 128.87 / 188.95; j120 froze the model half standing), so every call writes the time itself:
+    // t0 + 50 per second (the game's pace), held at tEnd. The start (coop_an_now) keeps the crouch in the fade-out history:
+    // it blends into the fall. The clip is 107 long (anim +0x1C): times past it showed its last frame, lying with both arms
+    // up ("the upper body is still in aiming pose"); a real victim never shows that frame - the game hands it to the ragdoll
+    // (death style 8) ~3.4 s in (sk3). The scan (COOP_OUT_POSE_SCAN) held t 94 / 104 / 106 lying on the side, arms down;
+    // t 80 / 88 arms up. t 88 -> 105 then dropped the model to the floor in ~0.3 s ("is it normal that i dont see an
+    // animation"); with our driven time the kneel / fall / landing are ~t 45-90 (o17). So: t 45 -> 95 at 35 per second
+    // (~1.4 s), held; the arms lowered by coop_out_relax_arms. Owner 20261207: "start the death animation with an earlier
+    // frame" -> t 30. COOP_OUT_POSE_T0 / _TEND / _RATE to try others.
+    static float t0 = -1.0f, tend = -1.0f, rate = 35.0f;
+    if (t0 < 0.0f) {
+        char e[16] = {0};
+        t0 = GetEnvironmentVariableA("COOP_OUT_POSE_T0", e, sizeof e) ? (float)atof(e) : 30.0f;
+        if (!(t0 >= 0.0f)) t0 = 0.0f;
+        char f[16] = {0};
+        tend = GetEnvironmentVariableA("COOP_OUT_POSE_TEND", f, sizeof f) ? (float)atof(f) : 95.0f;
+        char r[16] = {0};
+        rate = GetEnvironmentVariableA("COOP_OUT_POSE_RATE", r, sizeof r) ? (float)atof(r) : 35.0f;
+        if (!(rate > 0.0f)) rate = 35.0f;
+        if (!(tend >= t0)) tend = t0;
+    }
+    static uint64_t since[2];
+    if (g_out_pose_body[which] != body) {
+        g_out_pose_body[which] = body;
+        g_out_pose_blk[which] = blk;
+        {   uint32_t a50 = 0; coop_safe_copy(&a50, blk + 0x50, 4);   // the crouch's hips, before the clip's first pass
+            g_out_yaw0[which] = bone_yaw(a50, 1); g_out_face_d[which] = 0.0f;
+            g_out_face_state[which] = g_out_yaw0[which] < 999.0f ? 1 : 0;
+            g_out_crouch_ok[which] = a50 >= 0x80000000 && a50 < 0x84000000 && coop_safe_copy(g_out_crouch[which], a50, sizeof g_out_crouch[which]);
+            g_out_start_ms[which] = GetTickCount64(); }
+        g_an_replay = 1; coop_an_now(blk, kOutClip); g_an_replay = 0;
+        since[which] = GetTickCount64();
+        {   // the GUN (owner 20261207: "he retains the gun's pose during the death animation"): a dying soldier drops it (the
+            // clip event we skip), so the posed model held a pistol up by its head. Its model goes away for the pose
+            // ([body+0x258]+0x0C = the drawn gun; 0 = none, a state the soldier ctor allows) and comes back at the end.
+            uint32_t att = 0, mdl = 0;
+            g_out_gun[which][0] = g_out_gun[which][1] = 0;
+            if (coop_safe_copy(&att, body + 0x258, 4) && att >= 0x80000000 && att < 0x84000000 && coop_safe_copy(&mdl, att + 0x0C, 4) && mdl) {
+                g_out_gun[which][0] = att; g_out_gun[which][1] = mdl;
+                *(volatile uint32_t *)(uintptr_t)(att + 0x0C) = 0;
+            }
+            logf("coop: out pose: %s's gun %s (attachment %08x model %08x)", which ? "our self model" : "the clone", g_out_gun[which][0] ? "hidden" : "not found",
+                 att, mdl);
+        }
+        {   // the AIM POSE (owner 20261207: "the upper body is still in aiming pose even with the gun gone"): the soldier graph
+            // layers its weapon / aim pose over the clip while the body lives. A death (FUN_002055f0) sets the anim
+            // controller's mode [[body+0xB4]+0x34]+0x18 = 7 before it swaps the link; the same mode while posed, the old
+            // value back at the end - TRIED (o12, 4 -> 7): no visible change (the raised arms were the clip's last frame),
+            // so it is off; COOP_OUT_POSE_MODE=<n> sets it (-1 = leave it).
+            static int mode = -2;
+            if (mode == -2) { char e[16] = {0}; mode = GetEnvironmentVariableA("COOP_OUT_POSE_MODE", e, sizeof e) ? atoi(e) : -1; }   // o12: 7 changed nothing seen - off
+            uint32_t b4 = 0, c34 = 0, old = 0;
+            g_out_mode[which][0] = 0;
+            uint32_t me = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+            uint32_t mb4 = 0, mc34 = 0;   // never our own player's controller (a shared one would mark US dead)
+            if (me >= 0x80000000 && me < 0x84000000 && coop_safe_copy(&mb4, me + 0xB4, 4) && mb4 >= 0x80000000 && mb4 < 0x84000000) coop_safe_copy(&mc34, mb4 + 0x34, 4);
+            if (mode >= 0 && coop_safe_copy(&b4, body + 0xB4, 4) && b4 >= 0x80000000 && b4 < 0x84000000 && coop_safe_copy(&c34, b4 + 0x34, 4) &&
+                c34 >= 0x80000000 && c34 < 0x84000000 && c34 != mc34 && b4 != mb4 && coop_safe_copy(&old, c34 + 0x18, 4)) {
+                g_out_mode[which][0] = c34 + 0x18; g_out_mode[which][1] = old;
+                *(volatile uint32_t *)(uintptr_t)(c34 + 0x18) = (uint32_t)mode;
+            }
+            logf("coop: out pose: %s's anim mode %s (+B4 %08x +34 %08x: %u -> %d)", which ? "our self model" : "the clone",
+                 g_out_mode[which][0] ? "set" : "not found", b4, c34, old, mode);
+        }
+        logf("coop: out pose: %s %08x plays the stealth-kill death %08x from t %.0f to %.0f and holds there",
+             which ? "our self model" : "the partner's clone", body, kOutClip, t0, tend);
+    }
+    uint64_t now = GetTickCount64();
+    if (g_out_face_state[which] == 2) {   // turn the model so the clip's first frame faces like the crouch
+        if (which == 0) {
+            uint32_t o = 0;
+            if (coop_safe_copy(&o, body + 0x324, 4) && o >= 0x80000000 && o < 0x84000000)
+                *(volatile float *)(uintptr_t)(o + 0x10) = *(volatile float *)(uintptr_t)(o + 0x10) + g_out_face_d[0];
+        }
+        g_out_face_state[which] = 3;
+        logf("coop: out pose: %s turned %.0f deg so the fall starts facing like the crouch", which ? "our self model" : "the clone", g_out_face_d[which]);
+    }
+    {   static int relax = -1; if (relax < 0) { char e[8] = {0}; relax = !(GetEnvironmentVariableA("COOP_OUT_POSE_ARMS", e, sizeof e) && e[0] == '0'); }
+        // the arms go down over the second half of the fall (the body lands at tEnd), not while kneeling
+        float fall_ms = (tend - t0) / rate * 1000.0f, el = (float)(now - since[which]);
+        float w = fall_ms > 1.0f ? (el - 0.5f * fall_ms) / (0.5f * fall_ms) : 1.0f;
+        g_out_relax_w[which] = relax ? (w > 1.0f ? 1.0f : w < 0.0f ? 0.0f : w) : 0.0f; }
+    uint32_t ch = 0; coop_safe_copy(&ch, blk + 0x10, 4);
+    if (ch == kOutClip) {
+        float t = t0 + (float)(now - since[which]) * rate / 1000.0f;
+        if (t > tend) t = tend;
+        {   // COOP_OUT_POSE_SCAN="t1,t2,..." (test): after 1 s, hold each time 1.5 s (find the frame to keep)
+            static int ns = -1; static float sc[16];
+            if (ns < 0) { ns = 0; char e[200] = {0}; if (GetEnvironmentVariableA("COOP_OUT_POSE_SCAN", e, sizeof e)) for (char *q = strtok(e, ","); q && ns < 16; q = strtok(nullptr, ",")) sc[ns++] = (float)atof(q); }
+            uint64_t el = now - since[which];
+            if (ns && el >= 1000) {
+                int k = (int)((el - 1000) / 1500); if (k >= ns) k = ns - 1;
+                static int lk[2] = {-1, -1};
+                if (k != lk[which]) { lk[which] = k; logf("coop: out pose scan: %s holds t %.1f", which ? "self" : "clone", sc[k]); }
+                t = sc[k];
+            }
+        }
+        *(volatile float *)(uintptr_t)(blk + 0x14) = t;
+        *(volatile float *)(uintptr_t)(blk + 0x18) = t;
+    }
+    // KEEP THE BODY ON THE SPOT (o5: started at t 140 the clip's hips carried the stagger's metres with them - the clone slid
+    // behind the table into the wall, the self model's root moved 2.6 m). The bones live in the BODY's frame (pose rows L U F
+    // at +0x70 / +0x80 / +0x90, origin the feet +0xA0 - the draw's model matrix; o7 moved the root block +0x140 instead and
+    // the model vanished: culled). So the hips' horizontal offset (bone 1 row T, model space) is taken off the feet: the
+    // clone's here (after the drive placed it this frame), the self model's in its feet hold (g_out_pose_off).
+    // COOP_OUT_POSE_HOLD=0 = off.
+    static int hold = -1;
+    if (hold < 0) { char e[8] = {0}; hold = !(GetEnvironmentVariableA("COOP_OUT_POSE_HOLD", e, sizeof e) && e[0] == '0'); }
+    float shift = 0.0f;
+    g_out_pose_off[which][0] = g_out_pose_off[which][1] = 0.0f;
+    if (hold) {
+        uint32_t a50 = 0; coop_safe_copy(&a50, blk + 0x50, 4);
+        float hip[3] = {0, 0, 0}, L[4] = {}, F[4] = {};
+        if (a50 >= 0x80000000 && a50 < 0x84000000 && coop_safe_copy(hip, a50 + 64 + 48, 12) && coop_safe_copy(L, body + 0x70, 16) &&
+            coop_safe_copy(F, body + 0x90, 16)) {
+            float cx = -(hip[0] * L[0] + hip[2] * F[0]), cz = -(hip[0] * L[2] + hip[2] * F[2]);
+            shift = sqrtf(cx * cx + cz * cz);
+            if (std::isfinite(shift) && shift < 6.0f) {
+                g_out_pose_off[which][0] = cx; g_out_pose_off[which][1] = cz;
+                if (which == 0) {
+                    volatile float *ft = (volatile float *)(uintptr_t)(body + 0xA0), *sn = (volatile float *)(uintptr_t)(body + 0x190);
+                    ft[0] += cx; ft[2] += cz; sn[0] += cx; sn[2] += cz;
+                }
+                // THE CULL POINT (owner 20261207 playtest: "limbs disappeared when too close", the lying partner only): the game
+                // culls a model by its root block's position (+0x140; o7 moved only that and the model vanished), which stays at
+                // the model's origin - ~3 m from the body once the feet are shifted. From afar both were in view; up close the
+                // origin fell out of the view and the body was culled (out_near, 102 s). The root's position goes on the hips.
+                float U[4] = {}, ft2[3] = {0, 0, 0};
+                if (coop_safe_copy(U, body + 0x80, 16) && coop_safe_copy(ft2, body + 0xA0, 12)) {
+                    if (which == 1) { ft2[0] += cx; ft2[2] += cz; }   // the self model's feet move in its own hold, later this frame
+                    float hw[3];
+                    for (int k = 0; k < 3; k++) hw[k] = ft2[k] + hip[0] * L[k] + hip[1] * U[k] + hip[2] * F[k];
+                    if (std::isfinite(hw[0]) && std::isfinite(hw[1]) && std::isfinite(hw[2]))
+                        for (int k = 0; k < 3; k++) *(volatile float *)(uintptr_t)(body + 0x140 + 4 * k) = hw[k];
+                }
+            }
+        }
+    }
+    {   // COOP_OUT_POSE_DUMP=1 (test): the bone translations (model space) at the start (the crouch) and 2 s in (held)
+        static int dump = -1; if (dump < 0) { char e[8] = {0}; dump = GetEnvironmentVariableA("COOP_OUT_POSE_DUMP", e, sizeof e) && e[0] == '1'; }
+        static int done[2][2];
+        uint64_t el = now - since[which];
+        int k = el < 100 ? 0 : el > 2000 ? 1 : -1;
+        if (dump && k >= 0 && !done[which][k]) {
+            done[which][k] = 1;
+            uint32_t a50 = 0; coop_safe_copy(&a50, blk + 0x50, 4);
+            for (int i = 0; a50 >= 0x80000000 && a50 < 0x84000000 && i < 40; i++) {
+                float m[16] = {}; coop_safe_copy(m, a50 + 64 * i, 64);
+                logf("coop: out pose dump %s %s bone %2d T %+.3f %+.3f %+.3f | r0 %+.2f %+.2f %+.2f | r1 %+.2f %+.2f %+.2f", which ? "self" : "clone",
+                     k ? "held" : "start", i, m[12], m[13], m[14], m[0], m[1], m[2], m[4], m[5], m[6]);
+            }
+        }
+    }
+    {   // the clip over the first 2 s (the fall)
+        static uint64_t lt[2];
+        if (now - since[which] < 2000 && now - lt[which] >= 250) {
+            lt[which] = now;
+            float ct = 0; coop_safe_copy(&ct, blk + 0x14, 4);
+            logf("coop: out pose: %s +%.2f s clip %08x t %.2f | hips shifted %.2f m back over the spot", which ? "self" : "clone", (now - since[which]) / 1000.0f, ch, ct, shift);
+        }
+    }
+    return true;
+}
+extern volatile uint32_t g_clone_graph_hash;
+// A NEW LEVEL / RESTART while posed (two-PC play 20261207 on -175: "the joiner was dead and upon restarting the map, his legs
+// are gone and his upper body is on the floor"): the host's level prepare cleared the pose 0.4 s after the restart, before
+// the clone's drive ran its end - the clip lock stayed on the (reused) anim block and the rebuilt clone held the death clip's
+// slump. coop_restart_reset now ends both poses while the bodies still live; this is the level prepare's safe part: no
+// writes to the old bodies, only our state (the lock let go if it is the pose's).
+void coop_out_pose_forget(void)
+{
+    for (int w = 0; w < 2; w++) {
+        if (g_out_pose_body[w]) logf("coop: out pose: %s %08x forgotten by a new level / restart", w ? "our self model" : "the partner's clone", g_out_pose_body[w]);
+        if (w == 0 && g_out_pose_blk[0] && g_an_clone_lock == g_out_pose_blk[0]) g_an_clone_lock = 0;
+        g_out_pose_body[w] = 0; g_out_pose_blk[w] = 0;
+        g_out_gun[w][0] = g_out_gun[w][1] = 0; g_out_mode[w][0] = 0;
+        g_out_face_state[w] = 0; g_out_face_d[w] = 0.0f; g_out_crouch_ok[w] = 0; g_out_relax_w[w] = 0.0f;
+        g_out_pose_off[w][0] = g_out_pose_off[w][1] = 0.0f;
+    }
+}
+void coop_out_pose_end(int which)
+{
+    uint32_t b = g_out_pose_body[which];
+    if (!b) return;
+    g_out_pose_body[which] = 0;
+    g_out_pose_blk[which] = 0;
+    g_out_face_state[which] = 0; g_out_face_d[which] = 0.0f;
+    if (uint32_t a = g_out_mode[which][0]) {    // the anim mode back
+        *(volatile uint32_t *)(uintptr_t)a = g_out_mode[which][1];
+        g_out_mode[which][0] = 0;
+    }
+    if (uint32_t att = g_out_gun[which][0]) {   // the gun back (unless the game put another one there meanwhile)
+        uint32_t cur = 0, now_att = 0;
+        if (coop_safe_copy(&now_att, b + 0x258, 4) && now_att == att && coop_safe_copy(&cur, att + 0x0C, 4) && cur == 0)
+            *(volatile uint32_t *)(uintptr_t)(att + 0x0C) = g_out_gun[which][1];
+        g_out_gun[which][0] = g_out_gun[which][1] = 0;
+    }
+    uint32_t blk = coop_anim_blk(b);
+    uint32_t g = which == 0 && g_clone_graph_hash ? g_clone_graph_hash : 0xBAC47AA3u;   // the graph's last request / the idle
+    if (blk) { g_an_replay = 1; coop_an_now(blk, g); g_an_replay = 0; }
+    if (which == 0 && blk && g_an_clone_lock == blk) g_an_clone_lock = 0;
+    logf("coop: out pose: %s %08x is back (plays %08x)", which ? "our self model" : "the partner's clone", b, g);
+}
+
 // Upper-body AIM. FUN_001dfd90 (per-tick, every pawn and the player) rebuilds the
 // look basis +0xD0..+0x10F from the LINK OBJECT at [body+0x324]: yaw = [o+0x18]
 // (deg; FUN_00014fe0 = sin/cos Y-rotation), pitch = [o+0x1C] (deg; FUN_00016260).
@@ -251,7 +512,11 @@ void coop_aim_body(uint32_t body, float yaw, float pitch)
         static int downed_pose;
         extern volatile uint32_t g_coop_peer_downed;
         extern volatile uint32_t g_coop_peer_anim; extern volatile uint64_t g_coop_peer_anim_ms;
-        if (g_coop_peer_downed) {
+        if (g_coop_peer_downed == 2 && coop_out_pose(body, 0)) {   // OUT: the stealth-kill death, held (no stance, no head-down)
+            pitch = 0.0f;
+            *(volatile uint8_t *)(uintptr_t)(o + 0x40) = 0;
+            *(volatile uint8_t *)(uintptr_t)(body + 0x3A1) = 0;
+        } else if (g_coop_peer_downed) {
             pitch = coop_downed_pitch();
             *(volatile uint8_t *)(uintptr_t)(o + 0x40) = 1;
             // sm3: the anim input "crouching" reads BODY +0x3A1; the copy from link +0x40 is the AI's job and
@@ -283,6 +548,7 @@ void coop_aim_body(uint32_t body, float yaw, float pitch)
                 downed_pose = 0;
                 logf("coop: downed pose: the partner is back - clone %08x restored", body);
             }
+            coop_out_pose_end(0);
         }
         { extern volatile float g_aim_pitch_deg, g_aim_yaw_deg; g_aim_pitch_deg = pitch; g_aim_yaw_deg = yaw; }   // skeleton bend input
         {   // TEST COOP_TEST_LOOK_OFS=<yaw>,<pitch> (deg): the partner's look offset from what the packet says (local tests of the
@@ -301,6 +567,14 @@ void coop_aim_body(uint32_t body, float yaw, float pitch)
             // COOP_SPRINT_LOOK=0 = off.
             static int sl = -1; if (sl < 0) { char e[8] = {0}; sl = !(GetEnvironmentVariableA("COOP_SPRINT_LOOK", e, sizeof e) && e[0] == '0'); }
             if (sl && g_clone_sprint_run) { yaw = *(volatile float *)(uintptr_t)(o + 0x10); pitch = 0.0f; }
+        }
+        // the OUT pose (owner 20261207: "he retains the gun's pose during the death animation"): the game's own AIM LAYER
+        // turns / raises the upper body toward the link's look on top of any clip, and the out partner's packets still carry
+        // their spectator camera's look. A real dying soldier's link is swapped for the death-pose object; ours keeps the
+        // private link, so its aim inputs go neutral: look = body facing, aim bearing 0 (+0x14 = +0x10), pitch 0.
+        if (g_out_pose_body[0] && g_out_pose_body[0] == body) {
+            yaw = *(volatile float *)(uintptr_t)(o + 0x10); pitch = 0.0f;
+            *(volatile float *)(uintptr_t)(o + 0x14) = yaw;
         }
         *(volatile float *)(uintptr_t)(o + 0x18) = yaw;
         *(volatile float *)(uintptr_t)(o + 0x1C) = pitch;
@@ -535,6 +809,9 @@ void coop_loco_body(uint32_t body, float vx, float vz)
         if (*(volatile float *)(uintptr_t)(body + 0x2F0) <= 0.0f && deadlog++ < 3)
             logf("coop: loco: WARNING clone health %.1f (dead)", *(volatile float *)(uintptr_t)(body + 0x2F0));
     }
+    // the OUT pose: the lying body keeps its facing (o12: it turned with the out partner's spectator look - the legs follow
+    // the aim when it is > 70 deg off), no clips of ours
+    if (g_out_pose_body[0] && g_out_pose_body[0] == body) return;
     float sp = sqrtf(vx * vx + vz * vz);
     float dx = 0, dz = 0;
     // owner (20261115, screenshot): "the clone's legs are always facing to the clone's right instead of forward" - a
@@ -770,7 +1047,7 @@ void coop_loco_body(uint32_t body, float vx, float vz)
         static int sl = -1, bear = -1; static uint32_t fr;
         if (sl < 0) { char e[8] = {0}; sl = GetEnvironmentVariableA("COOP_STRAFE_LOG", e, sizeof e) && e[0] == '1'; }
         if (bear < 0) { char e[8] = {0}; bear = GetEnvironmentVariableA("COOP_STRAFE_BEAR", e, sizeof e) && e[0] == '1'; }
-        if (bear) *(volatile float *)(uintptr_t)(o + 0x14) = *(volatile float *)(uintptr_t)(o + 0x18);   // aim yaw -> "aim_bearing" = +0x10 - +0x14
+        if (bear && !(g_out_pose_body[0] && g_out_pose_body[0] == body)) *(volatile float *)(uintptr_t)(o + 0x14) = *(volatile float *)(uintptr_t)(o + 0x18);   // aim yaw -> "aim_bearing" = +0x10 - +0x14
         static int dumped;   // COOP_STRAFE_LOG=1: dump the clone's clip table once (the hash tree FUN_00094160 searches)
         if (sl && !dumped) {
             uint32_t blk = coop_anim_blk(body), holder = 0, root = 0;
@@ -1233,6 +1510,7 @@ extern "C" void coop_anim_check(void)
         g_clone_graph_hash = g_an_hash; g_clone_graph_ms = (uint32_t)GetTickCount64();
     }
     if (g_an_clone_lock && !g_an_replay && blk == g_an_clone_lock) g_an_skip = 1;   // the clone holds a forced pose (downed)
+    if (g_out_pose_blk[1] && !g_an_replay && blk == g_out_pose_blk[1]) g_an_skip = 1;   // the self model holds the OUT pose
     if (g_an_donor_lock && !g_an_replay && blk == g_an_donor_lock) g_an_skip = 1;   // the reload donor plays the reload clip
 }
 __declspec(naked) void coop_thunk_anim_play()      // FUN_00091e00 entry: 56 8B 74 24 08 re-executed
@@ -1296,6 +1574,11 @@ extern "C" void __cdecl coop_anim_event_call(uint32_t fn, uint32_t a, uint32_t b
     typedef void(__cdecl *ev_fn)(uint32_t, uint32_t, uint32_t);
     uint32_t body = 0;
     if (A >= 0x80000000 && A < 0x84000000) coop_safe_copy(&body, A, 4);
+    if (body && (body == g_out_pose_body[0] || body == g_out_pose_body[1])) {   // the OUT pose: the death clip's events stay off
+        static int ol;
+        if (ol++ < 20) logf("coop: out pose: clip event %08x on %08x skipped (the death clip would drop the weapon)", fn, body);
+        return;
+    }
     // play 20261113_182730: the same fault on a body the host had just killed and the joiner had just
     // re-spawned (not a puppet yet) -> the bad index is not puppet-only. FUN_001804a0's slot is checked
     // for every body on both roles; on the joiner every event runs under SEH.
@@ -1559,24 +1842,36 @@ void coop_anim_replay(uint32_t hostbody, uint32_t hash, int which, int a3, int a
     g_an_replay = 0;
     g_an_stats[2]++;
 }
-// COOP_ANIM_TRY="h1,h2,..." (test, joiner): from 80 s, every 3 s play the next hash on the HOST's clone (our
-// g_p10_gdst) with its own calls held - to pick a downed pose by screenshot
+// COOP_ANIM_TRY="h1,h2,..." (test, either role): from COOP_ANIM_TRY_AT s (default 80), every COOP_ANIM_TRY_MS ms (default 3000)
+// play the next hash on the PARTNER's clone (our g_p10_gdst) with its own calls held - to pick a pose by screenshot. The
+// clip and its time are logged every 250 ms (does a clip hold its last frame or loop?).
 void coop_anim_try(void)
 {
-    static int n = -1; static uint32_t h[24]; static int cur = -1;
+    static int n = -1, at = 80, ms = 3000; static uint32_t h[24]; static int cur = -1;
     if (n < 0) {
         n = 0; char e[512] = {0};
         if (GetEnvironmentVariableA("COOP_ANIM_TRY", e, sizeof e)) for (char *t = strtok(e, ","); t && n < 24; t = strtok(nullptr, ",")) h[n++] = strtoul(t, nullptr, 16);
+        char v[16] = {0};
+        if (GetEnvironmentVariableA("COOP_ANIM_TRY_AT", v, sizeof v)) at = atoi(v);
+        if (GetEnvironmentVariableA("COOP_ANIM_TRY_MS", v, sizeof v) && atoi(v) > 0) ms = atoi(v);
     }
-    if (!n || g_cfg.coop_role != 2 || !g_coop_t0 || !g_p10_gdst) return;
-    int64_t t = (int64_t)(GetTickCount64() - g_coop_t0) - 80000;
+    if (!n || !g_cfg.coop_role || !g_coop_t0 || !g_p10_gdst) return;
+    int64_t t = (int64_t)(GetTickCount64() - g_coop_t0) - (int64_t)at * 1000;
     if (t < 0) return;
-    int k = (int)(t / 3000);
-    if (k >= n) { g_an_clone_lock = 0; return; }
-    if (k == cur) return;
-    cur = k;
+    int k = (int)(t / ms);
+    if (k >= n) { if (g_an_clone_lock) { g_an_clone_lock = 0; logf("coop: anim try: done - the clone's own calls again"); } return; }
     uint32_t blk = coop_anim_blk(g_p10_gdst);
     if (!blk) return;
+    {   static uint64_t lt;
+        uint64_t now = GetTickCount64();
+        if (k == cur && now - lt >= 250) {
+            lt = now;
+            uint32_t ch = 0; float ct = 0; coop_safe_copy(&ch, blk + 0x10, 4); coop_safe_copy(&ct, blk + 0x14, 4);
+            logf("coop: anim try #%d: +%.2f s clip %08x t %.3f", k, (t - (int64_t)k * ms) / 1000.0f, ch, ct);
+        }
+    }
+    if (k == cur) return;
+    cur = k;
     g_an_clone_lock = blk;
     g_an_replay = 1; coop_an_now(blk, h[k]); g_an_replay = 0;
     logf("coop: anim try #%d: the clone plays %08x (frame %u)", k, h[k], (uint32_t)((GetTickCount64() - g_coop_t0) * 60 / 1000));
@@ -1709,17 +2004,20 @@ void coop_self_model_step(uint32_t ctrl)
     // donor root is taken ONCE (the frame it moves), after that the game's own animation owns the root.
     static int placed = -1;   // -1 nowhere, 0 parked, 1 at the downed spot
     static uint32_t placed_body; if (placed_body != b) { placed_body = b; placed = -1; }
+    bool out = down && g_coop_bled && coop_out_pose(b, 1);   // OUT: the stealth-kill death, held (coop_out_pose)
+    if (!out) coop_out_pose_end(1);
     if (down) {
         float yr = g_downed_yaw * 0.0174532925f;
         float F[3] = {sinf(yr), 0.0f, cosf(yr)};
         if (placed != 1) coop_place_body(b, g_downed_pos[0], g_downed_pos[1], g_downed_pos[2], F);
         placed = 1;
-        *(volatile float *)(uintptr_t)(o + 0x10) = g_downed_yaw;   // body facing
-        *(volatile float *)(uintptr_t)(o + 0x18) = g_downed_yaw;   // look yaw
-        *(volatile float *)(uintptr_t)(o + 0x14) = g_downed_yaw;   // aim yaw (anim "aim_bearing" = +0x10 - +0x14 = 0)
-        *(volatile float *)(uintptr_t)(o + 0x1C) = coop_downed_pitch();   // head down (anim "aim_pitch")
-        *(volatile uint8_t *)(uintptr_t)(o + 0x40) = 1;            // crouching (the AI's copy)
-        *(volatile uint8_t *)(uintptr_t)(b + 0x3A1) = 1;           // crouching (what the anim reads)
+        float fy = g_downed_yaw + (out && g_out_face_state[1] >= 2 ? g_out_face_d[1] : 0.0f);   // OUT: the clip's facing matched
+        *(volatile float *)(uintptr_t)(o + 0x10) = fy;   // body facing
+        *(volatile float *)(uintptr_t)(o + 0x18) = fy;   // look yaw
+        *(volatile float *)(uintptr_t)(o + 0x14) = fy;   // aim yaw (anim "aim_bearing" = +0x10 - +0x14 = 0)
+        *(volatile float *)(uintptr_t)(o + 0x1C) = out ? 0.0f : coop_downed_pitch();   // head down (anim "aim_pitch")
+        *(volatile uint8_t *)(uintptr_t)(o + 0x40) = out ? 0 : 1;            // crouching (the AI's copy)
+        *(volatile uint8_t *)(uintptr_t)(b + 0x3A1) = out ? 0 : 1;           // crouching (what the anim reads)
     } else {
         if (placed != 0) coop_place_body(b, g_self_park[0], g_self_park[1], g_self_park[2], nullptr);
         placed = 0;
@@ -1727,7 +2025,7 @@ void coop_self_model_step(uint32_t ctrl)
         *(volatile uint8_t *)(uintptr_t)(b + 0x3A1) = 0;
         *(volatile float *)(uintptr_t)(o + 0x1C) = 0.0f;
     }
-    if (down) {   // the crouch clip. cr1 (host enemy anim calls with the crouch byte): 138bc553 / 7bfe8a91 are
+    if (down && !out) {   // the crouch clip. cr1 (host enemy anim calls with the crouch byte): 138bc553 / 7bfe8a91 are
         // played only on CROUCHED enemies; sm8: 138bc553 hands over to 7bfe8a91 by itself (the move into the
         // crouch, then the crouch loop). Nobody else asks this AI-less body for clips: play the loop when the
         // current clip is neither. (The pawn tick itself copies link +0x40 -> body +0x3A1 and blends the
@@ -1742,7 +2040,9 @@ void coop_self_model_step(uint32_t ctrl)
         }
     }
     {   // hold the feet every frame (no fall physics, but keep it exact) - feet only, the root stays the game's
-        const float *P = down ? g_downed_pos : g_self_park;
+        float P[3];
+        memcpy(P, down ? g_downed_pos : g_self_park, sizeof P);
+        if (out) { P[0] += g_out_pose_off[1][0]; P[2] += g_out_pose_off[1][1]; }   // the OUT pose: the hips stay over the spot
         volatile float *f = (volatile float *)(uintptr_t)(b + 0xA0), *sn = (volatile float *)(uintptr_t)(b + 0x190);
         for (int k = 0; k < 3; k++) { float d = P[k] - f[k]; f[k] += d; sn[k] += d; }
     }
@@ -2848,8 +3148,143 @@ uint32_t coop_clone_anim_block(void)
 // OFF by default (the shotgun clip is recorded: clone_sgfire.inc); COOP_ARM_SURVEY=1 = on.
 
 ArmWin g_arm[16];
+// THE OUT POSE'S ARMS (owner 20261207: "the upper body is still in aiming pose" -> "Relax the arms"): the death clip's late
+// frames lie on the back with both hands up by the face (o14: the same with our hold pose off; a real victim is a ragdoll
+// by then, sk3). After the bone pass of a posed model, each arm - shoulder 19 / 20, elbow 21 / 22, hand 23 / 24 of the 25-bone
+// rig (dump: clavicles 16 / 17, chest 11, pelvis 1) - swings as one rigid piece about its shoulder to lie along the body
+// toward the hips, a little outward; weight 0 -> 1 over the second half of the fall. Model space bone matrices (rows = axes, row 3 = position).
+// A pass the game did not redo (the arrays still hold our result) is skipped - no double turn. COOP_OUT_POSE_ARMS=0 = off.
+// turn bones list[] (rows; positions about the pivot, except the pivot bone itself) so that unit vector a points along
+// unit vector b, by w of the angle
+static void out_turn(float (*m)[16], const float a[3], const float b[3], const float pivot[3], const int *list, int n, int pivot_bone, float w)
+{
+    float ax[3] = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    float sn = sqrtf(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), cs = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (!(sn > 1e-4f)) return;
+    for (int k = 0; k < 3; k++) ax[k] /= sn;
+    float ang = atan2f(sn, cs) * w, c = cosf(ang), s1 = sinf(ang), t1 = 1.0f - c;
+    float R[3][3] = {{c + t1 * ax[0] * ax[0], t1 * ax[0] * ax[1] - s1 * ax[2], t1 * ax[0] * ax[2] + s1 * ax[1]},
+                     {t1 * ax[0] * ax[1] + s1 * ax[2], c + t1 * ax[1] * ax[1], t1 * ax[1] * ax[2] - s1 * ax[0]},
+                     {t1 * ax[0] * ax[2] - s1 * ax[1], t1 * ax[1] * ax[2] + s1 * ax[0], c + t1 * ax[2] * ax[2]}};
+    auto rot = [&](float *v) { float r[3]; for (int i = 0; i < 3; i++) r[i] = R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]; v[0] = r[0]; v[1] = r[1]; v[2] = r[2]; };
+    float p0[3] = {pivot[0], pivot[1], pivot[2]};
+    for (int i = 0; i < n; i++) {
+        int bb = list[i];
+        for (int r = 0; r < 3; r++) rot(&m[bb][4 * r]);
+        if (bb != pivot_bone) { float d[3] = {m[bb][12] - p0[0], m[bb][13] - p0[1], m[bb][14] - p0[2]}; rot(d); for (int k = 0; k < 3; k++) m[bb][12 + k] = p0[k] + d[k]; }
+    }
+}
+static void out_relax_arm(float (*m)[16], int sh, int el, int ha, float w)
+{
+    const float *S = &m[sh][12], *C = &m[11][12], *P = &m[1][12];
+    float v0[3] = {m[ha][12] - S[0], m[ha][13] - S[1], m[ha][14] - S[2]};
+    float down[3] = {P[0] - C[0], P[1] - C[1], P[2] - C[2]};
+    float dl = sqrtf(down[0] * down[0] + down[1] * down[1] + down[2] * down[2]), l0 = sqrtf(v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]);
+    if (!(dl > 1e-3f) || !(l0 > 1e-3f)) return;
+    for (int k = 0; k < 3; k++) { down[k] /= dl; v0[k] /= l0; }
+    float out[3] = {S[0] - C[0], S[1] - C[1], S[2] - C[2]};
+    float od = out[0] * down[0] + out[1] * down[1] + out[2] * down[2];
+    for (int k = 0; k < 3; k++) out[k] -= od * down[k];
+    float ol = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    float tgt[3];
+    for (int k = 0; k < 3; k++) tgt[k] = down[k] + (ol > 1e-3f ? 0.3f * out[k] / ol : 0.0f);
+    float tl = sqrtf(tgt[0] * tgt[0] + tgt[1] * tgt[1] + tgt[2] * tgt[2]);
+    for (int k = 0; k < 3; k++) tgt[k] /= tl;
+    float s0[3] = {S[0], S[1], S[2]};
+    const int whole[3] = {sh, el, ha};
+    out_turn(m, v0, tgt, s0, whole, 3, sh, w);             // the whole arm along the body
+    // then the elbow nearly straight (o15: the clip's sharp bend left the forearm pointing up from the hip): the forearm and
+    // hand turn about the elbow to continue the upper arm, 15 % of the bend kept
+    float E[3] = {m[el][12], m[el][13], m[el][14]};
+    float u[3] = {E[0] - s0[0], E[1] - s0[1], E[2] - s0[2]}, f[3] = {m[ha][12] - E[0], m[ha][13] - E[1], m[ha][14] - E[2]};
+    float ul = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (!(ul > 1e-3f) || !(fl > 1e-3f)) return;
+    for (int k = 0; k < 3; k++) { u[k] /= ul; f[k] /= fl; }
+    const int fore[2] = {el, ha};
+    out_turn(m, f, u, E, fore, 2, el, 0.85f * w);
+}
+static void coop_out_relax_arms(uint32_t blk)
+{
+    int which = blk == g_out_pose_blk[0] ? 0 : blk == g_out_pose_blk[1] ? 1 : -1;
+    if (which < 0 || !blk) return;
+    if (g_out_face_state[which] == 1) {   // the clip's first bone pass: its hips' facing vs the crouch's
+        uint32_t ch = 0, a50 = 0; coop_safe_copy(&ch, blk + 0x10, 4); coop_safe_copy(&a50, blk + 0x50, 4);
+        float y1 = bone_yaw(a50, 1);
+        if (ch == 0xBD41C9DFu && y1 < 999.0f) {
+            float d = g_out_yaw0[which] - y1;
+            while (d > 180.0f) d -= 360.0f;
+            while (d < -180.0f) d += 360.0f;
+            static int fs = -1; if (fs < 0) { char e[8] = {0}; fs = !(GetEnvironmentVariableA("COOP_OUT_POSE_FACE", e, sizeof e) && e[0] == '0'); }
+            g_out_face_d[which] = fs ? d : 0.0f;
+            g_out_face_state[which] = 2;
+            logf("coop: out pose: hips facing - crouch %.0f, the clip's first frame %.0f (model space) -> turn %.0f", g_out_yaw0[which], y1, g_out_face_d[which]);
+        }
+    }
+    static int blend_ms = -1;
+    if (blend_ms < 0) { char e[16] = {0}; blend_ms = GetEnvironmentVariableA("COOP_OUT_POSE_BLEND", e, sizeof e) ? atoi(e) : 500; if (blend_ms < 0) blend_ms = 0; }
+    float bw = 1.0f;   // the clip's share
+    if (g_out_crouch_ok[which] && blend_ms > 0) {
+        float x = (float)(GetTickCount64() - g_out_start_ms[which]) / (float)blend_ms;
+        bw = x >= 1.0f ? 1.0f : x <= 0.0f ? 0.0f : x * x * (3.0f - 2.0f * x);
+    }
+    float w = g_out_relax_w[which];
+    if (!(w > 0.0f) && !(bw < 1.0f)) return;
+    static float last[2][2][6];   // per model, per array: our last hands (23, 24) - an untouched array still holds them
+    uint32_t arr[2] = {0, 0};
+    coop_safe_copy(&arr[0], blk + 0x50, 4); coop_safe_copy(&arr[1], blk + 0x54, 4);
+    for (int a = 0; a < 2; a++) {
+        uint32_t A = arr[a];
+        if (A < 0x80000000 || A >= 0x84000000 || (a == 1 && A == arr[0])) continue;
+        float (*m)[16] = (float (*)[16])(uintptr_t)A;
+        float *L = last[which][a];
+        if (m[23][12] == L[0] && m[23][13] == L[1] && m[23][14] == L[2] && m[24][12] == L[3] && m[24][13] == L[4] && m[24][14] == L[5]) continue;
+        if (bw < 1.0f) {   // the crossfade from the kept crouch
+            // the crouch turned back (o21: with -d the crouch swung ~90 deg sideways during the fade; the model's facing and these
+            // model-space yaws turn opposite ways)
+            static float sgn = 0.0f; if (sgn == 0.0f) { char e[8] = {0}; sgn = GetEnvironmentVariableA("COOP_OUT_POSE_BACKSIGN", e, sizeof e) ? (float)atof(e) : 1.0f; }
+            float a = g_out_face_state[which] >= 3 ? sgn * g_out_face_d[which] * 0.0174532925f : 0.0f;
+            float ca = cosf(a), sa = sinf(a);
+            const float *c1 = &g_out_crouch[which][1][12];   // about the crouch's hips
+            for (int bn = 0; bn < 25; bn++) {
+                float c[16]; memcpy(c, g_out_crouch[which][bn], sizeof c);
+                for (int r = 0; r < 4; r++) {
+                    float x = c[4 * r], z = c[4 * r + 2];
+                    if (r == 3) { x -= c1[0]; z -= c1[2]; }
+                    float nx = x * ca + z * sa, nz = -x * sa + z * ca;
+                    if (r == 3) { nx += c1[0]; nz += c1[2]; }
+                    c[4 * r] = nx; c[4 * r + 2] = nz;
+                }
+                float *d = m[bn];
+                for (int k = 0; k < 16; k++) d[k] = c[k] + (d[k] - c[k]) * bw;
+                // re-orthonormalise the axes (rows 0, 1; row 2 = row 0 x row 1, keeping its sign)
+                float *r0 = d, *r1 = d + 4, *r2 = d + 8;
+                float l0 = sqrtf(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+                if (l0 > 1e-6f) for (int k = 0; k < 3; k++) r0[k] /= l0;
+                float dp = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+                for (int k = 0; k < 3; k++) r1[k] -= dp * r0[k];
+                float l1 = sqrtf(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+                if (l1 > 1e-6f) for (int k = 0; k < 3; k++) r1[k] /= l1;
+                float cx[3] = {r0[1] * r1[2] - r0[2] * r1[1], r0[2] * r1[0] - r0[0] * r1[2], r0[0] * r1[1] - r0[1] * r1[0]};
+                float sg = cx[0] * r2[0] + cx[1] * r2[1] + cx[2] * r2[2] < 0.0f ? -1.0f : 1.0f;
+                for (int k = 0; k < 3; k++) r2[k] = sg * cx[k];
+            }
+        }
+        if (w > 0.0f) {
+            out_relax_arm(m, 19, 21, 23, w);
+            out_relax_arm(m, 20, 22, 24, w);
+        }
+        L[0] = m[23][12]; L[1] = m[23][13]; L[2] = m[23][14]; L[3] = m[24][12]; L[4] = m[24][13]; L[5] = m[24][14];
+        static int rl;
+        if (rl++ < 6) logf("coop: out pose: arms relaxed on %s (array %08x, weight %.2f) - hands now %.2f / %.2f m off the model floor",
+                           which ? "our self model" : "the clone", A, w, m[23][13], m[24][13]);
+    }
+}
 extern "C" void coop_after_bonepass(void)
 {
+    {   // the OUT pose's arms (a posed model's block = ESI of this pass)
+        uint32_t esi_blk = ((const uint32_t *)_AddressOfReturnAddress())[2];
+        if (esi_blk && (esi_blk == g_out_pose_blk[0] || esi_blk == g_out_pose_blk[1])) coop_out_relax_arms(esi_blk);
+    }
     {   // the clone's bone passes, counted for the "sprint state" log line (a frozen model shows 0)
         uint32_t cb = coop_clone_anim_block();
         uint32_t esi_blk = ((const uint32_t *)_AddressOfReturnAddress())[2];   // pushad above our return address: EDI, ESI (= the block)
@@ -2877,6 +3312,7 @@ extern "C" void coop_after_bonepass(void)
     if (!(g_cfg.skin_bones == 1 && !g_cfg.bend_at_draw)) return;
     uint32_t blk = coop_clone_anim_block();
     if (!blk || !g_clone_ix || g_clone_nb <= 0) return;
+    if (g_out_pose_body[0] && g_out_pose_body[0] == g_p10_gdst) return;   // the OUT pose: the death clip alone
     g_bend_bp_calls++;
     float p = coop_bend_pitch();
     // yaw twist = aim yaw - the render root's facing (+0x110 row 2 = model +Z in world;
@@ -3060,7 +3496,7 @@ extern "C" void coop_on_skin(void)
     // SAFETY NET: bend the clone's array at draw time as well. A no-op when the bone pass
     // already bent it (same inputs); when the clone was animated through another path
     // (no bone-pass call) the pose arrives fresh here and gets the aim bend anyway.
-    if (is_clone && g_cfg.skin_bones == 1 && !g_cfg.bend_at_draw && g_clone_ix && ix == g_clone_ix) {
+    if (is_clone && g_cfg.skin_bones == 1 && !g_cfg.bend_at_draw && g_clone_ix && ix == g_clone_ix && !(g_out_pose_body[0] && g_out_pose_body[0] == g_p10_gdst)) {
         g_bend_draw_calls++;
         if (coop_bend_array(rb, ix, nb, coop_bend_pitch(), g_bend_tw)) g_bend_draw_fresh++;
     }

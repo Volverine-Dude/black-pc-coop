@@ -460,6 +460,12 @@ extern AnimEv g_an_prev[64];
 extern int g_an_prev_n;
 extern uint32_t g_an_seq, g_an_last_in;
 extern volatile uint32_t g_an_clone_lock;
+// THE OUT POSE (coop_partner.cpp): [0] the partner's clone, [1] our self model while it plays / holds the stealth-kill death
+extern volatile uint32_t g_out_pose_body[2], g_out_pose_blk[2];
+bool coop_out_pose(uint32_t body, int which);
+void coop_out_pose_end(int which);
+void coop_out_pose_forget(void);
+extern volatile uint64_t g_out_pose_block_until;   // no new out pose before this (a restart just happened)   // a new level: the pose state dropped, no writes to the old bodies
 extern volatile uint32_t g_an_donor_lock;
 extern uint32_t g_an_stats[6];
 extern uint32_t g_an_evfault;
@@ -768,6 +774,7 @@ void coop_switch_anim_start(int from, int to);
 void coop_clone_weapon(uint32_t body, int want);
 void coop_clone_team(uint32_t body, uint32_t pobj);
 void coop_track_max_hp(uint32_t po);
+void coop_sync_flush(const char *why);   // coop_level.cpp: prop / piece sync queues + maps emptied (restart)
 void coop_respawn_at(const float *feet, float yaw, bool refill = true, float back = 0.8f);
 void coop_main_obj_poll(uint32_t pobj);
 int coop_prop_parts(uint32_t o, float out[][3], int maxn);
@@ -998,6 +1005,7 @@ void coop_thunk_pj_replay();
 void coop_partner_rocket_replay_sound(void);
 void install_projectile_sync(void);
 void install_sat_guard(void);   // the game's shape test with no direction (coop_combat.cpp)
+void install_bp_guard(void);    // a physics proxy with no shape skipped (coop_combat.cpp)
 void coop_thunk_tt0();
 void coop_thunk_tt1();
 void install_throw_trace(void);

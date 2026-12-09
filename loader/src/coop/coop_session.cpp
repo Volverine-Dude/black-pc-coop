@@ -354,6 +354,9 @@ void coop_restart_reset(void)
     if (S >= 0x80000000 && S < 0x84000000 && coop_safe_copy(&cur, S + 0x21070, 4) && cur >= 0x80000000 && cur < 0x84000000)
         *(volatile uint32_t *)(uintptr_t)(cur + 0xC) &= ~1u;
     logf("coop: restart: downed / mission failed state cleared");
+    coop_sync_flush("restart");
+    coop_out_pose_end(0); coop_out_pose_end(1);
+    g_out_pose_block_until = GetTickCount64() + 3000;   // the partner's last "out" packets are still on the way   // the OUT poses end now, while their bodies still live (the clip lock let go)
     // rs4 (owner two-PC play 20261122: "the host restarted the game from the pause menu only to be stuck in the loading
     // screen"): RestartLevel leaves the pause menu without the game's unpause request, so the menu-only pause's input
     // block stayed on - and the gun hold kept the restart's gun load waiting for ever. A restart ends the pause.
@@ -708,6 +711,7 @@ void coop_session_end(int reason)
     // left - nobody is downed once the session is over
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
     if (coop_in_mission()) g_coop_teardown = 1;   // a level is being quit (pause QUIT, the partner left): no AI update until the next load
+    coop_sync_flush("session end / quit");   // owner 20261207: "does the prop-sync also flush when you quit the game ... finished a level"
     {   // rs5: a quit from the pause menu leaves it without the unpause request too - drop the menu-only pause's input block
         uint32_t I = *(volatile uint32_t *)(uintptr_t)0x002D45E8;
         if (I >= 0x80000000 && I < 0x84000000) *(volatile uint8_t *)(uintptr_t)(I + 0xAEC) = 0;
@@ -763,6 +767,7 @@ void coop_return_to_lobby(int partner)
          failed ? "mission failed screen" : "pause menu");
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
     g_coop_teardown = 1;   // no AI update / weapon re-arm while the level is torn down (as the session-end quit)
+    coop_sync_flush("RETURN TO LOBBY");
     {   // rs5: leaving from the pause menu skips the unpause request - drop the menu-only pause's input block
         uint32_t I = *(volatile uint32_t *)(uintptr_t)0x002D45E8;
         if (I >= 0x80000000 && I < 0x84000000) *(volatile uint8_t *)(uintptr_t)(I + 0xAEC) = 0;
@@ -809,6 +814,7 @@ void coop_quit_step()
     if (!reason) return;
     logf("coop: session: %s while in a level - quitting it (QuitLevel)", reason == 1 ? "the partner left" : "no partner state for 20 s");
     g_coop_teardown = 1;   // quit crashes 0x1A7F5E (#6, cpprobe): no AI update / weapon re-arm while the level is torn down
+    coop_sync_flush("the partner left - quitting the level");
     typedef void(__cdecl * Handler)(const char *);
     ((Handler)(uintptr_t)xbe_va(0x00124850))("");
     coop_session_end(reason);
@@ -850,6 +856,7 @@ void coop_exit_apply(const char *why)
     if (mode < 0x80000000 || mode >= 0x84000000) { logf("coop: level exit: no mode object - not ended (%s)", why); return; }
     *(volatile uint32_t *)(uintptr_t)(mode + 0xC) |= 2;   // what FUN_001F45B0 does
     logf("coop: level exit: THE LEVEL ENDS (%s) - mode %08x", why, mode);
+    coop_sync_flush("the level ends (shared exit)");
     coop_menu_after_mission(g_cfg.coop_role);   // results + autosave, then back to the lobby
 }
 void coop_exit_send(uint32_t magic, int left)

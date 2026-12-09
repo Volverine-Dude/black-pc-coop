@@ -1212,6 +1212,8 @@ bool begin_draw(DrawCtx &ctx)
         g_ppl_sm3_want = ppl && ppl_sm3_on() && vs_host_shader_sm3(pvs); // the ps_3_0 light pass needs its vs_3_0 partner
         ppl_probe(pvs);
         ppl_sun_sample(pvs);
+    } else if (g_cfg.coop_role && coop_partner_tag_alpha() > 0.0f) {   // LIGHTING off: the PARTNER tag needs the camera
+        ppl_capture_camera(vs_is_fvf(h) ? nullptr : vs_from_handle(h));
     }
     IDirect3DPixelShader9 *hps = ps ? ps_host_shader() : nullptr;
     set_ps(d, hps);

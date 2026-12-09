@@ -1572,6 +1572,8 @@ void coop_clone_state_reset(void)
     g_own_brains_n = 0;   // a new level: our own spawn pops new brains
     g_p10_done = 0; g_p10_gdst = 0; g_p10_tries = 0;
     g_coop_self_body = 0; g_self_link = 0; g_self_link_src = 0;
+    coop_out_pose_forget();   // the OUT pose: a new level (the clip lock let go; no writes to the old bodies)
+    coop_sync_flush("a new level / restart");
     g_aim_link = 0; g_aim_link_src = 0; g_aim_shared_checked = 0; g_aim_shared_with = 0;
     memset(g_freed_src, 0, sizeof g_freed_src);
     g_coop_clone_on = 0;
@@ -3011,6 +3013,33 @@ static uint32_t g_ph_by_idx, g_ph_by_idx_far;   // joiner: host pieces found by 
 struct PieceSeen { uint32_t addr; float pos[3]; uint64_t ms; };
 static PieceSeen g_ph_seen[512]; static int g_ph_seen_n, g_ph_seen_w;
 static uint32_t g_ph_seen_wld;
+// THE SYNC FLUSH AT A RESTART (two-PC play 20261207: the joiner crashed at 0x7c409 - the physics broadphase met an object with
+// no shape - 37 s after a pause-menu RESTART, when mission 1's scripted blast broke the start barrel; owner: "maybe the
+// prop-sync lines don't get flushed after a restart"). A restart of the same level keeps the world object, so nothing here
+// was reset: the queued prop / piece hits of the old run (the host's out queues, the joiner's in queues - piece hits wait
+// up to 1.5 s for their piece), the joiner's host->ours piece map (cleared only when the world object changes), its miss
+// list and its "dropped here" list all carried over onto the reset level. coop_sync_flush (coop_restart_reset, both roles -
+// the pause menu's RESTART, the failed screen's RESTART and its CONTINUE from the checkpoint (owner: "it should also flush
+// when continuing a game that loads a checkpoint") - and every level prepare) empties all of them; for 1.5 s after it the joiner drops late prop / piece packets of the old
+// run (they were in flight across the reset). Also when a level is left (owner: "does the prop-sync also flush when you
+// quit the game and also when you finished a level"): the session end / pause QUIT, RETURN TO LOBBY, the partner leaving
+// mid-level and the shared level exit flush too, and while a level is torn down (g_coop_teardown) the joiner drops the
+// host's prop / piece hits instead of replaying them. COOP_SYNC_FLUSH=0 = off.
+static volatile uint32_t g_ph_gen;              // bumped by the flush: coop_pk_step's own maps follow it
+static volatile uint64_t g_sync_quiet_until;    // joiner: prop / piece packets before this are the old run's
+static uint32_t g_sync_quiet_drops;
+void coop_sync_flush(const char *why)
+{
+    static int on = -1; if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_SYNC_FLUSH", e, sizeof e) && e[0] == '0'); }
+    if (!on || !g_cfg.coop_role) return;
+    int a = g_ph_out_n, b = g_ph_in_n, c = g_pr_out_n, d = g_pr_in_n, e2 = g_ph_seen_n;
+    g_ph_out_n = 0; g_ph_in_n = 0; g_ph_in_n_pub = 0; g_pr_out_n = 0; g_pr_in_n = 0;
+    g_ph_seen_n = 0; g_ph_seen_w = 0;
+    g_ph_gen++;
+    g_sync_quiet_until = GetTickCount64() + 1500;
+    logf("coop: sync flush (%s): piece hits out %d / in %d, prop hits out %d / in %d, %d dropped-here pieces, the piece map - cleared; old-run packets ignored 1.5 s",
+         why, a, b, c, d, e2);
+}
 // PIECE IDENTITY BY INDEX (owner 20261203 on -155: "the joiner triggered an explosion that should destroy a fence, it doesn't
 // destroy the fence for the joiner"). Joiner log 456.4 s (host ~524 s): the host's hits on six fence pieces (-28..-30, 6.2,
 // 109) were all skipped - "no piece near it here" - the joiner's own copies of that fence stood 2.6 - 4.2 m away (-32.1 7.3
@@ -3207,15 +3236,21 @@ void coop_pk_step(void)
         if (pk.n) sendto(g_coop_sock, (const char *)&pk, 12 + pk.n * (int)sizeof(PropMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
         g_ph_out_n = keep;
     }
+    if (g_cfg.coop_role == 2 && g_ph_in_n && g_coop_teardown) {   // the level is being torn down: no replays onto freed pieces
+        static int td; if (td++ < 10) logf("coop: piece host: %d host hit(s) dropped - the level is being left", g_ph_in_n);
+        g_ph_in_n = 0;
+    }
     if (g_cfg.coop_role == 2 && g_ph_in_n) {
         uint64_t now = GetTickCount64();
         int keep = 0, searches = 0;
         static struct { uint32_t host, ours; } hit_map[128]; static int hit_w;
         static struct { uint32_t host; uint64_t until; } miss[64]; static int miss_w;
         static uint64_t next_try[128];
-        static uint32_t map_wld;
+        static uint32_t map_wld, map_gen;
         uint32_t wld0 = *(volatile uint32_t *)(uintptr_t)0x2D45D4;
-        if (wld0 != map_wld) { map_wld = wld0; memset(hit_map, 0, sizeof hit_map); memset(miss, 0, sizeof miss); }
+        if (wld0 != map_wld || map_gen != g_ph_gen) {   // a new world, or a restart of the same one (coop_sync_flush)
+            map_wld = wld0; map_gen = g_ph_gen; memset(hit_map, 0, sizeof hit_map); memset(miss, 0, sizeof miss); memset(next_try, 0, sizeof next_try);
+        }
         for (int i = 0; i < g_ph_in_n; i++) {
             PropMsg m = g_ph_in[i];
             uint32_t found = coop_pk_by_index(m.pidx);   // a level piece: the same index of the same part (see coop_pk_index_of)
@@ -3300,6 +3335,7 @@ void coop_pk_recv(const uint8_t *raw, int len)
     uint32_t n = *(const uint32_t *)(raw + 8);
     if (n > 16 || len < (int)(12 + n * sizeof(PropMsg))) return;
     uint64_t now = GetTickCount64();
+    if (now < g_sync_quiet_until) { if (g_sync_quiet_drops++ < 20) logf("coop: sync flush: %u piece hit(s) of the old run dropped (in flight across the restart)", n); return; }
     for (uint32_t i = 0; i < n && g_ph_in_n < 128; i++) { g_ph_in[g_ph_in_n] = ((const PropMsg *)(raw + 12))[i]; g_ph_in_ms[g_ph_in_n] = now; g_ph_in_n++; }
 }
 volatile uint32_t g_pc_resume, g_pc_att, g_pc_new, g_pc_ecx, g_pc_hits;
@@ -3520,6 +3556,10 @@ void coop_prop_step(void)
         sendto(g_coop_sock, (const char *)&pk, 12 + pk.n * (int)sizeof(PropMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
         g_pr_out_n = 0;
     }
+    if (g_cfg.coop_role == 2 && g_pr_in_n && g_coop_teardown) {   // the level is being torn down: no replays onto freed props
+        static int td; if (td++ < 10) logf("coop: prop sync: %d host hit(s) dropped - the level is being left", g_pr_in_n);
+        g_pr_in_n = 0;
+    }
     if (g_cfg.coop_role == 2 && g_pr_in_n) {
         for (int i = 0; i < g_pr_in_n; i++) {
             PropMsg m = g_pr_in[i];
@@ -3587,6 +3627,7 @@ void coop_prop_recv(const uint8_t *raw, int len)
     if (g_pr_on != 1 || g_cfg.coop_role != 2 || len < 12) return;
     uint32_t n = *(const uint32_t *)(raw + 8);
     if (n > 16 || len < (int)(12 + n * sizeof(PropMsg))) return;
+    if (GetTickCount64() < g_sync_quiet_until) { if (g_sync_quiet_drops++ < 20) logf("coop: sync flush: %u prop hit(s) of the old run dropped (in flight across the restart)", n); return; }
     for (uint32_t i = 0; i < n && g_pr_in_n < 32; i++) g_pr_in[g_pr_in_n++] = ((const PropMsg *)(raw + 12))[i];
 }
 // NO-PAUSE (owner: "going to the pause menu no longer pauses the game for all players"). np2 trace: the in-level

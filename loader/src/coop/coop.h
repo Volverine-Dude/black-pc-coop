@@ -38,6 +38,12 @@ extern uint64_t g_coop_host_ms;              // tick count of the last received 
 // Generic world-to-screen projection through the guest camera; plus the pilot clone's
 // dot state (set by coop_level_post when --coop-clone lands a clone).
 bool coop_project_point(const float world[3], float out[2]);
+// THE PARTNER TAG (owner 20261207: "use the objectives button to show the other player with an icon on top of his head
+// that says Partner; while we hold the button it always shows, released it fades out after 3 seconds"): input/xinput.cpp
+// passes the Show objectives action each pad poll, d3d/device.cpp draws the tag over the partner clone's head.
+void coop_partner_tag_input(bool held);
+float coop_partner_tag_alpha();                 // 0 = hidden, 1 = full
+bool coop_partner_tag_point(float out[3]);      // the partner clone's head (world); false = no clone / stale partner
 extern volatile float g_coop_clone_pos[3];
 // COOP_GUN_MARK=1 diagnostics: world points of the clone's hand, measured muzzle, wanted aim
 // point, chest (x,y,z each) - drawn as boxes by D3DDevice_Swap_after_compose

@@ -314,6 +314,29 @@ void capture_projection()
 }
 
 
+} // namespace
+// The co-op PARTNER tag (d3d/device.cpp): with LIGHTING off nothing else keeps the frame's camera, so d3d/draw.cpp
+// passes the level's draws here while the tag shows. The rows are the level geometry's own model -> clip rows: exact.
+void ppl_capture_camera(const VertexShader *vs)
+{
+    if (ppl_world_vs(vs)) capture_projection();
+}
+bool ppl_world_to_picture(const float X[3], float out[2])
+{
+    // up to 30 frames old: capture_projection keeps the last camera that long while it is unsure of a new one (no level
+    // draw near last frame's eye); a stricter age dropped 1 frame in 5 in tag_t10 - a flickering tag
+    if (!g_vp_ok || g_frame_count.load() - g_vp_frame > 30) return false;
+    auto dot = [&](const float *r) { return r[0] * X[0] + r[1] * X[1] + r[2] * X[2] + r[3]; };
+    float w = dot(g_vp_rows[2]);
+    if (!(w > 0.3f)) return false;   // behind the camera (or right at it)
+    float x = dot(g_vp_rows[0]) / w, y = dot(g_vp_rows[1]) / w;
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    out[0] = 0.5f + 0.5f * x;
+    out[1] = 0.5f - 0.5f * y;
+    return true;
+}
+
+namespace {
 bool world_to_view(const float X[3], float v[3])
 {
     if (!g_vp_ok || g_frame_count.load() - g_vp_frame > 2) return false;

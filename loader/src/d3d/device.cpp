@@ -1783,6 +1783,53 @@ static void coop_lobby_banners(const RECT &pic)
     coop_font_draw(band, fonts, lists, 1);
 }
 
+// THE PARTNER TAG (coop.h): "PARTNER" with an arrow down to the partner clone's head, seen through walls, while the Show
+// objectives action is held and 3 s after (then a 0.5 s fade). Owner 20261207: no black plate, white text (a soft drop
+// shadow keeps it readable on bright walls).
+static void coop_partner_tag(const RECT &pic, float a)
+{
+    float head[3] = {0, 0, 0}, f[2] = {-9, -9};
+    bool pt = coop_partner_tag_point(head), pr = pt && ppl_world_to_picture(head, f);
+    bool on = pr && !(f[0] < -0.02f || f[0] > 1.02f || f[1] < 0.0f || f[1] > 1.1f);   // on the picture
+    {   // a summary every 2 s while the tag is up: frames drawn / dropped and why (a dropped frame = a flicker)
+        static uint32_t n[4]; static ULONGLONG t0; static int sl;
+        n[!pt ? 1 : !pr ? 2 : !on ? 3 : 0]++;
+        ULONGLONG now = GetTickCount64();
+        if (!t0) t0 = now;
+        if (now - t0 >= 2000) {
+            if (sl++ < 60) logf("coop: partner tag: last 2 s - drawn %u, no partner %u, no camera / behind %u, off the picture %u", n[0], n[1], n[2], n[3]);
+            n[0] = n[1] = n[2] = n[3] = 0; t0 = now;
+        }
+    }
+    {   static uint32_t nl;
+        if (!on && (nl++ % 600) == 0 && nl < 6000)
+            logf("coop: partner tag: not drawn - %s (head %.1f %.1f %.1f, picture %.2f %.2f)", !pt ? "no partner clone / stale partner" :
+                 !pr ? "no camera rows or behind the camera" : "off the picture", head[0], head[1], head[2], f[0], f[1]); }   // sampled
+    if (!on) return;
+    if (!coop_font_load(g_font_small, L"Small.bin")) return;
+    int pw = pic.right - pic.left, ph = pic.bottom - pic.top;
+    float s = ph / 480.0f * 1.05f;
+    const char *t = "PARTNER";
+    float w = coop_font_width(g_font_small, t, s), cap = 11.0f * s;
+    float cx = pic.left + f[0] * pw, tip = pic.top + f[1] * ph;
+    float ah = 6.0f * s, aw = 5.0f * s;                        // the arrow, its tip on the head point
+    float b = tip - ah, tp = b - cap - 4.0f * s;               // the text above it
+    float sh = 1.5f * s;
+    D3DCOLOR shc = (D3DCOLOR)(a * 0x90) << 24, ac = ((D3DCOLOR)(a * 0xF0) << 24) | 0xFFFFFF;
+    std::vector<CoopFontV> band = {{cx - aw + sh, b + sh, 0, 1, shc, 0, 0}, {cx + aw + sh, b + sh, 0, 1, shc, 0, 0}, {cx + sh, tip + sh, 0, 1, shc, 0, 0},
+                                   {cx - aw, b, 0, 1, ac, 0, 0}, {cx + aw, b, 0, 1, ac, 0, 0}, {cx, tip, 0, 1, ac, 0, 0}};
+    std::vector<CoopFontV> txt;
+    float x = cx - w / 2, y = tp;
+    coop_font_quads(txt, g_font_small, t, x + sh, y + sh, s, (D3DCOLOR)(a * 0xB0) << 24);
+    coop_font_quads(txt, g_font_small, t, x, y, s, ((D3DCOLOR)(a * 0xFF) << 24) | 0xFFFFFF);
+    const CoopFont *fonts[1] = {&g_font_small};
+    const std::vector<CoopFontV> *lists[1] = {&txt};
+    coop_font_draw(band, fonts, lists, 1);
+    static uint32_t tl;
+    if ((tl++ % 120) == 0 && tl < 1200)
+        logf("coop: partner tag: drawn at %.3f %.3f of the picture (head %.1f %.1f %.1f, alpha %.2f)", f[0], f[1], head[0], head[1], head[2], a);
+}
+
 void D3DDevice_Swap_after_compose()
 {
     // Route B: draw the marker (the streamed host / guest role) and the pilot clone's
@@ -1818,13 +1865,15 @@ void D3DDevice_Swap_after_compose()
     bool rv_fresh = g_coop_host_ms && nowm - g_coop_host_ms <= 400;
     int rv_bar = g_coop_downed ? (rv_fresh && !g_coop_bled ? (int)g_coop_peer_revive : 0) : g_coop_revive_prog;
     if (g_coop_mission_failed) rv_bar = 0;
-    if (!marker_on && !clone_on && !downed_hud && !g_gunmark_on && !g_cfg.role_label && !hm_on && !notes_on && !rv_bar) return;
+    float tag_a = coop_in_mission() && !g_coop_mission_failed && !g_coop_teardown && !coop_game_paused() ? coop_partner_tag_alpha() : 0.0f;
+    if (!marker_on && !clone_on && !downed_hud && !g_gunmark_on && !g_cfg.role_label && !hm_on && !notes_on && !rv_bar && !(tag_a > 0.0f)) return;
     RECT frame, pic;
     host3d::frame_layout(&frame, &pic);
     int pw = pic.right - pic.left, ph = pic.bottom - pic.top;
     if (pw < 8 || ph < 8) return;
     if (g_cfg.role_label && host3d::dev()) coop_role_label(pic);
     if ((g_coop_lobby_banner[0][0] || g_coop_lobby_banner[1][0] || g_coop_lobby_banner[2][0]) && host3d::dev()) coop_lobby_banners(pic);   // the co-op lobby
+    if (tag_a > 0.0f && host3d::dev()) coop_partner_tag(pic, tag_a);   // under the banners and notes
     if (hm_on && host3d::dev()) coop_hitmarker(pic);
     if (rv_bar && host3d::dev()) coop_revive_bar(pic, rv_bar / 1000.0f, g_coop_downed ? "BEING REVIVED" : "REVIVING");
     // the shared cinematic skip (fe/coop_menu.cpp): drawn over the briefing video

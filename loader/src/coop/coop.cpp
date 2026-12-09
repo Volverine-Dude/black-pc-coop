@@ -266,6 +266,7 @@ XdMsg g_xd_in[8]; int g_xd_in_n;
 uint32_t g_xd_stats[3];   // queued (host) / received / applied (joiner)
 void coop_xd_apply(uint32_t pobj);
 void coop_xd_test(void);
+void coop_stealth_test(void);
 void coop_ai_recv(const uint8_t *p, int len);
 
 PupArm g_pup_arm[16]; int g_pup_narm;   // joiner: each puppet's last good weapon (enemy sync fills, weapon guard reads)
@@ -879,6 +880,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             }
             coop_shot_catchup(g_p10_gdst);   // hit sync: fire the remote rays the clone missed
             coop_xd_test();                  // --xd-test (host)
+            coop_stealth_test();             // COOP_STEALTH_KILL_AT (host test)
             coop_aggro_log();                // host: who each enemy is targeting
             {   uint32_t me0 = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
                 coop_retire_step(me0 >= 0x80000000 && me0 < 0x84000000 ? me0 : 0); }
@@ -1694,6 +1696,37 @@ bool coop_marker_screen(float out[2])
     return coop_project_point((const float *)g_coop_host_pos, out);
 }
 
+// THE PARTNER TAG (coop.h). Held: full; released: 3 s more at full, then a 0.5 s fade.
+static volatile int g_tag_held;
+static volatile uint64_t g_tag_release_ms;
+void coop_partner_tag_input(bool held)
+{
+    if (held == (g_tag_held != 0)) return;
+    g_tag_held = held ? 1 : 0;
+    if (!held) g_tag_release_ms = GetTickCount64();
+    static int tl;
+    if (tl++ < 40) logf("coop: partner tag: %s", held ? "shown (Show objectives held)" : "released - fades out in 3 s");
+}
+float coop_partner_tag_alpha()
+{
+    if (!g_cfg.coop_role) return 0.0f;
+    if (g_tag_held) return 1.0f;
+    if (!g_tag_release_ms) return 0.0f;
+    uint64_t dt = GetTickCount64() - g_tag_release_ms;
+    if (dt < 3000) return 1.0f;
+    if (dt < 3500) return 1.0f - (float)(dt - 3000) / 500.0f;
+    return 0.0f;
+}
+bool coop_partner_tag_point(float out[3])
+{
+    uint32_t c = g_p10_gdst;   // the partner clone
+    if (!g_cfg.coop_role || c < 0x80000000 || c >= 0x84000000) return false;
+    if (!g_coop_host_ms || GetTickCount64() - g_coop_host_ms > 2000) return false;   // no partner packets: no tag
+    const volatile float *feet = (const volatile float *)(uintptr_t)(c + 0xA0);
+    out[0] = feet[0]; out[1] = feet[1] + 2.05f; out[2] = feet[2];   // a little above the head of a standing soldier
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+
 // Generic: project a world point through the guest's own camera (fractions of the picture
 // rect); false when behind the camera or outside it.
 bool coop_project_point(const float wpos[3], float out[2])
@@ -1828,7 +1861,7 @@ void install_coop_features()
     if (g_cfg.skin_hook) install_skin_hook();   // --skin-hook: arm-aim skeleton work
     if (g_cfg.coop_clone) install_pellet_hook();   // hit sync: per-pellet ray hook
     if (g_cfg.coop_clone) install_damage_hook();   // clone shield + relay: bullets on the clone are skipped (and relayed on the host)
-    if (g_cfg.coop_clone) { install_weapon_guard(); install_null_guard(); install_target_guard(); install_dying_guard(); install_coop_rules(); install_react_scale(); install_body_guard(); install_puppet_brain(); install_lookup_guard(); install_trigger_sync(); install_spawn_gate(); install_retire_guard(); install_death_guard(); install_pick_guard(); coop_jp_install(); install_anim_sync(); install_projectile_sync(); install_sat_guard(); install_ammo_guard(); install_agent_list_guard(); install_reg_once(); install_throw_trace(); install_objective_sync(); install_prop_sync(); install_piece_sync(); install_pickup_sync(); install_drop_sync(); if (g_cfg.coop_role) { install_no_pause(); install_restart_rule(); } install_clone_shield(); install_explosion_log(); }  // null-weapon guard; clone shield: explosions/stealth damage on the clone is skipped
+    if (g_cfg.coop_clone) { install_weapon_guard(); install_null_guard(); install_target_guard(); install_dying_guard(); install_coop_rules(); install_react_scale(); install_body_guard(); install_puppet_brain(); install_lookup_guard(); install_trigger_sync(); install_spawn_gate(); install_retire_guard(); install_death_guard(); install_pick_guard(); coop_jp_install(); install_anim_sync(); install_projectile_sync(); install_sat_guard(); install_bp_guard(); install_ammo_guard(); install_agent_list_guard(); install_reg_once(); install_throw_trace(); install_objective_sync(); install_prop_sync(); install_piece_sync(); install_pickup_sync(); install_drop_sync(); if (g_cfg.coop_role) { install_no_pause(); install_restart_rule(); } install_clone_shield(); install_explosion_log(); }  // null-weapon guard; clone shield: explosions/stealth damage on the clone is skipped
     install_sight_trace();   // COOP_SIGHT_TRACE=1: every awareness record + its caller chain
     { extern void install_sound_zone_fix(void); install_sound_zone_fix(); }   // the enemy-weapon sound zone holds the merged bank (any mode)
     if (g_cfg.as_log) install_as_log();   // HUD clip discovery

@@ -1821,6 +1821,61 @@ extern "C" uint32_t __cdecl coop_sat_axes(uint32_t out, uint32_t a, uint32_t b)
     o[0] = 0.0f; o[1] = 1.0f; o[2] = 0.0f; o[3] = 0.0f;
     return out + 16;
 }
+// BROADPHASE GUARD (logged backstop; two-PC play 20261207, joiner AV 0x7c409 37 s after a pause-menu RESTART when the scripted
+// barrel blast went off: FUN_0007c390 = the physics broadphase's per-object bounds update (thiscall ECX = the broadphase,
+// args proxy, index; from FUN_0007c920's dirty-bit loop) read the proxy's shape [proxy+0x58] = 0 -> movaps [0+0x20]). The
+// cause addressed is the stale prop / piece sync across the restart (coop_sync_flush); should a proxy without a shape still
+// come here, it is logged and dropped the way the function drops an object with no bounds (its bit at +0x90 cleared,
+// return 0). Entry hook, 55 8B EC 83 E4 F0 re-executed. COOP_BP_GUARD=0 = off.
+volatile uint32_t g_bp_resume, g_bp_hits;
+extern "C" void __cdecl coop_bp_null(uint32_t bp, uint32_t proxy, uint32_t idx)
+{
+    g_bp_hits++;
+    uint32_t w = 0;
+    if (coop_safe_copy(&w, bp + 0x90, 4) && w >= 0x80000000 && w < 0x84000000)
+        *(volatile uint32_t *)(uintptr_t)(w + (idx >> 5) * 4) &= ~(1u << (idx & 31));
+    if (g_bp_hits <= 20) logf("coop: broadphase guard: proxy %08x (index %u) has no shape (+0x58 = 0) - dropped from the update, no crash (%u so far)", proxy, idx, g_bp_hits);
+}
+__declspec(naked) void coop_thunk_bp_update()
+{
+    __asm {
+        mov eax, dword ptr [esp + 4]
+        test eax, eax
+        jz shape_ok
+        cmp dword ptr [eax + 0x58], 0
+        je no_shape
+    shape_ok:
+        push ebp
+        mov ebp, esp
+        and esp, 0xFFFFFFF0
+        jmp dword ptr [g_bp_resume]
+    no_shape:
+        pushad
+        push dword ptr [esp + 0x28]
+        push eax
+        push ecx
+        call coop_bp_null
+        add esp, 12
+        popad
+        xor eax, eax
+        ret 8
+    }
+}
+void install_bp_guard(void)
+{
+    char e[8] = {0};
+    if (GetEnvironmentVariableA("COOP_BP_GUARD", e, sizeof e) && e[0] == '0') { logf("coop: broadphase guard OFF (COOP_BP_GUARD=0)"); return; }
+    uint32_t site = xbe_va(0x0007C390);
+    auto *code = (uint8_t *)(uintptr_t)site;
+    static const uint8_t kExpect[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0};
+    if (memcmp(code, kExpect, 6) != 0) { logf("coop: broadphase guard: 0007c390 bytes mismatch - not installed"); return; }
+    g_bp_resume = site + 6;
+    code[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)coop_thunk_bp_update - (site + 5));
+    memcpy(code + 1, &rel, 4);
+    code[5] = 0x90;
+    logf("coop: broadphase guard installed at FUN_0007c390 (a physics proxy with no shape is logged and skipped)");
+}
 void install_sat_guard(void)
 {
     char e[8] = {0};
@@ -2266,6 +2321,81 @@ void coop_xd_test(void)
          stage == 0 ? 0x2C : 0x48, g_c7_fn);
     coop_thunk_call7();
     stage++;
+}
+// COOP_STEALTH_KILL_AT=<sec> (host test, owner 20261207: "when you melee an enemy unseen, it has a death animation" - the
+// source for an OUT player's pose): at that time the nearest live enemy is killed from BEHIND through its own +0x48
+// (FUN_001dfa90: a hit along the victim's look = the instakill branch -> FUN_00205c60, the death with styles 3 / 4 offered),
+// attacker = our player. Then for 6 s every change of its link +0x324, life, the death controller's chosen style (+0x554,
+// candidates +0x558 x [+0x57C]) and its animation clip (anim block +0x10) is logged.
+extern "C" void coop_stealth_test(void)   // C linkage: declared in coop.cpp's extern "C" block
+{
+    static int at = -2; static uint32_t victim; static uint64_t t_kill; static uint32_t brought; static uint64_t t_bring;
+    if (at == -2) { char e[16] = {0}; at = GetEnvironmentVariableA("COOP_STEALTH_KILL_AT", e, sizeof e) ? atoi(e) : -1; }
+    if (at < 0 || g_cfg.coop_role != 1 || !g_coop_t0) return;
+    uint64_t now = GetTickCount64();
+    if (!victim) {
+        if (now - g_coop_t0 < (uint64_t)at * 1000) return;
+        uint32_t me = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+        if (me < 0x80000000 || me >= 0x84000000) return;
+        const volatile float *o = (const volatile float *)(uintptr_t)(me + 0xA0);
+        uint32_t mgr = *(volatile uint32_t *)(uintptr_t)0x2D1980;
+        uint32_t arr = (mgr >= 0x80000000 && mgr < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(mgr + 0x79BC) : 0;
+        uint32_t best = 0; float bd = 1e30f;
+        for (int i = 0; arr >= 0x80000000 && arr < 0x84000000 && i < 16; i++) {
+            uint32_t b = *(volatile uint32_t *)(uintptr_t)(arr + 4 * i);
+            if (b < 0x80000000 || b >= 0x84000000 || b == me || b == g_p10_gdst || b == g_coop_self_body) continue;
+            if (*(volatile uint32_t *)(uintptr_t)b != 0x0028C1E8 || *(volatile uint32_t *)(uintptr_t)(b + 0x39C) == 0) continue;
+            if (*(volatile uint32_t *)(uintptr_t)(b + 0x384) != 0) continue;
+            float hp = *(volatile float *)(uintptr_t)(b + 0x2F0);
+            if (!(hp > 0.0f) || hp > 1e30f) continue;
+            const volatile float *f = (const volatile float *)(uintptr_t)(b + 0xA0);
+            float dx = f[0] - o[0], dz = f[2] - o[2], dd = dx * dx + dz * dz;
+            if (dd < bd) { bd = dd; best = b; }
+        }
+        if (!best) { static int nl; if (nl++ < 3) logf("coop: stealth test: no live enemy in the pawn list yet"); return; }
+        {   // COOP_STEALTH_KILL_BRING=1: first move it 4 m in front of us, facing away (the death in the host's view), kill 1 s later
+            static int bring = -1; if (bring < 0) { char e[8] = {0}; bring = GetEnvironmentVariableA("COOP_STEALTH_KILL_BRING", e, sizeof e) && e[0] == '1'; }
+            if (bring && !brought) {
+                const volatile float *mf = (const volatile float *)(uintptr_t)(me + 0x90);
+                float fx = mf[0], fz = mf[2], fl = sqrtf(fx * fx + fz * fz);
+                if (fl > 0.1f) { fx /= fl; fz /= fl; }
+                volatile float *ft = (volatile float *)(uintptr_t)(best + 0xA0), *sn = (volatile float *)(uintptr_t)(best + 0x190);
+                float to[3] = {o[0] + 4.0f * fx, o[1], o[2] + 4.0f * fz};
+                for (int k = 0; k < 3; k++) { float d = to[k] - ft[k]; ft[k] += d; sn[k] += d; }
+                brought = best; t_bring = now;
+                logf("coop: stealth test: enemy %08x brought to %.1f %.1f %.1f (4 m in front of us)", best, to[0], to[1], to[2]);
+                return;
+            }
+            if (bring && (best != brought || now - t_bring < 1000)) return;
+        }
+        alignas(16) static float hv[4] = {0, 0, 0, 1}, dir[4] = {0, 0, 1, 0};   // 16-aligned: the game loads them with movaps (sk1 crashed at 0x1dfaaf)
+        const volatile float *f = (const volatile float *)(uintptr_t)(best + 0xA0), *F = (const volatile float *)(uintptr_t)(best + 0xF0);
+        hv[0] = f[0]; hv[1] = f[1] + 1.2f; hv[2] = f[2];
+        dir[0] = F[0]; dir[1] = F[1]; dir[2] = F[2];   // along its own look: from behind
+        float d = 100.0f;
+        uint32_t vt = *(volatile uint32_t *)(uintptr_t)best;
+        g_c7_this = best;
+        for (int k = 0; k < 7; k++) g_c7_a[k] = 0;
+        g_c7_fn = *(volatile uint32_t *)(uintptr_t)(vt + 0x48);
+        g_c7_a[0] = (uint32_t)(uintptr_t)hv; g_c7_a[1] = (uint32_t)(uintptr_t)dir; memcpy((void *)&g_c7_a[2], &d, 4); g_c7_a[3] = me;
+        logf("coop: stealth test: killing enemy %08x from behind (%.1f m away, hp %.1f, class +394 %u) via vt+0x48 (%08x)", best, sqrtf(bd),
+             *(volatile float *)(uintptr_t)(best + 0x2F0), *(volatile uint32_t *)(uintptr_t)(best + 0x394), g_c7_fn);
+        coop_thunk_call7();
+        victim = best; t_kill = now;
+    }
+    if (now - t_kill > 6000) return;
+    uint32_t link = 0, life = 0, st = 0xFFFFFFFF, n = 0, cand[8] = {}, clip = 0; float hp = 0, ct = 0;
+    coop_safe_copy(&link, victim + 0x324, 4); coop_safe_copy(&life, victim + 0x384, 4); coop_safe_copy(&hp, victim + 0x2F0, 4);
+    if (link >= 0x80000000 && link < 0x84000000) {
+        coop_safe_copy(&st, link + 0x554, 4); coop_safe_copy(&n, link + 0x57C, 4); if (n > 8) n = 8; coop_safe_copy(cand, link + 0x558, 32);
+    }
+    uint32_t blk = coop_anim_blk(victim);
+    if (blk) { coop_safe_copy(&clip, blk + 0x10, 4); coop_safe_copy(&ct, blk + 0x14, 4); }
+    static uint32_t l_link, l_life, l_st, l_clip; static int lines;
+    if ((link != l_link || life != l_life || st != l_st || clip != l_clip) && lines++ < 80)
+        logf("coop: stealth test: +%.2f s victim %08x link %08x life %u hp %.1f | death style %d of [%u: %u %u %u %u %u %u] | clip %08x t %.2f",
+             (now - t_kill) / 1000.0f, victim, link, life, hp, (int)st, n, cand[0], cand[1], cand[2], cand[3], cand[4], cand[5], clip, ct);
+    l_link = link; l_life = life; l_st = st; l_clip = clip;
 }
 void install_damage_hook(void)
 {
