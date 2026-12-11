@@ -10,14 +10,14 @@ This is a fork of [black-pc](https://github.com/Spark198rus/black-pc) by **Spark
 
 - **All 8 missions can be finished in two-PC co-op**: every mission has been played through start to finish.
 - Latest release: [**BLACK co-op releases**](../../releases/latest) (the zip holds `port\black.exe`, `port\blackrt.dll`, README-COOP.txt and the license).
-- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC).
+- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4 has no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
 - Both players must run the same release.
 
 What co-op does:
 
 - Shared world: enemies, triggers, objectives, pickups, props and explosions are kept in sync, with the host deciding.
 - The level streams its parts for both players; whoever falls behind is pulled to the partner, the one in front is never pulled back.
-- Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
+- Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out (shown in a death pose) until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
 - Host lobby options:
   - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
   - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them. Soldiers keep at least 0.6 m apart, so a copy never stands on top of its original.
@@ -31,12 +31,14 @@ What co-op does:
 - Squadmates are synced: the host's squad drives the joiner's, so they stand, move and fight the same on both screens and follow the host.
 - Fences and other breakables break for both players. Fog and light changes stay with the player who walks into them.
 - Shared level exit with a 20-second countdown, then results and back to the lobby together.
-- Co-op sprint, a hit marker, and shared cinematic skips (they skip for both players whatever each player's own SKIP ANY MOVIE setting).
+- Hot joining: the host can start a mission alone, and plays on alone when the partner leaves. While the host is alone, the host's pause menu shows the room code, and another player can join the running mission with it: they load at the host's latest checkpoint, watch the host until the host reaches a checkpoint or completes an objective, then join next to the host. What the host broke or completed in the meantime is replayed for them first.
+- PARTNER tag: hold Show objectives (pad BACK, keyboard Space) to see a label with an arrow over the partner's head, through walls.
+- Co-op sprint, a hit marker, and shared cinematic skips (they skip for both players whatever each player's own SKIP ANY MOVIE setting, with a Linux host too).
 - The pause key only opens the menu: the game keeps running for both players, nothing is paused. Your character stands still while your menu is open.
 - RETURN TO LOBBY (the host's pause menu and mission failed screen): both players leave the mission and go back to the lobby together.
 - Leaving the lobby after a mission and joining again works without restarting the game.
 - Faster frames: a geometry cache and lighter per-frame drawing work (LIGHTING ULTRA at 1440p: 8.6 -> 6.6 ms a frame on our test PC; an older quad-core PC now holds full speed).
-- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows cast by characters and props. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
+- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows that characters and props cast from the lights, the sun and lamps. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
 - **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
 
 ## Setup and playing
@@ -45,7 +47,7 @@ What co-op does:
 2. Allow `black.exe` on **private** networks when Windows Firewall asks (UDP ports 44100, 44000 and 44001).
 3. **Host:** title menu > CO-OP > HOST GAME > LAN. The lobby shows a 6-character code.
 4. **Joiner:** title menu > CO-OP > JOIN GAME > LAN, type the code, CONNECT, set READY to YES.
-5. **Host:** set DIFFICULTY, ENEMY MULTIPLIERS, SPRINT, SPECIAL WEAPONS and REVIVE COST in the lobby, then START MISSION and pick the mission and difficulty. The joiner follows automatically.
+5. **Host:** set DIFFICULTY, ENEMY MULTIPLIERS, SPRINT, SPECIAL WEAPONS and REVIVE COST in the lobby, then START MISSION and pick the mission and difficulty. The joiner follows automatically. With nobody in the lobby, START MISSION starts the mission alone, and a player can hot join it later with the code from the host's pause menu.
 
 README-COOP.txt in the zip has the details (the revive, the lobby options, the level exit, sprint, the hit marker, LIGHTING).
 
