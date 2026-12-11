@@ -471,7 +471,8 @@ extern "C" void coop_log_pawn_def(void)
         if (k >= 0) {
             g_spawn_ctx[k].count++;
             if (g_spawn_pend_n >= 32) { memmove(g_spawn_pend, g_spawn_pend + 1, 31 * sizeof g_spawn_pend[0]); g_spawn_pend_n = 31; }
-            g_spawn_pend[g_spawn_pend_n].ctx = ctx; g_spawn_pend[g_spawn_pend_n].ord = g_spawn_ctx[k].count; g_spawn_pend_n++;
+            g_spawn_pend[g_spawn_pend_n].ctx = ctx; g_spawn_pend[g_spawn_pend_n].ord = g_spawn_ctx[k].count;
+            g_spawn_pend[g_spawn_pend_n].ms = GetTickCount64(); g_spawn_pend_n++;
         }
     }
     if (def < 0x10000 || def >= 0x84000000) return;

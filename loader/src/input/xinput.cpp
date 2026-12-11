@@ -303,7 +303,7 @@ int mouse_look(bool live, int *raw_wheel)
     float k = 0.022f * g_cfg.mouse_sens; // degrees per count
     // The game's yaw rate is positive to the left and its pitch rate positive downwards (mouse dy > 0 = towards
     // the user = look down).
-    if (!g_coop_downed && !coop_game_paused()) // downed spectator: no look control; co-op pause menu open: the world runs, no look
+    if (!g_coop_downed && !g_hot_spect && !coop_game_paused()) // downed / hot join spectator: no look control; co-op pause menu open: the world runs, no look
         mouselook_set_frame(-dx * k, (g_cfg.mouse_invert ? -dy : dy) * k);
     return wheel;
 }
@@ -363,7 +363,7 @@ void read_pad(uint32_t port, XGamepad &g)
     // wipe below then took every menu key too. The pause menu (and the mission failed screen) keep the pad; while
     // downed in play START still goes through, so a downed player can open the pause menu (quit, settings).
     static bool pd_logged;
-    if (g_coop_downed && !g_coop_mission_failed && !coop_game_paused()) {
+    if ((g_coop_downed || g_hot_spect) && !g_coop_mission_failed && !coop_game_paused()) {   // + the hot join spectator
         uint16_t start = g.wButtons & 0x10;
         memset(&g, 0, sizeof g);
         g.wButtons = start;

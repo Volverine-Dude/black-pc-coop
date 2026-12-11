@@ -207,6 +207,58 @@ void coop_pup_release(uint32_t body, const char *why)
         return;
     }
 }
+// PUPPETS BACK BEFORE A TEARDOWN (pt183, two-PC play 20261208 on -183, joiner AV 0x1a6c11 in mission 3: the AI ran a brain
+// whose action pointed into the level before). Every enemy puppet carries OUR private class link (+0x324) while it lives;
+// the level prepare forgot them (coop_enid_reset, g_pl_n = 0) without putting the real class back, so the game tore the
+// old level down - a restart or a level change - through our copies, and live puppet bodies stayed in the AI manager's
+// active pawn list with no pool entry (+0x344 = 0, "brain guard ... no +0x344 component" every frame; st3: 801e75a0
+// 0.5 s after a pause RESTART). When a later spawn took such a body, the AI ran its stale brain. The real classes go back
+// on every puppet first: at a restart, the shared level exit, a quit / RETURN TO LOBBY / the session end, and as a backstop
+// at the next level prepare. COOP_PUP_RELEASE_ALL=0 = off.
+// st4: the release alone was not enough - in the same frame, before the game's restart took effect, the enemy sync made the
+// puppets again (new private links). From the release until the next level prepare nobody is made a puppet (g_pup_hold).
+volatile int g_pup_hold;
+void coop_pup_release_all(const char *why)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PUP_RELEASE_ALL", e, sizeof e) && e[0] == '0'); }
+    if (!on) return;
+    g_pup_hold = 1;
+    {   // fl2 (two missions back to back): the SELF MODEL's and the CLONE's private links stayed too - both copies then ran
+        // the self model's class (801452c0) every frame on a body with no pool entry for the whole next mission
+        struct { uint32_t body, link, src; const char *who; } own[2] = {{g_coop_self_body, g_self_link, g_self_link_src, "the self model"},
+                                                                       {g_p10_gdst, g_aim_link, g_aim_link_src, "the clone"}};
+        for (auto &o : own) {
+            uint32_t cur = 0;
+            if (o.body < 0x80000000 || o.body >= 0x84000000 || !o.link || o.src < 0x80000000 || o.src >= 0x84000000) continue;
+            if (!coop_safe_copy(&cur, o.body + 0x324, 4) || cur != o.link) continue;
+            *(volatile uint32_t *)(uintptr_t)(o.body + 0x324) = o.src;
+            // fl3: the joiner's self model (the kill shots' shooter) still had its class ATTACHED in the next mission ("brain
+            // guard ... 801452c0" every frame) - the game's own detach (agent vt+8 FUN_001cc980, ECX = the agent: what a body
+            // that lets its brain go calls) lets the class agent go now
+            uint32_t avt = 0, dfn = 0; uint8_t att = 0;
+            if (coop_safe_copy(&avt, o.src, 4) && avt == 0x0028BEF0 && coop_safe_copy(&dfn, avt + 8, 4) && dfn == 0x001CC980 &&
+                coop_safe_copy(&att, o.src + 0x88, 1) && att) {
+                extern volatile uint32_t g_fs2_agent, g_fs2_fn; void coop_thunk_agent_detach();
+                g_fs2_agent = o.src; g_fs2_fn = dfn; coop_thunk_agent_detach();
+            }
+            logf("coop: enemy sync: %s - %s %08x gets its real class %08x back (private link %08x; agent attached %u -> %u)", why, o.who, o.body, o.src, o.link,
+                 att, *(volatile uint8_t *)(uintptr_t)(o.src + 0x88));
+        }
+    }
+    if (!g_pl_n) return;
+    int n = 0, total = g_pl_n;
+    for (int i = 0; i < g_pl_n; i++) {
+        uint32_t b = g_pl[i].body;
+        if (b < 0x80000000 || b >= 0x84000000) continue;
+        uint32_t cur = 0;
+        if (!coop_safe_copy(&cur, b + 0x324, 4)) continue;
+        if (cur == g_pl[i].link && g_pl[i].orig >= 0x80000000 && g_pl[i].orig < 0x84000000) { *(volatile uint32_t *)(uintptr_t)(b + 0x324) = g_pl[i].orig; n++; }
+    }
+    g_pl_n = 0;
+    g_pup_hold = 1;
+    logf("coop: enemy sync: %s - the real class link put back on %d of %d puppet(s) before the level goes; no new puppets until the next level prepare", why, n, total);
+}
 bool coop_enid_is_killing(uint32_t body)
 {
     for (int i = 0; i < g_enid_n; i++) if (g_enid[i].live && g_enid[i].body == body && g_enid[i].killing) return true;
@@ -225,6 +277,8 @@ void coop_enid_mark_killing(uint32_t body)
 }
 void coop_enid_reset(void)
 {
+    coop_pup_release_all("level prepare (backstop)");
+    g_pup_hold = 0;   // the new level's enemies may be made puppets
     g_enid_n = 0; g_spawn_ctx_n = 0; g_spawn_pend_n = 0; g_hmap_n = 0; g_hmap_w = 0; g_class_objs_n = 0; g_pl_n = 0; memset(g_pl_all, 0, sizeof g_pl_all); g_pl_all_w = 0; memset(g_idhost, 0, sizeof g_idhost); g_idhost_w = 0; g_coop_mission_failed = 0;
     g_sp_led_n = 0; g_sp_host_led_n = 0; g_sp_idx_part = -9;   // the spawn-count ledger: a reload recycles the object addresses
     memset(g_dead_ids, 0, sizeof g_dead_ids); g_dead_w = 0;
@@ -267,6 +321,7 @@ uint32_t g_xd_stats[3];   // queued (host) / received / applied (joiner)
 void coop_xd_apply(uint32_t pobj);
 void coop_xd_test(void);
 void coop_stealth_test(void);
+void coop_kill_test(void);   // coop_combat.cpp: COOP_KILL_TEST (host test)
 void coop_ai_recv(const uint8_t *p, int len);
 
 PupArm g_pup_arm[16]; int g_pup_narm;   // joiner: each puppet's last good weapon (enemy sync fills, weapon guard reads)
@@ -538,6 +593,8 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             if (buf.magic == 0x464D4C43 && r >= 4) { coop_mf_apply(); continue; }   // "CLMF" mission failed (both downed)
             if (buf.magic == 0x524C4C43 && r >= 8) { coop_load_recv(*(const uint32_t *)(buf.raw + 4)); continue; }
             if (buf.magic == 0x54514C43) { coop_quit_recv(); continue; }   // "CLQT" the partner left the session
+            if (buf.magic == 0x53484C43) { coop_hot_spect_recv(); continue; }   // "CLHS" the hot joiner spectates
+            if (buf.magic == 0x47484C43 && r >= 20) { coop_hot_go_recv(buf.raw, r); continue; }   // "CLHG" the host: join now
             if (buf.magic == 0x50434C43 && r >= 20) { coop_cp_recv(buf.raw, r); continue; }   // "CLCP" the partner's level-part section
             if (buf.magic == 0x41504C43 && r >= 16) {   // "CLPA" the partner's world part + its CURRENT AREA id
                 int32_t pp; memcpy(&pp, buf.raw + 4, 4);
@@ -709,7 +766,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             g_downed_pos_ok = 1;
         }
     }
-    if (g_coop_downed && g_coop_host_pawn_ok && g_coop_host_ms != 0 &&
+    if ((g_coop_downed || g_hot_spect) && g_coop_host_pawn_ok && g_coop_host_ms != 0 &&   // + the hot join spectator
         GetTickCount64() - g_coop_host_ms <= 400) {
         uint32_t mo = *(volatile uint32_t *)(uintptr_t)(ctrl + 0x8C);
         if (mo >= 0x80000000 && mo < 0x84000000 && !coop_watch_enemy_cam(ctrl, mo)) {
@@ -759,7 +816,9 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
     // facing where the remote body faces). No synthetic eye offsets anymore.
     // Milestone 2 (packet v4): the adopted factory body stands at the REMOTE
     // player's feet. (v3 memcpy'd a non-body block into +0x70 - removed.)
-    if (g_p10_done && g_p10_gdst >= 0x80100000 && g_p10_gdst < 0x84000000 &&
+    bool spect = coop_peer_spectating();
+    if (g_partner_gone || spect) coop_partner_park();   // playing on alone / the hot joiner spectates: its clone stays out of the level
+    if (g_p10_done && g_p10_gdst >= 0x80100000 && g_p10_gdst < 0x84000000 && !g_partner_gone && !spect &&
         g_coop_listens != INVALID_SOCKET && g_coop_host_ms != 0 &&
         GetTickCount64() - g_coop_host_ms <= 400 && g_coop_host_pawn_ok &&
         g_coop_host_pawnmat[3] == 1.0f) {
@@ -797,6 +856,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
                 }
             }
         }
+        coop_partner_driven();
         uint32_t donor = coop_place_body(g_p10_gdst, px, ry, pz, nullptr);
         {   // smoothness probe: the clone's per-frame step while the partner moves (mean, frames standing, the largest step)
             static float lx, lz; static int have; static double sum, sum2; static uint32_t nf, nzero; static float mx; static uint64_t t0;
@@ -1722,6 +1782,7 @@ bool coop_partner_tag_point(float out[3])
     uint32_t c = g_p10_gdst;   // the partner clone
     if (!g_cfg.coop_role || c < 0x80000000 || c >= 0x84000000) return false;
     if (!g_coop_host_ms || GetTickCount64() - g_coop_host_ms > 2000) return false;   // no partner packets: no tag
+    if (coop_peer_spectating() || g_hot_spect) return false;   // a hot join spectator (or we are one): nobody to point at
     const volatile float *feet = (const volatile float *)(uintptr_t)(c + 0xA0);
     out[0] = feet[0]; out[1] = feet[1] + 2.05f; out[2] = feet[2];   // a little above the head of a standing soldier
     return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
@@ -1943,6 +2004,10 @@ void coop_activate(int role, uint32_t peer_ip)
     // the lobby"): the joiner's LEAVE LOBBY sent CLQT; the host (session still on, in its lobby) kept "the partner left"
     // set, and 4 s into the next mission its play tick acted on it (QuitLevel, session ended). A mission start clears it.
     if (g_quit_in) logf("coop: activate: an old 'the partner left' (from the lobby) is cleared - the partner is back");
+    if (g_partner_gone) logf("coop: activate: playing alone ends - a partner is here again");
+    g_partner_gone = 0;
+    if (g_hot_spect) logf("coop: activate: a new mission - hot join spectating ends");
+    g_hot_spect = 0;
     g_quit_in = 0;
     if (g_cfg.coop_role && g_coop_sock != INVALID_SOCKET) { logf("coop: activate: already active (role %d)", g_cfg.coop_role); return; }
     g_session_over = false; g_quit_in = 0; g_coop_end_msg[0] = 0;
@@ -1969,11 +2034,36 @@ void coop_activate(int role, uint32_t peer_ip)
     install_coop_features();
     install_loop_tail();
     install_formation_guard();   // missions 4 / 5: an AI formation with nothing to follow (level survey 20261114)
+    install_form_trace();        // formation leave mirror (private brain copies) + COOP_FORM_TRACE=1
     install_think_skip();        // our own bodies' brains do not think (owner 20261114)
     install_loc_probe();         // the game's real checkpoint popup (playtest 20261114 #7)
     install_sprint();            // co-op sprint (owner 20261115)
     logf("coop: ACTIVATED from the CO-OP lobby as %s - peer %s, send :%s, listen :%d (%s)", role == 1 ? "HOST" : "JOINER", ip,
          role == 1 ? "44000" : "44001", g_cfg.coop_listen_port, g_coop_sock != INVALID_SOCKET && g_coop_listens != INVALID_SOCKET ? "sockets up" : "SOCKET FAILED");
+}
+
+// HOT JOIN (owner 20261208, step 2): HOST - a joiner took our checkpoint (fe/coop_menu.cpp hot_host_poll) and loads the
+// mission: it becomes our partner. Our packets go to its address from now on, and the per-partner state starts again as
+// at a mission start (coop_activate): the loading numbers (its load was its own: the next one is #1 for both), the position
+// snapshots, the event sequence filters. We play alone until its first state packet (coop_quit_step -> coop_partner_back).
+void coop_hot_accept(uint32_t ip)
+{
+    if (g_cfg.coop_role != 1 || g_coop_sock == INVALID_SOCKET) return;
+    in_addr ia; ia.s_addr = ip;
+    char txt[32] = {0};
+    inet_ntop(AF_INET, &ia, txt, sizeof txt);
+    g_coop_target.sin_addr.s_addr = ip;
+    g_load_base = g_load_seq; g_peer_load_seq = 0; g_load_sent_seq = 0;
+    g_load_wait_since = 0; g_load_send_ms = 0; g_load_go_ms = 0;
+    g_snap_w = 0;
+    g_an_last_in = 0; g_ob_last_in = 0; g_pj_last_in = 0;
+    g_coop_peer_skip = 0; g_coop_peer_intro = 0; g_quit_in = 0;
+    g_coop_host_ms = 0; g_peer_alive_ms = 0;
+    g_cp_peer_part = -1;   // the old partner's world part (the hot catch-up waits for the new one's)
+    extern uint64_t g_hot_wait_ms;
+    g_hot_wait_ms = GetTickCount64();
+    logf("coop: HOT JOIN: %s is our new partner (packets to %s:%u) - it loads the mission; we play on alone until it is in",
+         txt, txt, ntohs(g_coop_target.sin_port));
 }
 
 // Install everything. Called once from main after the other input patches.
@@ -2074,6 +2164,7 @@ void install_coop_module()
 
     install_loop_tail();
     install_formation_guard();   // missions 4 / 5: an AI formation with nothing to follow (level survey 20261114)
+    install_form_trace();        // formation leave mirror (private brain copies) + COOP_FORM_TRACE=1
     install_think_skip();        // our own bodies' brains do not think (owner 20261114)
     install_loc_probe();         // the game's real checkpoint popup (playtest 20261114 #7)
     install_sprint();            // co-op sprint (owner 20261115)

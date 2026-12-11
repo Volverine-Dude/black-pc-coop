@@ -382,6 +382,34 @@ bool coop_spawner_live(uint32_t o)   // the spawner's spawn record is set up her
     return coop_safe_copy(&rec, o + 0x18, 4) && rec >= 0x80000000 && rec < 0x84000000 && coop_safe_copy(&ro, rec + 4, 4) &&
            ro >= 0x80000000 && ro < 0x84000000;
 }
+// DIED UNNAMED (hot join kill test hr2, burst fix2 / fix3, 20261208): a soldier killed in the frame it was made (kill
+// test #3 on an ENEMY MULTIPLIERS copy made that frame, "id 00000000") never got an id - a dead body leaves the pawn slots
+// at once, so the naming (coop_enid_update) never saw it - and the host never named its death: the joiner's copy of it (made
+// by the spawn count sync) lived on for good. HOST: when the spawn tracker first sees a spawner's new body DEAD already, it
+// is named here from its spawn point and spawn order (its pending entry, as the naming would) and its id goes on the dead
+// list (CLEN) - the joiner kills its own. (A first try took any pending entry left 2 s as a death: it hit live soldiers and
+// an immortal ally.) COOP_UNNAMED_DEAD=0 = off.
+void coop_enid_born_dead(uint32_t b)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_UNNAMED_DEAD", e, sizeof e) && e[0] == '0'); }
+    if (!on || g_cfg.coop_role != 1 || coop_enid_of(b)) return;
+    uint32_t vt = 0, life = 0, cx = 0; float hp = 1.0f;
+    if (!coop_safe_copy(&vt, b, 4) || vt != 0x0028C1E8 || !coop_safe_copy(&hp, b + 0x2F0, 4) || !coop_safe_copy(&life, b + 0x384, 4)) return;
+    if (hp > 0.0f && life <= 1) return;   // alive: the naming takes it
+    if (!coop_safe_copy(&cx, b + 0x31C, 4) || cx < 0x80000000 || cx >= 0x84000000) return;
+    uint32_t ord = 0;
+    for (int i = 0; i < g_spawn_pend_n; i++)
+        if (g_spawn_pend[i].ctx == cx) {
+            ord = g_spawn_pend[i].ord;
+            memmove(g_spawn_pend + i, g_spawn_pend + i + 1, (g_spawn_pend_n - i - 1) * sizeof g_spawn_pend[0]); g_spawn_pend_n--;
+            break;
+        }
+    if (!ord) return;   // no spawn of its own seen: not ours to name
+    uint32_t id = cx * 2654435761u + ord * 0x10001u + 1u;
+    g_dead_ids[g_dead_w++ & 63] = id;
+    static int ul; if (ul++ < 40) logf("coop: enemy id: %08x (spawn point %08x #%u) died in the frame it was made - id %08x goes on the dead list", b, cx, ord, id);
+}
 // coop_spawn_track: spawner o made body b (both roles; only the host plans copies)
 void coop_copy_on_spawn(uint32_t o, uint32_t b)
 {
@@ -547,6 +575,7 @@ void coop_spawn_track(void)   // both roles: count each spawner's spawns (+0x24 
             static int cl;
             if (cl++ < 150) logf("coop: spawn sync: %s spawner #%d %08x spawned %08x (count %u)", g_cfg.coop_role == 1 ? "HOST" : "JOINER", i, o, b, g_sp_cnt[i]);
             coop_copy_on_spawn(o, b);   // the enemy copies (co-op difficulty)
+            coop_enid_born_dead(b);     // killed in the frame it was made: its death must reach the joiner
         }
         if (b && b == g_sp_last[i] && !g_sp_gone[i]) {
             float hp = 1.0f; uint32_t life = 0;
@@ -798,6 +827,50 @@ bool is_ally_npc(uint32_t b, uint32_t pobj)
     return coop_safe_copy(&hp, b + 0x2F0, 4) && hp > 0.0f;
 }
 bool is_synced_npc(uint32_t b, uint32_t pobj) { return is_enemy(b, pobj) || is_ally_npc(b, pobj); }
+// COOP_ENEMY_DUMP=<s> (diagnostic, owner 20261208: "test the catch-up journal - does it put the enemies at the right place
+// with the right state"): every <s> seconds each copy logs every soldier in the game's pawn slots - the shared enemy id,
+// feet, health, life state, enemy / ally - with the PC's tick count (both copies on one PC line up by it).
+// PAWN LIST DUMP (diagnostic, pt183 crash): the AI manager's active pawn list (*0x2D1980 + 0x79B4 capacity, +0x79B8 count,
+// +0x79BC entries) with each body's pool entry (+0x344), health, life state, link and brain
+void coop_pawn_list_dump(const char *why)
+{
+    uint32_t mgr = *(volatile uint32_t *)(uintptr_t)0x2D1980;
+    if (mgr < 0x80000000 || mgr >= 0x84000000) { logf("coop: pawn list (%s): no AI manager", why); return; }
+    uint32_t cap = 0, cnt = 0, arr = 0;
+    coop_safe_copy(&cap, mgr + 0x79B4, 4); coop_safe_copy(&cnt, mgr + 0x79B8, 4); coop_safe_copy(&arr, mgr + 0x79BC, 4);
+    char b[1400]; int bp = 0; b[0] = 0;
+    for (uint32_t i = 0; i < cap && i < 32 && bp < 1300 && arr >= 0x80000000 && arr < 0x84000000; i++) {
+        uint32_t o = 0; coop_safe_copy(&o, arr + 4 * i, 4);
+        if (!o) continue;
+        uint32_t pe = 0, life = 9, link = 0, br = 0; float hp = 0;
+        coop_safe_copy(&pe, o + 0x344, 4); coop_safe_copy(&life, o + 0x384, 4); coop_safe_copy(&hp, o + 0x2F0, 4); coop_safe_copy(&link, o + 0x324, 4);
+        if (link >= 0x80000000 && link < 0x84000000) coop_safe_copy(&br, link + 0x8C, 4);
+        bp += snprintf(b + bp, sizeof b - bp, " [%u] %08x pool %08x hp %.0f L%u link %08x", i, o, pe, hp > 1e6f ? -1.0f : hp, life, link);
+    }
+    logf("coop: pawn list (%s): capacity %u count %u array %08x:%s", why, cap, cnt, arr, b);
+}
+void coop_enemy_dump(void)
+{
+    static int every = -1; static uint64_t last;
+    if (every < 0) { char e[16] = {0}; every = GetEnvironmentVariableA("COOP_ENEMY_DUMP", e, sizeof e) ? atoi(e) : 0; }
+    if (every <= 0 || !g_cfg.coop_role) return;
+    uint64_t now = GetTickCount64();
+    if (now - last < (uint64_t)every * 1000) return;
+    last = now;
+    uint32_t pobj = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+    uint32_t s[16]; uint32_t ns = enemy_slots(s);
+    char b[1400]; int bp = 0; int alive = 0, dead = 0;
+    for (uint32_t i = 0; i < ns && bp < 1300; i++) {
+        uint32_t o = s[i], vt = 0, life = 9; float hp = 0, f[3] = {0, 0, 0};
+        if (o == g_p10_gdst || o == pobj || o == g_coop_self_body) continue;
+        if (!coop_safe_copy(&vt, o, 4) || vt != 0x0028C1E8) continue;
+        coop_safe_copy(&hp, o + 0x2F0, 4); coop_safe_copy(&life, o + 0x384, 4); coop_safe_copy(f, o + 0xA0, 12);
+        bool en_ = is_enemy(o, pobj);
+        if (hp > 0.0f && life <= 1) alive++; else dead++;
+        bp += snprintf(b + bp, sizeof b - bp, " [%s %08x %.1f %.1f %.1f hp %.0f L%u]", en_ ? "E" : "A", coop_enid_of(o), f[0], f[1], f[2], hp, life);
+    }
+    logf("coop: enemy dump @%llu: %d alive, %d down / dead (our part %d):%s", (unsigned long long)now, alive, dead, coop_world_part(), b);
+}
 // JOINER PERCEPTION (day 9): the AI notices a shooter through the GUNSHOT BROADCAST in
 // the weapon fire code FUN_001dbd50 (0x1dbe06), done only for a PLAYER-kind owner
 // (+0xC4 == 2):  ECX = *0x2D1988 (AI registry; roster of 16 agents at +0x2B8C),
@@ -897,7 +970,7 @@ void coop_downed_lifestate(void)
             set = 0;
         }
     };
-    flag(me, g_cfg.coop_downed && g_coop_downed != 0, me_set, "our player");
+    flag(me, (g_cfg.coop_downed && g_coop_downed != 0) || g_hot_spect, me_set, "our player");   // + the hot join spectator
     bool peer = g_cfg.coop_downed && g_cfg.coop_role == 1 && g_coop_peer_downed && g_coop_host_ms &&
                 GetTickCount64() - g_coop_host_ms <= 1000;
     uint32_t c = (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) ? g_p10_gdst : 0;
@@ -2223,6 +2296,7 @@ void coop_enemy_tick(uint32_t pobj)
         }
         if (!u) { u = &pup[npup++]; memset(u, 0, sizeof *u); u->body = r.body; }
         uint32_t cur = *(volatile uint32_t *)(uintptr_t)(r.body + 0x324);
+        if (g_pup_hold && cur != u->link) continue;   // the level is going: no new private links (coop_pup_release_all)
         if (cur != u->link) {          // first time, or the body was re-spawned with a new class link
             if (cur < 0x80000000 || cur >= 0x84000000) {
                 // tg3: the body already carries one of OUR private links (from an earlier enemy in this
@@ -2637,10 +2711,32 @@ extern "C" void coop_puppet_brain_check(void)
             if (bad(f)) { why = "a +0x1EF0 link that is not an object"; badv = f; }
             else if (f && coop_safe_copy(&ft, f + 0x10, 4) && bad(ft)) { why = "a +0x1EF0 target that is not an object"; badv = ft; }
         }
+        // two-PC play 20261210 on -189 (joiner AV 0x1955a1, mission 1, 2 s after the host killed three enemies at once and their
+        // slots were reused by new spawns): the brain's formation leader ([brain+0x1EF0]+0x10) was a body with a weapon (+0x29C)
+        // but NO brain link (+0x324 = 0) - FUN_001954e0 then reads [[leader+0x324]+0x41]. Cause NOT found yet (a killed leader
+        // the formation still names?): a logged BACKSTOP with the leader's state, to name the body next time.
+        {
+            uint32_t lw = 0, ll = 0;
+            if (!why && ft && !bad(ft) && coop_safe_copy(&lw, ft + 0x29C, 4) && lw && coop_safe_copy(&ll, ft + 0x324, 4) && !ll) {
+                uint32_t lvt = 0, life = 0, lidx = 0; coop_safe_copy(&lvt, ft, 4); coop_safe_copy(&life, ft + 0x384, 4); coop_safe_copy(&lidx, ft + 0x39C, 4);
+                why = "a formation leader (+0x1EF0 -> +0x10) with no brain link (+0x324 = 0)"; badv = ft;
+                static uint32_t nl2;
+                if (nl2++ < 20) logf("coop: brain guard: formation %08x of body %08x names leader %08x: vt %08x life %u roster idx %u weapon %08x (the leader's kill / spawn lines above tell which enemy it was)", f, body, ft, lvt, life, lidx, lw);
+            }
+        }
+        // pt183 (two-PC play 20261208 on -183, joiner AV 0x1a6c11, mission 3, 65 s in, right after its spawn #12): the action
+        // component at brain +0xE40 (FUN_001a6bd0, esi) read [[brain+0xE44]+0x28] = c956c5c8 - not an object - and then +0x28
+        // of it. That brain (8013b360) had been skipped ~18,000 times before on a body with no +0x344 component. Cause NOT found
+        // yet: a logged BACKSTOP - the step is skipped while that chain does not lead to objects (the values are logged).
+        uint32_t ac = 0, ad = 0;
+        if (!why && coop_safe_copy(&ac, br + 0xE44, 4) && ac) {
+            if (bad(ac)) { why = "an action (+0xE44) that is not an object"; badv = ac; }
+            else if (coop_safe_copy(&ad, ac + 0x28, 4) && bad(ad)) { why = "an action def (+0xE44 -> +0x28) that is not an object"; badv = ad; }
+        }
         if (why) {
             g_pb_skip = 1;
             static uint32_t nl;
-            if (nl++ < 20) logf("coop: brain guard: body %08x (brain %08x) has %s (%08x) - its AI step is skipped this frame", body, br, why, badv);
+            if (nl++ < 20) logf("coop: brain guard: body %08x (brain %08x, action %08x) has %s (%08x) - its AI step is skipped this frame", body, br, ac, why, badv);
             return;
         }
     }

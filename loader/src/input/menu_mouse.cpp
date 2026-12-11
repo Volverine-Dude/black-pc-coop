@@ -218,10 +218,15 @@ int poll(bool in_menus, bool left, bool right, int key_input)
     if (have) have = to_stage(px, py, &sx, &sy);
     fe_int_set("FEPCMouseX", have ? (int)lroundf(sx * 4) : -100000);
     fe_int_set("FEPCMouseY", have ? (int)lroundf(sy * 4) : -100000);
-    bool moved = have && (fabsf(px - g_last_x) > 0.002f || fabsf(py - g_last_y) > 0.002f);
+    // pt3 (20261209, the co-op test runs): the FIRST reading counted as a move (from 0, 0) - a window that opened under a
+    // resting cursor had its menu focus pulled to the row under it (the joiner's title menu went to OPTIONS / QUIT instead
+    // of CO-OP, four runs in a row). The first reading only takes the position; a move is a change after that.
+    static bool seen;
+    bool moved = have && seen && (fabsf(px - g_last_x) > 0.002f || fabsf(py - g_last_y) > 0.002f);
     if (have) {
         g_last_x = px;
         g_last_y = py;
+        seen = true;
     }
     // the ring offset from the focus to the row under the cursor, on whichever page reports
     const Report *rep = g_own.fresh() ? &g_own : g_game.fresh() ? &g_game : nullptr;

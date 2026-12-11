@@ -25,7 +25,7 @@ struct EnemyRec { uint32_t body; float hp; float feet[3]; float byaw, lyaw, lpit
 struct EnId { uint32_t body, ctx, id; uint8_t live, killing, part, built; uint64_t ms; };
 struct CtxWpn { uint32_t ctx, dw[14], afp[4]; };
 struct g_spawn_ctx_t { uint32_t ctx, count; };
-struct g_spawn_pend_t { uint32_t ctx, ord; };
+struct g_spawn_pend_t { uint32_t ctx, ord; uint64_t ms; };   // ms: when spawned (an entry never named = died unnamed)
 struct g_hmap_t { uint32_t host, local, id, seq; };   // id / seq: the enemy and the enemy packet that last named this host body
 struct g_idhost_t { uint32_t id, host; };
 struct g_sp_led_t { uint32_t obj; uint32_t part; uint32_t cnt; };
@@ -71,7 +71,7 @@ struct AiUpd { uint32_t body; uint32_t n; uint32_t idx[0x7F8]; uint32_t val[0x7F
 struct g_ex_recent_t { uint32_t kind; float c[3]; uint64_t ms; uint8_t replay; };
 struct PjMsg { uint32_t seq, kind, w1, w2; float mat[16], vel[4]; uint32_t fn; };
 struct g_pj_rep_t { uint32_t obj; uint64_t ms; };
-struct PropMsg { uint32_t prop, slot, nargs, kinds; uint32_t raw[7]; float vec[7][4]; float pos[3]; uint32_t pidx; };   // pidx: a level piece's part + index (piece host), 0 = none
+struct PropMsg { uint32_t prop, slot, nargs, kinds; uint32_t raw[7]; float vec[7][4]; float pos[3]; uint32_t pidx; uint32_t rbits, rn; };   // pidx: a level piece's part + index (piece host), 0 = none; rbits / rn: the host's chance rolls in the call (roll sync)
 typedef void(__cdecl *rt_fn)(void);
 
 // ---- shared constants ----
@@ -160,6 +160,8 @@ extern g_pl_all_t g_pl_all[128];
 extern uint32_t g_pl_all_w;
 void coop_pup_note(uint32_t body, uint32_t link, uint32_t orig);
 void coop_pup_release(uint32_t body, const char *why);
+void coop_pup_release_all(const char *why);
+extern volatile int g_pup_hold;   // coop.cpp: no new puppets (from a teardown release until the next level prepare)   // coop.cpp: every puppet's real class link back (before a level teardown)
 bool coop_enid_is_killing(uint32_t body);
 void coop_enid_mark_killing(uint32_t body);
 void coop_enid_reset(void);
@@ -269,6 +271,8 @@ bool is_ally_npc(uint32_t b, uint32_t pobj);     // a squadmate / friendly NPC (
 bool is_synced_npc(uint32_t b, uint32_t pobj);   // host-driven on the joiner: an enemy or an ally
 extern volatile uint64_t g_cp_forced_enter_ms;
 uint32_t enemy_slots(uint32_t out[16]);
+void coop_enemy_dump(void);
+void coop_pawn_list_dump(const char *why);   // coop_enemies.cpp (diagnostic)   // coop_enemies.cpp: COOP_ENEMY_DUMP=<s> (diagnostic)
 extern uint32_t g_kill_dbg_victim;
 extern int g_kill_dbg_dmg;
 extern ShotRay g_kill_ray;
@@ -728,6 +732,14 @@ extern float g_exit_pt[3];
 extern ULONGLONG g_exit_t0, g_exit_send_ms, g_exit_peer_ms;
 extern int g_exit_peer_left;
 extern volatile int g_coop_load_ui;
+extern volatile int g_partner_gone;
+extern uint64_t g_hot_wait_ms;
+void coop_journal_clear(const char *why);  // coop_level.cpp: the hot catch-up journal emptied (a restart; a load does it by itself)
+void coop_catchup_begin(void);
+void coop_hot_spect_recv(void);                        // coop_session.cpp: HOST, the joiner's "CLHS" (still spectating)
+void coop_hot_go_recv(const uint8_t *raw, int len);    // coop_session.cpp: JOINER, the host's "CLHG" (join now, next to it)             // coop_level.cpp: HOST, a hot joiner is in - replay the journal to it        // coop_session.cpp: HOST, a hot joiner is loading (coop_hot_accept)   // coop_session.cpp: HOST, the partner left mid-level - the host plays on alone
+void coop_partner_park(void);
+void coop_partner_driven(void);        // coop_session.cpp: the clone drive ran on a real partner state (a later park starts from there)          // coop_session.cpp: the partner's clone held out of the level while g_partner_gone
 extern uint32_t g_peer_load_seq, g_load_sent_seq;
 extern uint32_t g_load_base;
 extern ULONGLONG g_load_wait_since, g_load_send_ms, g_load_go_ms;
@@ -1111,6 +1123,8 @@ void install_loc_probe();
 void coop_thunk_move();
 void install_sprint();
 void install_formation_guard();
+void install_form_trace(void);   // the formation leave mirror + COOP_FORM_TRACE=1 (diagnostic)
+void coop_form_watch(void);
 void level_thunk();
 void level_loop_thunk();
 void udp_init();

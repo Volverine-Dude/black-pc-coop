@@ -2,6 +2,134 @@
 // squad donors, props.
 // Split out of coop.cpp (2026-11-30); shared declarations in coop_internal.h.
 #include "coop/coop_internal.h"
+#include <vector>
+extern "C" void coop_kill_test(void);   // coop_combat.cpp (test)
+// HOT CATCH-UP (owner 20261208, hot joining step 3: "before the level load, every co-op element gets synced - objectives,
+// destructibles, part switch and triggers"). A hot joiner loads the HOST's latest checkpoint (or the mission's start):
+// its world is the one the game rebuilds there. What the host did since is replayed to it once its first state packet
+// is in (coop_catchup_begin, from coop_partner_back) through the live sync's own packets and receive paths:
+// - OBJECTIVES: every objective node action of this load (g_jr_ob) after the kept checkpoint's mark (coop_journal_mark,
+//   from checkpoints.cpp) - those before it are in the checkpoint's own table. The 16-entry resend ring is emptied at the
+//   join and paused while the catch-up streams (it held actions from before the checkpoint).
+// - DESTRUCTIBLES: every prop / piece hit the host sent since this load (g_jr_hit, a piece's repeats merged), whatever
+//   the checkpoint - the game's continue rebuilds them whole. Only the hits made in the host's CURRENT world part are
+//   replayed (the joiner's other parts are not loaded / the receive's own address + position checks), and only once the
+//   joiner reports that part (CLPA; 30 s at most - the part sync moves a late joiner forward).
+// - PART SWITCHES / TRIGGERS: the existing sync already does it (CLPA + the part teleport; the trigger counts of the
+//   current part are replayed by count, and a checkpoint section starts the host's counts again).
+// Streamed one CLOB / CLPR / CLPH packet (<= 16 each) every 150 ms. Emptied at every load and at a restart. COOP_CATCHUP=0 = off.
+struct JrHit { PropMsg m; uint8_t piece, rep; int16_t part; };
+static std::vector<JrHit> g_jr_hit;
+static std::vector<ObAct> g_jr_ob;
+static size_t g_jr_ob_mark;
+static uint32_t g_jr_seq = 0xFFFFFFFF;
+static int g_cu_on;                  // 1 = waiting for the joiner's part, 2 = streaming
+static size_t g_cu_ob, g_cu_hit;
+static uint64_t g_cu_t0, g_cu_last;
+static uint32_t g_cu_sent[3];
+static void coop_jr_fresh(void)
+{
+    if (g_jr_seq == g_load_seq) return;
+    if (!g_jr_hit.empty() || !g_jr_ob.empty()) logf("coop: hot catch-up: a new load - the journal (%u hits, %u objective actions) starts again", (unsigned)g_jr_hit.size(), (unsigned)g_jr_ob.size());
+    g_jr_seq = g_load_seq; g_jr_hit.clear(); g_jr_ob.clear(); g_jr_ob_mark = 0; g_cu_on = 0;
+}
+void coop_journal_clear(const char *why)
+{
+    logf("coop: hot catch-up: %s - the journal (%u hits, %u objective actions) is emptied", why, (unsigned)g_jr_hit.size(), (unsigned)g_jr_ob.size());
+    g_jr_hit.clear(); g_jr_ob.clear(); g_jr_ob_mark = 0; g_cu_on = 0; g_jr_seq = g_load_seq;
+}
+void coop_journal_mark()
+{
+    if (g_cfg.coop_role != 1) return;
+    coop_jr_fresh();
+    g_jr_ob_mark = g_jr_ob.size();
+    logf("coop: hot catch-up: a checkpoint was kept - a hot joiner gets the objective actions after #%u", (unsigned)g_jr_ob_mark);
+    coop_hot_go("we reached a checkpoint");
+}
+static void coop_jr_hit(const PropMsg &m, bool piece, uint8_t reps)
+{
+    if (g_cfg.coop_role != 1) return;
+    coop_jr_fresh();
+    int16_t part = (int16_t)coop_world_part();
+    {   // fire damage hits the same piece every frame, a body against a prop the same prop (hj9: 10,000 prop hits in 30 s filled
+        // the journal): one entry per (object, slot) among the recent ones, its repeats added up (a prop's replayed 8 times at most)
+        size_t from = g_jr_hit.size() > 256 ? g_jr_hit.size() - 256 : 0;
+        for (size_t i = g_jr_hit.size(); i-- > from;) {
+            JrHit &h = g_jr_hit[i];
+            if (h.piece == (piece ? 1 : 0) && h.m.prop == m.prop && (h.m.slot & 0xFFFF) == (m.slot & 0xFFFF) && h.part == part) {
+                uint32_t sent = h.m.slot & 0x80000000u;
+                h.m = m; h.m.slot = (h.m.slot & 0x7FFFFFFFu) | sent; h.rep = (uint8_t)((h.rep + reps) > 255 ? 255 : h.rep + reps);
+                return;
+            }
+        }
+    }
+    if (g_jr_hit.size() >= 4096) { static int fl; if (fl++ < 3) logf("coop: hot catch-up: the hit journal is full (4096) - later hits are not kept"); return; }
+    JrHit h; h.m = m; h.piece = piece ? 1 : 0; h.rep = reps; h.part = part;
+    g_jr_hit.push_back(h);
+}
+static void coop_jr_ob(const ObAct &a)
+{
+    if (g_cfg.coop_role != 1) return;
+    coop_jr_fresh();
+    if (g_jr_ob.size() < 4096) g_jr_ob.push_back(a);
+}
+void coop_catchup_begin(void)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_CATCHUP", e, sizeof e) && e[0] == '0'); }
+    coop_jr_fresh();
+    memset(g_ob_hist, 0, sizeof g_ob_hist); g_ob_hist_w = 0;   // the resend ring held actions from before the checkpoint
+    if (!on) { logf("coop: hot catch-up: OFF (COOP_CATCHUP=0)"); return; }
+    g_cu_on = 1; g_cu_ob = g_jr_ob_mark; g_cu_hit = 0; g_cu_t0 = GetTickCount64(); g_cu_last = 0;
+    g_cu_sent[0] = g_cu_sent[1] = g_cu_sent[2] = 0;
+    logf("coop: hot catch-up: the joiner is in - %u objective action(s) after the checkpoint and %u prop / piece hit(s) of this load to replay (our part %d)",
+         (unsigned)(g_jr_ob.size() - g_jr_ob_mark), (unsigned)g_jr_hit.size(), coop_world_part());
+}
+static void coop_catchup_step(void)
+{
+    if (!g_cu_on || g_cfg.coop_role != 1 || g_partner_gone || g_coop_sock == INVALID_SOCKET) return;
+    uint64_t now = GetTickCount64();
+    int32_t part = coop_world_part();
+    if (g_cu_on == 1) {   // the joiner's world must hold our part first (its CLPA)
+        if (g_cp_peer_part != part && now - g_cu_t0 < 30000) return;
+        g_cu_on = 2;
+        logf("coop: hot catch-up: the joiner is in our part %d (%s) - streaming", part, g_cp_peer_part == part ? "its CLPA" : "30 s passed");
+    }
+    if (now - g_cu_last < 150) return;
+    g_cu_last = now;
+    if (g_cu_ob < g_jr_ob.size()) {
+        struct { uint32_t magic, n; ObAct a[16]; } pk;
+        pk.magic = 0x424F4C43; pk.n = 0;
+        while (g_cu_ob < g_jr_ob.size() && pk.n < 16) pk.a[pk.n++] = g_jr_ob[g_cu_ob++];
+        sendto(g_coop_sock, (const char *)&pk, 8 + pk.n * 8, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+        g_cu_sent[0] += pk.n;
+    }
+    for (int kind = 0; kind < 2; kind++) {   // props, then pieces: one packet each
+        struct { uint32_t magic, seq, n; PropMsg m[16]; } pk;
+        pk.magic = kind ? 0x4B504C43 : 0x50524C43; pk.seq = 0; pk.n = 0;
+        for (size_t i = g_cu_hit; i < g_jr_hit.size() && pk.n < 16; i++) {
+            const JrHit &h = g_jr_hit[i];
+            if (h.piece != kind || h.part != part || (h.m.slot >> 31)) continue;
+            PropMsg m = h.m;
+            if (kind) { m.slot = (m.slot & 0xFFFF) | ((uint32_t)h.rep << 16); pk.m[pk.n++] = m; }
+            else for (int c = 0; c < (h.rep < 8 ? h.rep : 8) && pk.n < 16; c++) pk.m[pk.n++] = m;   // a prop's repeats as copies
+            g_jr_hit[i].m.slot |= 0x80000000u;   // sent (only in the journal - the live queues never see this)
+        }
+        if (pk.n) {
+            sendto(g_coop_sock, (const char *)&pk, 12 + pk.n * (int)sizeof(PropMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+            g_cu_sent[1 + kind] += pk.n;
+        }
+    }
+    while (g_cu_hit < g_jr_hit.size() && (g_jr_hit[g_cu_hit].m.slot >> 31 || g_jr_hit[g_cu_hit].part != part)) g_cu_hit++;
+    bool hits_left = false;
+    for (size_t i = g_cu_hit; i < g_jr_hit.size() && !hits_left; i++) if (!(g_jr_hit[i].m.slot >> 31) && g_jr_hit[i].part == part) hits_left = true;
+    if (g_cu_ob >= g_jr_ob.size() && !hits_left) {
+        g_cu_on = 0;
+        for (JrHit &h : g_jr_hit) h.m.slot &= 0x7FFFFFFFu;   // a later joiner gets them again
+        logf("coop: hot catch-up: DONE in %.1f s - %u objective action(s), %u prop hit(s), %u piece hit(s) replayed to the joiner",
+             (now - g_cu_t0) / 1000.0, g_cu_sent[0], g_cu_sent[1], g_cu_sent[2]);
+    }
+}
 void coop_track_max_hp(uint32_t po)
 {
     if (po < 0x80000000 || po >= 0x84000000) return;
@@ -85,6 +213,7 @@ void coop_main_obj_poll(uint32_t pobj)
         if ((uint8_t)st == prev[i]) continue;
         logf("coop: objective %u (def %08x flags %02x) state %u -> %u%s", i, def, fl, prev[i], st, (st == 3 && !(fl & 0x3E)) ? " = MAIN OBJECTIVE COMPLETE" : "");
         prev[i] = (uint8_t)st;
+        if (st == 3) coop_hot_go("an objective is complete");   // the hot join spectator joins (any objective)
         static int any = -1;   // COOP_MAIN_OBJ_ANY=1 (tests): any completed objective counts as a main one
         if (any < 0) { char e[8] = {0}; any = GetEnvironmentVariableA("COOP_MAIN_OBJ_ANY", e, sizeof e) && e[0] == '1'; }
         if (st != 3 || ((fl & 0x3E) && !any)) continue;
@@ -714,6 +843,7 @@ extern "C" void coop_ob_check(void)
     coop_safe_copy(&def, node + 0x20, 4); if (def) coop_safe_copy(&mode, def + 0xC, 1);
     if (g_cfg.coop_role == 1) {
         g_ob_hist[g_ob_hist_w & 15].seq = ++g_ob_seq; g_ob_hist[g_ob_hist_w & 15].node = node; g_ob_hist_w++;
+        coop_jr_ob(g_ob_hist[(g_ob_hist_w - 1) & 15]);   // the hot catch-up journal
         g_ob_stats[0]++;
         logf("coop: objective sync: HOST objective node %08x (mode %u: %s) -> joiner", node, mode, mode == 0 ? "activate" : mode == 1 ? "progress" : "other");
     } else {
@@ -1065,7 +1195,7 @@ void coop_pickup_step(void)
 void coop_ob_step(void)
 {
     if (g_ob_on != 1 || !g_cfg.coop_role) return;
-    if (g_cfg.coop_role == 1 && g_ob_hist_w) {   // the last 16 actions, every 10th frame (UDP; the joiner dedupes by seq)
+    if (g_cfg.coop_role == 1 && g_ob_hist_w && !g_cu_on) {   // the last 16 actions, every 10th frame (UDP; the joiner dedupes by seq) - not while the hot catch-up streams
         static uint32_t f;
         if ((f++ % 10) == 0) {
             struct { uint32_t magic, n; ObAct a[16]; } pk;
@@ -1182,8 +1312,11 @@ void coop_trig_step(uint32_t obj)
     coop_spawn_force();
     coop_copy_step();   // the enemy copies (co-op difficulty, host)
     coop_enemy_spacing();   // no two soldiers on one spot (host)
+    coop_form_watch();      // COOP_FORM_TRACE=1 (diagnostic)
     coop_react_tick();  // the in-combat waits (co-op difficulty)
     coop_spawner_dump();
+    coop_enemy_dump();    // COOP_ENEMY_DUMP=<s> (diagnostic)
+    coop_kill_test();     // COOP_KILL_TEST (host test) - every frame, partner or not
     if (g_trig_sync != 1 || !g_cfg.coop_role || obj < 0x80000000 || obj >= 0x84000000) return;
     coop_path_rec();   // the part-load sweep's paths (host)
     coop_trig_table();
@@ -2811,6 +2944,7 @@ extern "C" void coop_level_prepare(uint32_t obj)
                  loads, (uint32_t)g_pawncap_n, g_p10_gdst, g_p10_done);
             coop_clone_state_reset();
         }
+        coop_pawn_list_dump("level prepare, a new level");
         g_pawncap_n = 0;
         coop_enid_reset();          // enemy identity: spawn-point counters and ids start fresh in every level
         g_gaps_n = 0;               // a fresh level: a pending teleport-window baseline is meaningless
@@ -2852,14 +2986,263 @@ extern "C" void coop_level_prepare(uint32_t obj)
     g_coop_clone_pos[0] = pos[0]; g_coop_clone_pos[1] = pos[1]; g_coop_clone_pos[2] = pos[2];
     g_coop_clone_on = 1;
 }
+// RANDOM ROLLS: THE HOST DECIDES (owner, two-PC play 20261210 on -188, mission 1: "i only destroyed one explosive prop and its the one
+// near the fence that the explosion is supposed to destroy" - the fence fell on the host only). The game's chance roll FUN_001cd6c0
+// (thiscall on the world, its generator at +0x5B18 / +0x5B1C) decides inside the prop blast slot FUN_001e5410 whether each part in
+// reach breaks (part def +0x5C = percent) and whether the prop itself goes off, and inside FUN_001e3fa0 whether a part knocked loose
+// explodes. Each copy's generator runs its own course (AI, effects use it too), so the joiner's replay of the host's blast rolled its
+// own answers: the canister blew on both, the prop next to it (835f3800) went off on the host only (local run gas2: the same; the
+// mission 0 flying pieces that blew on the host only were the FUN_001e3fa0 roll). Now the host records every roll made from those two
+// sites while the game handles a damage call it sends (the thunks swap the call's return address for coop_thunk_rec_post to know when
+// it ends; nested calls stack) and sends the answers with the hit (PropMsg rbits / rn); the joiner's replay of the hit is given the
+// host's answers, in order. COOP_ROLL_SYNC=0 = off.
+volatile uint32_t g_rng_on, g_rng_esp, g_rng_mode, g_rng_val, g_rng_resume;
+volatile uint32_t g_rec_swap, g_rec_pending, g_rec_sp, g_rec_jmp, g_rec_post_addr, g_rec_ret[32], g_rec_msg[32];
+static uint32_t g_rng_site[4];   // [lo, hi) of FUN_001e5410 and FUN_001e3fa0
+static volatile uint32_t g_rng_force_on, g_rng_force_bits, g_rng_force_n, g_rng_force_pos, g_rng_force_short;
+static uint32_t g_rng_stats[5];   // host rolls recorded, joiner rolls answered, joiner rolls short (its own roll), host rolls past 32, joiner replays with rolls left over
+static uint32_t g_rng_wld;        // the logs' caps reset per world
+static int g_rng_hl, g_rng_jl;
+extern "C" void coop_rng_pre(void)
+{
+    g_rng_mode = 0;
+    if (g_rng_on != 1 || !g_cfg.coop_role) return;
+    uint32_t ret = *(volatile uint32_t *)(uintptr_t)g_rng_esp;
+    if (!((ret >= g_rng_site[0] && ret < g_rng_site[1]) || (ret >= g_rng_site[2] && ret < g_rng_site[3]))) return;
+    if (g_cfg.coop_role == 2) {
+        if (!g_rng_force_on) return;
+        if (g_rng_force_pos < g_rng_force_n && g_rng_force_pos < 32) { g_rng_val = (g_rng_force_bits >> g_rng_force_pos) & 1u; g_rng_force_pos++; g_rng_mode = 1; g_rng_stats[1]++; }
+        else { g_rng_force_short++; g_rng_stats[2]++; }
+        return;
+    }
+    if (g_rec_sp > 0 && g_rec_sp <= 32 && g_rec_msg[g_rec_sp - 1]) g_rng_mode = 2;
+}
+extern "C" void coop_rng_post(void)
+{
+    PropMsg *m = (PropMsg *)(uintptr_t)g_rec_msg[g_rec_sp - 1];
+    uint32_t bit = (g_rng_val & 0xFFu) ? 1u : 0u;
+    if (m->rn < 32) m->rbits |= bit << m->rn; else g_rng_stats[3]++;
+    m->rn++;
+    g_rng_stats[0]++;
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4;
+    if (wld != g_rng_wld) { g_rng_wld = wld; g_rng_hl = g_rng_jl = 0; }
+    if (g_rng_hl++ < 60) {
+        float ch = 0; memcpy(&ch, (const void *)(uintptr_t)(g_rng_esp + 4), 4);
+        uint32_t vt = 0; coop_safe_copy(&vt, m->prop, 4);
+        logf("coop: rolls: HOST roll #%u for %s %08x vt+0x%X (chance %.2f, from %08x) -> %s - sent with the hit", m->rn, vt == 0x0028ED98 ? "prop" : "piece", m->prop, m->slot & 0xFFFF, ch,
+             *(volatile uint32_t *)(uintptr_t)g_rng_esp, bit ? "YES" : "no");
+    }
+}
+static void coop_rng_force_begin(const PropMsg &m)
+{
+    if (g_rng_on != 1) return;
+    g_rng_force_bits = m.rbits; g_rng_force_n = m.rn; g_rng_force_pos = 0; g_rng_force_short = 0; g_rng_force_on = 1;
+}
+static void coop_rng_force_end(const PropMsg &m, uint32_t ours, bool piece)
+{
+    if (g_rng_on != 1) return;
+    g_rng_force_on = 0;
+    if (!m.rn && !g_rng_force_short) return;
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4;
+    if (wld != g_rng_wld) { g_rng_wld = wld; g_rng_hl = g_rng_jl = 0; }
+    bool off = g_rng_force_pos != (m.rn < 32 ? m.rn : 32) || g_rng_force_short;
+    if (off) g_rng_stats[4]++;
+    if (g_rng_jl++ < 60 || (off && g_rng_jl < 120))
+        logf("coop: rolls: JOINER replay on %s %08x (host %08x) vt+0x%X - %u of the host's %u roll(s) given (bits %08x)%s", piece ? "piece" : "prop", ours, m.prop, m.slot & 0xFFFF,
+             g_rng_force_pos, m.rn, m.rbits, g_rng_force_short ? " - MORE rolls here than the host's: those were our own" : (off ? " - FEWER rolls here than the host's" : ""));
+}
+__declspec(naked) void coop_thunk_rng_orig()   // the original FUN_001cd6c0 (its 7 entry bytes re-executed)
+{
+    __asm {
+        _emit 0x51
+        _emit 0xF3
+        _emit 0x0F
+        _emit 0x10
+        _emit 0x44
+        _emit 0x24
+        _emit 0x08
+        jmp dword ptr [g_rng_resume]
+    }
+}
+__declspec(naked) void coop_thunk_rng()        // FUN_001cd6c0 entry (thiscall, 1 float arg, RET 4; the answer in AL)
+{
+    __asm {
+        pushad
+        lea eax, [esp + 0x20]
+        mov dword ptr [g_rng_esp], eax
+        call coop_rng_pre
+        popad
+        cmp dword ptr [g_rng_mode], 1
+        je rng_forced
+        cmp dword ptr [g_rng_mode], 2
+        je rng_record
+        _emit 0x51
+        _emit 0xF3
+        _emit 0x0F
+        _emit 0x10
+        _emit 0x44
+        _emit 0x24
+        _emit 0x08
+        jmp dword ptr [g_rng_resume]
+    rng_forced:
+        mov eax, dword ptr [g_rng_val]
+        ret 4
+    rng_record:
+        push dword ptr [esp + 4]
+        call coop_thunk_rng_orig
+        mov dword ptr [g_rng_val], eax
+        pushad
+        call coop_rng_post
+        popad
+        ret 4
+    }
+}
+__declspec(naked) void coop_thunk_rec_post()   // a recorded damage call returns here: pop its entry, back to the game's caller
+{
+    __asm {
+        push eax
+        mov eax, dword ptr [g_rec_sp]
+        dec eax
+        mov dword ptr [g_rec_sp], eax
+        mov eax, dword ptr g_rec_ret[eax * 4]
+        mov dword ptr [g_rec_jmp], eax
+        pop eax
+        jmp dword ptr [g_rec_jmp]
+    }
+}
+__declspec(naked) void coop_rec_swap()         // called by the damage thunks right before the original runs: [esp + 4] = the game's return
+{
+    __asm {
+        cmp dword ptr [g_rec_swap], 0
+        je rs_done
+        mov dword ptr [g_rec_swap], 0
+        push eax
+        push edx
+        mov edx, dword ptr [g_rec_sp]
+        cmp edx, 32
+        jae rs_full
+        mov eax, dword ptr [esp + 12]
+        mov dword ptr g_rec_ret[edx * 4], eax
+        mov eax, dword ptr [g_rec_pending]
+        mov dword ptr g_rec_msg[edx * 4], eax
+        inc edx
+        mov dword ptr [g_rec_sp], edx
+        mov eax, dword ptr [g_rec_post_addr]
+        mov dword ptr [esp + 12], eax
+    rs_full:
+        pop edx
+        pop eax
+    rs_done:
+        ret
+    }
+}
+// BLAST LOG (diagnostic, 20261210 mission 1 fence): COOP_BLAST_LOG=1 logs every object that takes an explosion's DELAYED blast damage -
+// FUN_001ce790 (thiscall-less: ESI = the object's pending blast record {pos, args +0x10..+0x1C, delay +0x20, armed +0x21}, arg 1 = the
+// object; called from the object ticks FUN_001de040 / FUN_001f08d0), which calls the object's vt+0x2C when the delay runs out.
+volatile uint32_t g_bl_esi, g_bl_obj, g_bl_resume;
+extern "C" void coop_blast_log(void)
+{
+    uint8_t armed = 0, delay = 0; coop_safe_copy(&armed, g_bl_esi + 0x21, 1); coop_safe_copy(&delay, g_bl_esi + 0x20, 1);
+    if (!armed || delay > 1) return;
+    static int n; if (n++ > 400) return;
+    uint32_t vt = 0, args[4] = {0, 0, 0, 0}; float p[3] = {0, 0, 0};
+    coop_safe_copy(&vt, g_bl_obj, 4); coop_safe_copy(p, g_bl_obj + 0xA0, 12); coop_safe_copy(args, g_bl_esi + 0x10, 16);
+    float dmg = 0; memcpy(&dmg, &args[1], 4);
+    logf("coop: blast log: object %08x vt %08x at %.1f %.1f %.1f takes the delayed blast (vt+0x2C %08x, args %08x %08x(%.2f) %08x %08x)", g_bl_obj, vt, p[0], p[1], p[2],
+         vt ? *(volatile uint32_t *)(uintptr_t)(vt + 0x2C) : 0, args[0], args[1], dmg, args[2], args[3]);
+}
+__declspec(naked) void coop_thunk_blast_log()   // FUN_001ce790 entry: 55 8B EC 83 E4 F0 re-executed
+{
+    __asm {
+        pushad
+        mov dword ptr [g_bl_esi], esi
+        mov eax, dword ptr [esp + 0x24]
+        mov dword ptr [g_bl_obj], eax
+        call coop_blast_log
+        popad
+        push ebp
+        mov ebp, esp
+        and esp, 0xFFFFFFF0
+        jmp dword ptr [g_bl_resume]
+    }
+}
+static void install_blast_log(void)
+{
+    char e[8] = {0};
+    if (!(GetEnvironmentVariableA("COOP_BLAST_LOG", e, sizeof e) && e[0] == '1')) return;
+    uint32_t a = xbe_va(0x001CE790); auto *c = (uint8_t *)(uintptr_t)a;
+    if (memcmp(c, kExpect, 6) != 0) { logf("coop: blast log: FUN_001ce790 bytes mismatch - not installed"); return; }
+    g_bl_resume = a + 6;
+    c[0] = 0xE9; int32_t rel = (int32_t)((uintptr_t)coop_thunk_blast_log - (a + 5)); memcpy(c + 1, &rel, 4); c[5] = 0x90;
+    logf("coop: blast log installed at FUN_001ce790 (COOP_BLAST_LOG=1, diagnostic)");
+}
+static void install_roll_sync(void)
+{
+    char e[8] = {0};
+    if (GetEnvironmentVariableA("COOP_ROLL_SYNC", e, sizeof e) && e[0] == '0') { logf("coop: roll sync: OFF (COOP_ROLL_SYNC=0) - each copy rolls its own breaks"); return; }
+    static const uint8_t k[7] = {0x51, 0xF3, 0x0F, 0x10, 0x44, 0x24, 0x08};
+    uint32_t a = xbe_va(0x001CD6C0); auto *c = (uint8_t *)(uintptr_t)a;
+    if (memcmp(c, k, 7) != 0) { logf("coop: roll sync: FUN_001cd6c0 bytes mismatch - not installed"); return; }
+    g_rng_site[0] = xbe_va(0x001E5410); g_rng_site[1] = xbe_va(0x001E5710); g_rng_site[2] = xbe_va(0x001E3FA0); g_rng_site[3] = xbe_va(0x001E404A);
+    g_rec_post_addr = (uint32_t)(uintptr_t)coop_thunk_rec_post;
+    g_rng_resume = a + 7;
+    c[0] = 0xE9; int32_t rel = (int32_t)((uintptr_t)coop_thunk_rng - (a + 5)); memcpy(c + 1, &rel, 4);
+    c[5] = c[6] = 0x90;
+    g_rng_on = 1;
+    logf("coop: roll sync installed at FUN_001cd6c0 (the chance rolls of prop blasts / loose parts: the host decides, sent with its hits)");
+}
+// PROP TRACE (diagnostic, 20261210 mission 1 fence): COOP_PROP_TRACE=<prop address hex> dumps that prop's state - flags +0x124 /
+// +0x13A / +0x13C / +0xB4 and each part's record (+0x1A0: health, def index, +8), slot (+0x1A4), flags (+0x1A8, 6 B) and +0x1AC (2 B) -
+// at every damage call on it (host: before the call; joiner: before / after its replay) and every 250 ms for 3 s after.
+static uint32_t g_ptr_prop; static uint64_t g_ptr_until, g_ptr_next; static int g_ptr_n;
+static void coop_prop_trace(uint32_t prop, const char *why)
+{
+    static int init; if (!init) { init = 1; char e[16] = {0}; if (GetEnvironmentVariableA("COOP_PROP_TRACE", e, sizeof e)) g_ptr_prop = strtoul(e, 0, 16); }
+    if (!g_ptr_prop || prop != g_ptr_prop || g_ptr_n > 400) return;
+    g_ptr_n++;
+    uint64_t now = GetTickCount64(); g_ptr_until = now + 3000;
+    uint32_t f124 = 0, fb4 = 0, recs = 0, slots = 0, fl = 0, ac = 0; uint8_t f13a = 0, f13c = 0, cnt = 0;
+    coop_safe_copy(&f124, prop + 0x124, 4); coop_safe_copy(&f13a, prop + 0x13A, 1); coop_safe_copy(&f13c, prop + 0x13C, 1); coop_safe_copy(&fb4, prop + 0xB4, 4);
+    coop_safe_copy(&cnt, prop + 0x1F5, 1); coop_safe_copy(&recs, prop + 0x1A0, 4); coop_safe_copy(&slots, prop + 0x1A4, 4); coop_safe_copy(&fl, prop + 0x1A8, 4); coop_safe_copy(&ac, prop + 0x1AC, 4);
+    char buf[1400]; int o = snprintf(buf, sizeof buf, "coop: prop trace %08x %s: +124 %u +13A %u +13C %u +B4 %08x parts %u |", prop, why, f124, f13a, f13c, fb4, cnt);
+    for (int i = 0; i < cnt && i < 10 && o < (int)sizeof buf - 120; i++) {
+        float hp = 0; int32_t di = 0, r8 = 0, sl = 0; uint8_t f6[6] = {0}, a2[2] = {0};
+        coop_safe_copy(&hp, recs + i * 12, 4); coop_safe_copy(&di, recs + i * 12 + 4, 4); coop_safe_copy(&r8, recs + i * 12 + 8, 4);
+        coop_safe_copy(&sl, slots + i * 4, 4); coop_safe_copy(f6, fl + i * 6, 6); coop_safe_copy(a2, ac + i * 2, 2);
+        o += snprintf(buf + o, sizeof buf - o, " #%d hp %.2f def %d r8 %08x slot %d fl %02x%02x%02x%02x%02x%02x ac %02x%02x |", i, hp, di, (uint32_t)r8, sl, f6[0], f6[1], f6[2], f6[3], f6[4], f6[5], a2[0], a2[1]);
+    }
+    logf("%s", buf);
+}
+static void coop_prop_trace_args(uint32_t prop, const char *who, const uint32_t a[7])   // the blast slot's inputs as FUN_001e5410 reads them
+{
+    if (!g_ptr_prop || prop != g_ptr_prop) return;
+    float bp[4] = {0, 0, 0, 0}, pp[3] = {0, 0, 0}, reach = 0, dmg = 0; uint32_t def = 0, tbl = 0, recs = 0; int32_t di = -1; uint8_t ch = 0;
+    coop_safe_copy(bp, a[3], 16); coop_safe_copy(pp, prop + 0xA0, 12); coop_safe_copy(&reach, prop + 0xF4, 4); memcpy(&dmg, &a[2], 4);
+    coop_safe_copy(&recs, prop + 0x1A0, 4); coop_safe_copy(&di, recs + 4, 4); coop_safe_copy(&def, prop + 0x118, 4); coop_safe_copy(&tbl, def + 0x48, 4);
+    if (di >= 0) coop_safe_copy(&ch, tbl + di * 0xD0 + 0x5C, 1);
+    float dx = bp[0] - pp[0], dy = bp[1] - pp[1], dz = bp[2] - pp[2];
+    logf("coop: prop trace %08x %s args %08x %08x %08x(%.2f) %08x %08x %08x %08x | blast at %.2f %.2f %.2f, part at %.2f %.2f %.2f: %.2f m, reach %.2f m | part def %d chance %u",
+         prop, who, a[0], a[1], a[2], dmg, a[3], a[4], a[5], a[6], bp[0], bp[1], bp[2], pp[0], pp[1], pp[2], sqrtf(dx * dx + dy * dy + dz * dz), reach, di, ch);
+}
+static void coop_prop_trace_tick(void)
+{
+    if (!g_ptr_prop || !g_ptr_until) return;
+    uint64_t now = GetTickCount64();
+    if (now > g_ptr_until) { g_ptr_until = 0; return; }
+    if (now < g_ptr_next) return;
+    g_ptr_next = now + 250;
+    uint64_t keep = g_ptr_until; coop_prop_trace(g_ptr_prop, "(after)"); g_ptr_until = keep;
+}
 extern "C" void coop_prop_check(void)
 {
-    g_pr_skip = 0;
+    g_pr_skip = 0; g_rec_swap = 0;
     if (g_pr_on != 1 || !g_cfg.coop_role || g_pr_replay) return;
     uint32_t prop = g_pr_ecx, vt = 0;
     if (!coop_safe_copy(&vt, prop, 4) || vt != 0x0028ED98) return;
     static const uint32_t slots[3] = {0x20, 0x24, 0x2C}; static const int nargs[3] = {7, 4, 7};
     int w = (int)g_pr_which;
+    { char t[48]; snprintf(t, sizeof t, "%s vt+0x%X (before)", g_cfg.coop_role == 2 ? "JOINER local" : "HOST", w >= 0 && w < 3 ? slots[w] : 0); coop_prop_trace(prop, t);
+      if (w == 2) { const volatile uint32_t *ta = (const volatile uint32_t *)(uintptr_t)g_pr_esp; uint32_t aa[7]; for (int i = 0; i < 7; i++) aa[i] = ta[1 + i]; coop_prop_trace_args(prop, g_cfg.coop_role == 2 ? "JOINER local blast" : "HOST blast", aa); } }
     if (g_cfg.coop_role == 2) {
         g_pr_skip = 1; g_pr_stats[1]++;
         static int dl;
@@ -2876,6 +3259,33 @@ extern "C" void coop_prop_check(void)
             wa[1 + i] = me;
             static int cl;
             if (cl++ < 10) logf("coop: prop sync: the clone's hit on prop %08x counts as a player's (attacker -> %08x)", prop, me);
+        }
+    }
+    // THE IMPACT GATE (owner 20261208, "fix the prop flood"; pf1): a pushed table came to rest against a chair, and the
+    // physics reported an impact between the two every frame (vt+0x24, strength 0.006 - 0.17) - ~350 host hits a second,
+    // 8,600 in 30 s, the out queue overflowing. Each copy's physics runs these contacts itself; only real knocks matter
+    // to the partner. An impact on a prop is sent at most once per 250 ms, unless it is clearly harder than the last one
+    // sent (> 2x and > 0.5); the host's own impact still runs. COOP_IMPACT_GATE=0 = off.
+    if (w == 1) {
+        static int gate = -1;
+        if (gate < 0) { char e[8] = {0}; gate = !(GetEnvironmentVariableA("COOP_IMPACT_GATE", e, sizeof e) && e[0] == '0'); }
+        if (gate) {
+            const volatile uint32_t *ga = (const volatile uint32_t *)(uintptr_t)g_pr_esp;
+            float mag = 0.0f; uint32_t mb = ga[3]; memcpy(&mag, &mb, 4);
+            if (!(mag == mag) || mag < 0.0f) mag = 0.0f;
+            static struct { uint32_t prop; uint64_t ms; float mag; } recent[32]; static int rw_;
+            static uint32_t gated, passed; static uint64_t glog;
+            uint64_t nw = GetTickCount64();
+            int k = -1;
+            for (int i = 0; i < 32; i++) if (recent[i].prop == prop) { k = i; break; }
+            if (k >= 0 && nw - recent[k].ms < 250 && !(mag > 2.0f * recent[k].mag && mag > 0.5f)) {
+                gated++;
+                if (nw - glog >= 10000) { glog = nw; logf("coop: prop sync: impact gate - %u resting / repeated impacts not sent, %u sent (last 10 s or more)", gated, passed); gated = passed = 0; }
+                return;
+            }
+            if (k < 0) { k = rw_; rw_ = (rw_ + 1) & 31; recent[k].prop = prop; }
+            recent[k].ms = nw; recent[k].mag = mag;
+            passed++;
         }
     }
     if (g_pr_out_n >= 16) { g_pr_stats[3]++; return; }
@@ -2903,8 +3313,31 @@ extern "C" void coop_prop_check(void)
         m.kinds &= ~(3u << 6); m.raw[3] = 0x4A424F53u; memcpy(&m.vec[3][0], &st, 4);
     }
     g_pr_stats[0]++;
+    if (g_rng_on == 1) { g_rec_pending = (uint32_t)(uintptr_t)&m; g_rec_swap = 1; }   // roll sync: this call's chance rolls ride with it
     static int sl;
     if (sl++ < 40) logf("coop: prop sync: HOST damage vt+0x%X on prop %08x (kinds %04x) -> joiner", m.slot, prop, m.kinds);
+    {   // PROP FLOOD STATS (20261208, diagnostic): the busiest (prop, slot) of the last 5 s when the host sent > 100 hits
+        struct Top { uint32_t prop, slot, n, kinds, raw[7]; float v0[4]; };
+        static Top top[8]; static int tn; static uint64_t t0; static uint32_t tot;
+        uint64_t nw = GetTickCount64();
+        if (!t0) t0 = nw;
+        tot++;
+        int k = 0;
+        for (; k < tn; k++) if (top[k].prop == prop && top[k].slot == m.slot) break;
+        if (k == tn && tn < 8) { top[tn] = Top{}; top[tn].prop = prop; top[tn].slot = m.slot; tn++; }
+        if (k < tn) { top[k].n++; top[k].kinds = m.kinds; memcpy(top[k].raw, m.raw, sizeof m.raw); memcpy(top[k].v0, m.vec[0], 16); }
+        if (nw - t0 >= 5000) {
+            static int fl;
+            if (tot > 100 && fl++ < 40) {
+                uint32_t R2 = *(volatile uint32_t *)(uintptr_t)0x002D1988, me2 = 0; coop_safe_copy(&me2, R2 + 0x22980, 4);
+                logf("coop: prop flood: %u host prop hits in 5 s (our player %08x, clone %08x)", tot, me2, g_p10_gdst);
+                for (int i = 0; i < tn; i++)
+                    logf("coop: prop flood:   prop %08x vt+0x%X x%u kinds %04x args %08x %08x %08x %08x %08x %08x %08x v0 %.2f %.2f %.2f %.2f", top[i].prop, top[i].slot, top[i].n, top[i].kinds,
+                         top[i].raw[0], top[i].raw[1], top[i].raw[2], top[i].raw[3], top[i].raw[4], top[i].raw[5], top[i].raw[6], top[i].v0[0], top[i].v0[1], top[i].v0[2], top[i].v0[3]);
+            }
+            t0 = nw; tot = 0; tn = 0;
+        }
+    }
 }
 __declspec(naked) void coop_thunk_prop_bullet()   // FUN_001e5710 entry: 55 8B EC 83 E4 F0 re-executed
 {
@@ -2918,6 +3351,7 @@ __declspec(naked) void coop_thunk_prop_bullet()   // FUN_001e5710 entry: 55 8B E
         popad
         cmp dword ptr [g_pr_skip], 0
         jne skipb
+        call coop_rec_swap
         push ebp
         mov ebp, esp
         and esp, 0xFFFFFFF0
@@ -2938,6 +3372,7 @@ __declspec(naked) void coop_thunk_prop_blast()    // FUN_001e5410 entry: 55 8B E
         popad
         cmp dword ptr [g_pr_skip], 0
         jne skipx
+        call coop_rec_swap
         push ebp
         mov ebp, esp
         and esp, 0xFFFFFFF0
@@ -2958,6 +3393,7 @@ __declspec(naked) void coop_thunk_prop_debris()   // FUN_001e4dd0 entry: 8B 44 2
         popad
         cmp dword ptr [g_pr_skip], 0
         jne skipd
+        call coop_rec_swap
         mov eax, dword ptr [esp + 0x10]
         mov eax, dword ptr [eax + 0x124]
         jmp dword ptr [g_pr_resume + 4]
@@ -3049,6 +3485,47 @@ void coop_sync_flush(const char *why)
 // (host 00f2c7e0 / joiner 031508c0, host 00f29e30 / joiner 0314df10, ...: every pair is the same index in a base that differs
 // per copy). The host now sends each piece's part number (+4 of the part object) and index; the joiner takes the piece at the
 // same index of the same part, wherever it lies now - the position search stays for the world's pooled pieces.
+// POOL PIECES BY SLOT (owner two-PC play 20261209 on -185, mission 1: "the joiner destroyed an explosive prop that destroyed a
+// fence for the host but not the joiner"). Host 387.2 s: fuel prop 83577080 blew up on both copies, and on the host its blast
+// set off two FLYING PIECES (80baaee0, 80baa3a0 - debris thrown from the world's piece pools, type 834f53d0 like the prop) whose
+// own blasts (radius 7 m) took the fence down. On the joiner neither went off: it drops its own piece damage and waits for
+// the host's, and a pool piece was looked up by the host's POSITION at the hit - the moment the blast threw it - while the
+// joiner's copy had flown on for the 100-300 ms the hit took to arrive (each copy runs its own debris physics): nothing within
+// 0.4 / 0.75 m, the hit skipped, the fence stood. The pools are the same on both copies (the same pool piece sits at the same
+// address there: "replayed ... on piece 80babfc0 (host 80babfc0)", the census shows 80baaee0 / 80baa3a0 on both), so a pool
+// piece now goes by its pool and slot, with a 14-bit check of its type (+0x118) in case the pools ever diverge:
+// 0x40000000 | type check << 16 | pool << 15 | slot. The joiner takes the same slot of its pool when the class and the type
+// check agree, wherever the piece flew; otherwise the position search as before.
+static uint32_t coop_pk_type_chk(uint32_t pc) { uint32_t ty = 0; coop_safe_copy(&ty, pc + 0x118, 4); return (ty >> 4) & 0x3FFF; }
+static uint32_t coop_pk_pool_index_of(uint32_t pc)
+{
+    static int on = -1; if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PIECE_POOL_SLOT", e, sizeof e) && e[0] == '0'); if (!on) logf("coop: piece host: pool pieces by POSITION only (COOP_PIECE_POOL_SLOT=0)"); }
+    if (!on) return 0;   // COOP_PIECE_POOL_SLOT=0 = the old position lookup (A/B tests)
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, pl[4] = {0, 0, 0, 0};
+    if (wld < 0x80000000 || wld >= 0x84000000 || !coop_safe_copy(pl, wld + 0x5AFC, 16)) return 0;
+    for (uint32_t j = 0; j < 2; j++) {
+        uint32_t arr = pl[2 * j], cnt = pl[2 * j + 1];
+        if (!arr || cnt > 512 || pc < arr || pc >= arr + cnt * 0x1E0 || (pc - arr) % 0x1E0) continue;
+        uint32_t id = 0x40000000u | (coop_pk_type_chk(pc) << 16) | (j << 15) | ((pc - arr) / 0x1E0);
+        static int nl; if (nl++ < 20) logf("coop: piece host: pool piece %08x = pool %u slot %u (id %08x) -> joiner", pc, j, (pc - arr) / 0x1E0, id);
+        return id;
+    }
+    return 0;
+}
+static uint32_t coop_pk_pool_by_index(uint32_t pidx)
+{
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, pl[4] = {0, 0, 0, 0};
+    if (wld < 0x80000000 || wld >= 0x84000000 || !coop_safe_copy(pl, wld + 0x5AFC, 16)) return 0;
+    uint32_t j = (pidx >> 15) & 1, k = pidx & 0x7FFF, arr = pl[2 * j], cnt = pl[2 * j + 1], vt = 0;
+    if (!arr || cnt > 512 || k >= cnt) return 0;
+    uint32_t a = arr + k * 0x1E0;
+    if (!coop_safe_copy(&vt, a, 4) || vt != 0x0028ECA8 || coop_pk_type_chk(a) != ((pidx >> 16) & 0x3FFF)) {
+        static int nr; if (nr++ < 10) logf("coop: piece host: pool %u slot %u here (%08x) is not the host's piece yet (vt %08x, type check %04x, host's %04x)", j, k, a, vt, coop_pk_type_chk(a), (pidx >> 16) & 0x3FFF);
+        return 0;
+    }
+    static int nf; if (nf++ < 20) logf("coop: piece host: the host's pool %u slot %u -> ours %08x by its slot", j, k, a);
+    return a;
+}
 static uint32_t coop_pk_index_of(uint32_t pc)
 {
     uint32_t best = 0, bestarr = 0;
@@ -3060,10 +3537,12 @@ static uint32_t coop_pk_index_of(uint32_t pc)
         if (pc < arr || pc >= arr + (uint32_t)cnt * 0x1D0 || (pc - arr) % 0x1D0 || arr <= bestarr) continue;
         bestarr = arr; best = 0x80000000u | (part << 16) | ((pc - arr) / 0x1D0);
     }
+    if (!best) best = coop_pk_pool_index_of(pc);
     return best;
 }
 static uint32_t coop_pk_by_index(uint32_t pidx)
 {
+    if ((pidx & 0xC0000000u) == 0x40000000u) return coop_pk_pool_by_index(pidx);   // a pool piece (see coop_pk_pool_index_of)
     if (!(pidx & 0x80000000u)) return 0;
     uint32_t part = (pidx >> 16) & 0xFF, idx = pidx & 0xFFFF;
     for (int i = 0; i < g_lvl_objs_n; i++) {
@@ -3076,7 +3555,7 @@ static uint32_t coop_pk_by_index(uint32_t pidx)
 }
 extern "C" void coop_pk_check(void)
 {
-    g_ph_skip = 0;
+    g_ph_skip = 0; g_rec_swap = 0;
     if (g_ph_on != 1 || !g_cfg.coop_role || g_ph_replay) return;
     uint32_t pc = g_ph_ecx, vt = 0;
     if (!coop_safe_copy(&vt, pc, 4) || vt != 0x0028ECA8) return;
@@ -3110,7 +3589,9 @@ extern "C" void coop_pk_check(void)
     if (g_ph_out_rep[qi] < 255) g_ph_out_rep[qi]++;
     const volatile uint32_t *a = (const volatile uint32_t *)(uintptr_t)g_ph_esp;   // [0] ret, [1..] args
     PropMsg &m = g_ph_out[qi];
+    uint32_t keep_rb = m.rbits, keep_rn = m.rn; bool again = g_ph_out_rep[qi] > 1;
     memset(&m, 0, sizeof m);
+    if (again) { m.rbits = keep_rb; m.rn = keep_rn; }   // a repeat (one entry, replayed n times): its rolls follow the earlier calls'
     m.prop = pc; m.slot = slots[w]; m.nargs = (uint32_t)nargs[w];
     memcpy(m.pos, pos, 12);
     m.pidx = coop_pk_index_of(pc);   // the piece's part + index: found on the joiner even after it moved (see coop_pk_index_of)
@@ -3133,8 +3614,9 @@ extern "C" void coop_pk_check(void)
         m.kinds &= ~(3u << 6); m.raw[3] = 0x4A424F53u; memcpy(&m.vec[3][0], &st, 4);
     }
     g_ph_stats[0]++;
-    static int sl;
-    if (sl++ < 40) logf("coop: piece host: HOST damage vt+0x%X on piece %08x at %.1f %.1f %.1f (kinds %04x) -> joiner", m.slot, pc, pos[0], pos[1], pos[2], m.kinds);
+    if (g_rng_on == 1) { g_rec_pending = (uint32_t)(uintptr_t)&m; g_rec_swap = 1; }   // roll sync: this call's chance rolls ride with it
+    static int sl; static uint32_t sl_gen; if (sl_gen != g_ph_gen) { sl_gen = g_ph_gen; sl = 0; }   // per level / restart (was per session)
+    if (sl++ < 60) logf("coop: piece host: HOST damage vt+0x%X on piece %08x at %.1f %.1f %.1f (kinds %04x, id %08x) -> joiner", m.slot, pc, pos[0], pos[1], pos[2], m.kinds, m.pidx);
 }
 __declspec(naked) void coop_thunk_piece_debris()   // FUN_001e3f30 entry: 8B C1 8B 90 24 01 00 00 re-executed
 {
@@ -3148,6 +3630,7 @@ __declspec(naked) void coop_thunk_piece_debris()   // FUN_001e3f30 entry: 8B C1 
         popad
         cmp dword ptr [g_ph_skip], 0
         jne pkd_skip
+        call coop_rec_swap
         mov eax, ecx
         mov edx, dword ptr [eax + 0x124]
         jmp dword ptr [g_ph_resume + 4]
@@ -3167,6 +3650,7 @@ __declspec(naked) void coop_thunk_piece_blast()    // FUN_001e8d80 entry: 55 8B 
         popad
         cmp dword ptr [g_ph_skip], 0
         jne pkx_skip
+        call coop_rec_swap
         push ebp
         mov ebp, esp
         and esp, 0xFFFFFFF0
@@ -3229,6 +3713,7 @@ void coop_pk_step(void)
                 g_ph_out[keep] = g_ph_out[i]; g_ph_out_ms[keep] = g_ph_out_ms[i]; g_ph_out_rep[keep] = g_ph_out_rep[i]; keep++; continue;
             }
             PropMsg m = g_ph_out[i];
+            coop_jr_hit(m, true, g_ph_out_rep[i]);                  // the hot catch-up journal
             m.slot = (m.slot & 0xFFFF) | (g_ph_out_rep[i] << 16);   // the repeat count rides in the slot's high half
             pk.m[pk.n++] = m;
             if (pk.n == 16) { sendto(g_coop_sock, (const char *)&pk, 12 + pk.n * (int)sizeof(PropMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target); pk.n = 0; }
@@ -3257,7 +3742,7 @@ void coop_pk_step(void)
             if (found) {
                 float q[3] = {0, 0, 0}; coop_safe_copy(q, found + 0xA0, 12);
                 float dx = q[0] - m.pos[0], dy = q[1] - m.pos[1], dz = q[2] - m.pos[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
-                static int il;
+                static int il; static uint32_t il_gen; if (il_gen != g_ph_gen) { il_gen = g_ph_gen; il = 0; }   // per level / restart (the flush bumps g_ph_gen)
                 g_ph_by_idx++; if (d > 0.4f) g_ph_by_idx_far++;
                 if (d > 0.4f && il++ < 40) logf("coop: piece host: host piece %08x (part %u #%u) -> ours %08x by its index - the two lie %.2f m apart (host %.1f %.1f %.1f, here %.1f %.1f %.1f)",
                                                  m.prop, (m.pidx >> 16) & 0xFF, m.pidx & 0xFFFF, found, d, m.pos[0], m.pos[1], m.pos[2], q[0], q[1], q[2]);
@@ -3282,10 +3767,13 @@ void coop_pk_step(void)
                 }
                 miss[miss_w].host = m.prop; miss[miss_w].until = now + 5000; miss_w = (miss_w + 1) % 64;
                 g_ph_stats[3]++;
-                static uint32_t nf; if (nf++ < 30) {
+                // the cap was per SESSION: mission 0 used it up and mission 1's ~270 misses (two-PC play 20261209) left no line - now per
+                // level / restart, with the host's identity (0 = none, 8pppiiii = level part p #i, 4...... = pool slot) to tell what failed
+                static uint32_t nf, nf_gen; if (nf_gen != g_ph_gen) { nf_gen = g_ph_gen; nf = 0; }
+                if (nf++ < 30) {
                     float q[3] = {0, 0, 0}; if (g_pk_near) coop_safe_copy(q, g_pk_near + 0xA0, 12);
-                    logf("coop: piece host: host piece %08x at %.1f %.1f %.1f has no piece near it here after 1.5 s - hit skipped (nearest here %08x at %.1f %.1f %.1f, %.2f m; %d level parts searched)",
-                         m.prop, m.pos[0], m.pos[1], m.pos[2], g_pk_near, q[0], q[1], q[2], g_pk_near ? sqrtf(g_pk_near_d) : -1.0f, g_lvl_objs_n); }
+                    logf("coop: piece host: host piece %08x at %.1f %.1f %.1f has no piece near it here after 1.5 s - hit skipped (id %08x, vt+0x%X; nearest here %08x at %.1f %.1f %.1f, %.2f m; %d level parts searched)",
+                         m.prop, m.pos[0], m.pos[1], m.pos[2], m.pidx, m.slot & 0xFFFF, g_pk_near, q[0], q[1], q[2], g_pk_near ? sqrtf(g_pk_near_d) : -1.0f, g_lvl_objs_n); }
                 continue;
             }
             __declspec(align(16)) static float vec[7][4];
@@ -3312,12 +3800,15 @@ void coop_pk_step(void)
             if (slot != 0x20 && slot != 0x24 && slot != 0x2C) continue;
             if (reps < 1) reps = 1; if (reps > 32) reps = 32;
             g_prr_fn = *(volatile uint32_t *)(uintptr_t)(0x0028ECA8 + slot); g_prr_ecx = found;
+            coop_rng_force_begin(m);   // roll sync: the host's answers to this hit's chance rolls (all its repeats)
             g_ph_replay = 1; g_pr_replay = 1;
             for (uint32_t r = 0; r < reps; r++) { uint32_t vt = 0; if (!coop_safe_copy(&vt, found, 4) || vt != 0x0028ECA8) break; coop_thunk_prop_replay(); }
             g_pr_replay = 0; g_ph_replay = 0;
+            coop_rng_force_end(m, found, true);
             g_ph_stats[2]++;
-            static int rl;
-            if (rl++ < 40) logf("coop: piece host: JOINER replayed host damage vt+0x%X on piece %08x (host %08x)", slot, found, m.prop);
+            static int rl; static uint32_t rl_gen; if (rl_gen != g_ph_gen) { rl_gen = g_ph_gen; rl = 0; }   // per level / restart (was per session)
+            if (rl++ < 60) { float q[3] = {0, 0, 0}, hp = 0; coop_safe_copy(q, found + 0xA0, 12); coop_safe_copy(&hp, found + 0x1A0, 4);
+                logf("coop: piece host: JOINER replayed host damage vt+0x%X x%u on piece %08x at %.1f %.1f %.1f (host %08x, id %08x) - health now %.1f", slot, reps, found, q[0], q[1], q[2], m.prop, m.pidx, hp); }
         }
         g_ph_in_n = keep;
     }
@@ -3383,6 +3874,7 @@ __declspec(naked) void coop_thunk_piece_bullet()
         popad
         cmp dword ptr [g_ph_skip], 0
         jne pkb_skip
+        call coop_rec_swap
         push ecx
         push esi
         mov esi, ecx
@@ -3439,6 +3931,8 @@ void install_prop_sync(void)
         for (int k = 5; k < site[i].len; k++) c[k] = 0x90;
     }
     logf("coop: prop sync installed (prop damage vt+0x20 / +0x24 / +0x2C: host decides, joiner replays)");
+    install_roll_sync();
+    install_blast_log();
 }
 // TWO-PC PLAY 20261114 (owner: "props didn't load in later sections as the joiner - shelves, tree trunks, beam posts"):
 // props are matched by ADDRESS (with the vtable as the only check). In mission 1's later sections the two copies'
@@ -3546,14 +4040,17 @@ void coop_partner_shot_restore(void);
 void coop_prop_step(void)
 {
     coop_partner_shot_restore();
+    coop_catchup_step();   // HOT CATCH-UP (host)
     coop_pk_step();
     coop_dup_watch();
+    coop_prop_trace_tick();
     if (g_pr_on != 1 || !g_cfg.coop_role) return;
     if (g_cfg.coop_role == 1 && g_pr_out_n) {
         struct { uint32_t magic, seq, n; PropMsg m[16]; } pk;
         pk.magic = 0x50524C43; pk.seq = 0; pk.n = (uint32_t)g_pr_out_n;
         memcpy(pk.m, g_pr_out, g_pr_out_n * sizeof(PropMsg));
         sendto(g_coop_sock, (const char *)&pk, 12 + pk.n * (int)sizeof(PropMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+        for (int i = 0; i < g_pr_out_n; i++) coop_jr_hit(g_pr_out[i], false, 1);   // the hot catch-up journal
         g_pr_out_n = 0;
     }
     if (g_cfg.coop_role == 2 && g_pr_in_n && g_coop_teardown) {   // the level is being torn down: no replays onto freed props
@@ -3608,7 +4105,24 @@ void coop_prop_step(void)
             uint32_t slot = m.slot == 0x20 || m.slot == 0x24 || m.slot == 0x2C ? m.slot : 0;
             if (!slot) continue;
             g_prr_fn = *(volatile uint32_t *)(uintptr_t)(vt + slot); g_prr_ecx = m.prop;
-            g_pr_replay = 1; coop_thunk_prop_replay(); g_pr_replay = 0;
+            { char t[48]; snprintf(t, sizeof t, "JOINER replay vt+0x%X (before)", slot); coop_prop_trace(m.prop, t); if (slot == 0x2C) { uint32_t aa[7]; for (int i = 0; i < 7; i++) aa[i] = g_prr_a[i]; coop_prop_trace_args(m.prop, "JOINER replay blast", aa); } }
+            // THE BLAST'S REACH (owner, two-PC play 20261210 on -188, mission 1: the fence the canister's blast breaks fell on the host only).
+            // An explosion leaves a pending-blast record IN each object it reaches (prop +0xE0: position, +0xF0 damage, +0xF4 reach, +0xF8
+            // attacker kind, +0x100 delay, +0x101 armed); the object's tick (FUN_001ce790) then calls vt+0x2C with that record as arg 3 and its
+            // fields as args 2 / 4 / 5 / 6 - and the prop blast slot FUN_001e5410 reads the REACH from the object (+0xF4), not from its args.
+            // The joiner replays the host's blast before its own canister blew (piece hits wait up to 100 ms on the host, prop hits do not), so
+            // +0xF4 was still 0 there: the fence (prop 835f3800, 1.40 m from the blast) was out of reach and never broke (local gas6: host reach
+            // 7.92 m, joiner replay 0.00 m; it broke only when the replay happened to come after the joiner's own blast had armed the record).
+            // The replay now puts the host's reach (arg 4 = record +0x14) into +0xF4 for the call.
+            float reach_old = 0, reach = 0; bool reach_set = false;
+            if (slot == 0x2C && m.nargs >= 5) {
+                memcpy(&reach, &m.raw[4], 4);
+                if (reach == reach && reach > 0.0f && reach < 1000.0f && coop_safe_copy(&reach_old, m.prop + 0xF4, 4)) { *(volatile float *)(uintptr_t)(m.prop + 0xF4) = reach; reach_set = true; }
+                static int rl2; if (rl2++ < 20) logf("coop: prop sync: host blast on prop %08x - its reach %.2f m %s (ours was %.2f m)", m.prop, reach, reach_set ? "given to the replay" : "NOT usable", reach_old);
+            }
+            coop_rng_force_begin(m); g_pr_replay = 1; coop_thunk_prop_replay(); g_pr_replay = 0; coop_rng_force_end(m, m.prop, false);   // roll sync
+            if (reach_set) { uint32_t vt2 = 0; if (coop_safe_copy(&vt2, m.prop, 4) && vt2 == 0x0028ED98) *(volatile float *)(uintptr_t)(m.prop + 0xF4) = reach_old; }   // our own pending blast keeps its reach
+            { char t[48]; snprintf(t, sizeof t, "JOINER replay vt+0x%X (after)", slot); coop_prop_trace(m.prop, t); }
             g_pr_stats[2]++;
             static int rl;
             if (rl++ < 40) logf("coop: prop sync: JOINER replayed host damage vt+0x%X on prop %08x", slot, m.prop);
@@ -3620,6 +4134,7 @@ void coop_prop_step(void)
     if (now - last > 30000 && (g_pr_stats[0] | g_pr_stats[1] | g_pr_stats[2])) {
         last = now;
         logf("coop: prop sync: host sent %u | joiner dropped %u replayed %u | host overflow %u", g_pr_stats[0], g_pr_stats[1], g_pr_stats[2], g_pr_stats[3]);
+        if (g_rng_on == 1) logf("coop: roll sync: host rolls sent %u (past 32 in one hit: %u) | joiner rolls given the host's %u, own %u, replays off by count %u", g_rng_stats[0], g_rng_stats[3], g_rng_stats[1], g_rng_stats[2], g_rng_stats[4]);
     }
 }
 void coop_prop_recv(const uint8_t *raw, int len)

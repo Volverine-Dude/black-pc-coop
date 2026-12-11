@@ -1368,6 +1368,12 @@ void coop_ex_apply(uint32_t pobj)
         if (lastc >= 0 && c < lastc && lastc - c <= 3) { g_my_gren += lastc - c; g_my_gren_ms = now; }
         lastc = c;
         if (g_my_gren && now - g_my_gren_ms > 10000) g_my_gren = 0;
+        {   // COOP_TEST_GRENADES=<n> (test, 20261209 mission 1 fence: the playtest's joiner blew the fuel prop with a grenade, a fresh
+            // mission has none): our grenade count is topped up to n in a mission (a throw still counts as ours: the count drops first)
+            static int tg = -2;
+            if (tg == -2) { char e[8] = {0}; tg = GetEnvironmentVariableA("COOP_TEST_GRENADES", e, sizeof e) ? atoi(e) : 0; if (tg > 0) logf("coop: test: grenades topped up to %d (COOP_TEST_GRENADES)", tg); }
+            if (tg > 0 && c < tg && coop_in_mission()) { static uint64_t tl; if (now - tl > 1500) { tl = now; *(volatile uint8_t *)(uintptr_t)(pobj + 0x286) = (uint8_t)tg; lastc = tg; } }
+        }
     }
     if (!g_ex_in_n) return;
     if (pobj < 0x80000000 || pobj >= 0x84000000) { g_ex_in_n = 0; return; }
@@ -2327,6 +2333,74 @@ void coop_xd_test(void)
 // (FUN_001dfa90: a hit along the victim's look = the instakill branch -> FUN_00205c60, the death with styles 3 / 4 offered),
 // attacker = our player. Then for 6 s every change of its link +0x324, life, the death controller's chosen style (+0x554,
 // candidates +0x558 x [+0x57C]) and its animation clip (anim block +0x10) is logged.
+// COOP_KILL_TEST=<s>,<s>,... (test, host; owner 20261208 "test kills" for the hot catch-up): at each time (seconds after
+// the co-op start) the nearest live enemy dies through the game's own stealth instakill (vt+0x48 from behind, as
+// coop_stealth_test) - a real death the enemy sync sees. Up to 16 times.
+extern "C" void coop_kill_test(void)
+{
+    static float ts[16]; static int tn = -1, ti;
+    if (tn < 0) {
+        tn = 0; char e[256] = {0};
+        if (GetEnvironmentVariableA("COOP_KILL_TEST", e, sizeof e)) for (char *p = e; *p && tn < 16;) { ts[tn++] = (float)atof(p); while (*p && *p != ',') p++; if (*p) p++; }
+    }
+    if (ti >= tn || g_cfg.coop_role != 1 || !g_coop_t0) return;
+    uint64_t now = GetTickCount64();
+    if ((float)(now - g_coop_t0) / 1000.0f < ts[ti]) return;
+    uint32_t me = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+    if (me < 0x80000000 || me >= 0x84000000) return;
+    const volatile float *o = (const volatile float *)(uintptr_t)(me + 0xA0);
+    uint32_t mgr = *(volatile uint32_t *)(uintptr_t)0x2D1980;
+    uint32_t arr = (mgr >= 0x80000000 && mgr < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(mgr + 0x79BC) : 0;
+    uint32_t best = 0; float bd = 1e30f;
+    for (int i = 0; arr >= 0x80000000 && arr < 0x84000000 && i < 16; i++) {
+        uint32_t b = *(volatile uint32_t *)(uintptr_t)(arr + 4 * i);
+        if (b < 0x80000000 || b >= 0x84000000 || b == me || b == g_p10_gdst || b == g_coop_self_body) continue;
+        if (*(volatile uint32_t *)(uintptr_t)b != 0x0028C1E8 || !is_enemy(b, me)) continue;
+        if (*(volatile uint32_t *)(uintptr_t)(b + 0x384) != 0) continue;
+        float hp = *(volatile float *)(uintptr_t)(b + 0x2F0);
+        if (!(hp > 0.0f) || hp > 1e30f) continue;
+        const volatile float *f = (const volatile float *)(uintptr_t)(b + 0xA0);
+        float dx = f[0] - o[0], dz = f[2] - o[2], dd = dx * dx + dz * dz;
+        if (dd < bd) { bd = dd; best = b; }
+    }
+    {   // COOP_KILL_FORM=1 (test, 20261211 formation crash): prefer the ONLY member (= leader) of a spawner formation while
+        // another live enemy of that spawner (body +0x10 = the spawner, formation +0xA0) is outside it - the multiplier copy left leading
+        // after its original went into combat. None yet = wait (checked every frame from that time on).
+        static int kf = -1; if (kf < 0) { char e[8] = {0}; kf = GetEnvironmentVariableA("COOP_KILL_FORM", e, sizeof e) && e[0] == '1'; }
+        uint32_t R = *(volatile uint32_t *)(uintptr_t)0x2D1988;
+        for (int i = 0; kf && R >= 0x80000000 && R < 0x84000000 && i < 16; i++) {
+            uint32_t ag = R + 0x2B00 + i * 0x1FE0, F = *(volatile uint32_t *)(uintptr_t)(ag + 0x1EF0);
+            if (F < 0x80000000 || F >= 0x84000000) continue;
+            uint32_t m = *(volatile uint16_t *)(uintptr_t)(F + 0x20), L = *(volatile uint32_t *)(uintptr_t)(F + 0x10);
+            if (!m || (m & (m - 1)) || L != *(volatile uint32_t *)(uintptr_t)(ag + 0x8C)) continue;
+            for (int k = 0; arr >= 0x80000000 && arr < 0x84000000 && k < 16; k++) {
+                uint32_t b = *(volatile uint32_t *)(uintptr_t)(arr + 4 * k);
+                if (b < 0x80000000 || b >= 0x84000000 || b == L || *(volatile uint32_t *)(uintptr_t)b != 0x0028C1E8) continue;
+                if (*(volatile uint32_t *)(uintptr_t)(b + 0x10) + 0xA0 != F || *(volatile uint32_t *)(uintptr_t)(b + 0x384) != 0) continue;   // body +0x10 = its spawner, formation at +0xA0
+                float hp = *(volatile float *)(uintptr_t)(L + 0x2F0);
+                if (*(volatile uint32_t *)(uintptr_t)(L + 0x384) != 0 || !(hp > 0.0f) || hp > 1e30f) continue;
+                logf("coop: kill test: formation %08x - its only member %08x leads while %08x of the same spawner is outside it -> that leader is the target", F, L, b);
+                best = L; bd = 0; break;
+            }
+            if (bd == 0) break;
+        }
+        if (kf && bd != 0) return;
+    }
+    ti++;
+    if (!best) { logf("coop: kill test #%d: no live enemy", ti); return; }
+    alignas(16) static float hv[4] = {0, 0, 0, 1}, dir[4] = {0, 0, 1, 0};   // 16-aligned (movaps)
+    const volatile float *f = (const volatile float *)(uintptr_t)(best + 0xA0), *F = (const volatile float *)(uintptr_t)(best + 0xF0);
+    hv[0] = f[0]; hv[1] = f[1] + 1.2f; hv[2] = f[2];
+    dir[0] = F[0]; dir[1] = F[1]; dir[2] = F[2];
+    float d = 100.0f;
+    uint32_t vt = *(volatile uint32_t *)(uintptr_t)best;
+    g_c7_this = best;
+    for (int k = 0; k < 7; k++) g_c7_a[k] = 0;
+    g_c7_fn = *(volatile uint32_t *)(uintptr_t)(vt + 0x48);
+    g_c7_a[0] = (uint32_t)(uintptr_t)hv; g_c7_a[1] = (uint32_t)(uintptr_t)dir; memcpy((void *)&g_c7_a[2], &d, 4); g_c7_a[3] = me;
+    logf("coop: kill test #%d: enemy %08x (id %08x) at %.1f %.1f %.1f, %.1f m away, dies now", ti, best, coop_enid_of(best), f[0], f[1], f[2], sqrtf(bd));
+    coop_thunk_call7();
+}
 extern "C" void coop_stealth_test(void)   // C linkage: declared in coop.cpp's extern "C" block
 {
     static int at = -2; static uint32_t victim; static uint64_t t_kill; static uint32_t brought; static uint64_t t_bring;

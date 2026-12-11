@@ -795,7 +795,7 @@ void coop_update_gates(void)
         if (!g_cfg.msg_test) want = nullptr;
         coop_hint_tick(want);
     }
-    uint32_t hide = g_coop_downed;
+    uint32_t hide = g_coop_downed || g_hot_spect;   // + the hot join spectator
     if (g_cfg.hide_test) hide = (GetTickCount64() - g_coop_t0) >= 70000;
     static uint32_t last;
     if (hide != last) { last = hide; logf("coop: downed view: HUD + viewmodel %s", hide ? "HIDDEN" : "shown"); }
@@ -967,6 +967,124 @@ extern "C" void __cdecl coop_formation_guard(uint32_t action)
     if (n++ < 20) logf("coop: formation guard: brain %08x (body %08x) had a formation %08x with nothing to follow - follows itself",
                        brain, body, *(volatile uint32_t *)(uintptr_t)(brain + 0x1EF0));
 }
+// FORMATION LEAVE MIRROR (two-PC play 20261210 on -189, joiner crash 0x1955a1 in FUN_001954E0: [[leader+0x324]+0x41] with
+// the formation leader's +0x324 = 0). The game's formation owners: a spawner (interface vt 0x28EBFC: join FUN_001A1760 /
+// leave FUN_001A17C0, formation at this + 0x50) and a team / squad (vt 0x28CBF0: join FUN_001A1820 / leave FUN_001A1930,
+// formation [this + 0x90]). A formation: +0x10 leader body, +0x20 16-bit agent mask (agent index = brain +0x1F04);
+// FUN_0018FC10 recomputes it from the REAL agents (R + 0x2B00 + i * 0x1FE0) - with no member left the leader is NOT
+// touched. A soldier leaves its spawner's formation when its top AI state ends (FUN_0018B060, a membership component
+// inside the brain: +4 owner, +8 brain) - alive (combat starts) or at its death (FUN_001CC980).
+// CAUSE (local trace form_f2, mission 1, copies x2): on the joiner a puppet's body runs on our PRIVATE copy of its brain,
+// so that state change called the leave with the PRIVATE copy (its +8 is rebased): the formation dropped the original's
+// bit, but the REAL agent kept +0x1EF0 = the formation - and the real agent's brain step (FUN_001954E0, the think is
+// skipped, this step is not) still reads [formation + 0x10]. The ENEMY MULTIPLIERS copy from the same spawner became the
+// only member and the leader; when it died, the mask went to 0 and the leader stayed the dead copy -> despawned
+// (+0x324 = 0) -> the original's step crashed (play: original 801e57a0 / copy 801e9760, killed 2 s before the crash; the
+// host's leave runs on the real agent: 91.872 "agent 8013f320" vs the joiner's 92.147 "agent 0ef32890").
+// FIX: a leave called with one of our private copies applies the leave's own agent-side reset (+0x1ED0, +0x1EE0..+0x1EEC,
+// +0x1EF0, +0x1EC8) to the real agent too, when that agent still points at the formation being left - the same state the
+// host has. COOP_FORM_MIRROR=0 = off. Diagnostic: COOP_FORM_TRACE=1 logs every join / leave with its caller and
+// coop_form_watch every formation whose leader / mask changes.
+volatile uint32_t g_ft_on = 0xFFFFFFFF, g_ft_out[4];
+static bool coop_ft_on(void)
+{
+    if (g_ft_on == 0xFFFFFFFF) { char e[8] = {0}; g_ft_on = GetEnvironmentVariableA("COOP_FORM_TRACE", e, sizeof e) && e[0] == '1'; }
+    return g_ft_on == 1;
+}
+static uint32_t ft_rd(uint32_t a) { uint32_t v = 0; if (a >= 0x80000000 && a < 0x84000000) coop_safe_copy(&v, a, 4); return v; }
+static uint32_t ft_rdh(uint32_t a) { uint32_t v = 0; if (a >= 0x10000) coop_safe_copy(&v, a, 4); return v; }   // heap too (private copies)
+extern "C" void __cdecl coop_form_trace(uint32_t kind, uint32_t self, uint32_t agent, uint32_t ret)
+{
+    static const char *nm[4] = {"spawner JOIN", "spawner LEAVE", "team JOIN", "team LEAVE"};
+    uint32_t f = kind < 2 ? self + 0x50 : ft_rd(self + 0x90);
+    uint32_t mask = ft_rd(f + 0x20) & 0xFFFF, lead = ft_rd(f + 0x10), body = ft_rdh(agent + 0x8C), idx = ft_rdh(agent + 0x1F04);
+    if (coop_ft_on()) {
+        static uint32_t n;
+        if (n++ < 400) logf("coop: form trace: %s owner %08x formation %08x | agent %08x idx %u body %08x | before: leader %08x (link %08x life %u) mask %04x | caller %08x",
+                            nm[kind & 3], self, f, agent, idx, body, lead, ft_rd(lead + 0x324), ft_rd(lead + 0x384), mask, ret);
+    }
+    if (!(kind & 1) || !g_cfg.coop_role || !f) return;   // the mirror: leaves only
+    if (agent >= 0x80000000 && agent < 0x84000000) return;   // a real agent: the game's own call does it all
+    static int mir = -1;
+    if (mir < 0) { char e[8] = {0}; mir = !(GetEnvironmentVariableA("COOP_FORM_MIRROR", e, sizeof e) && e[0] == '0'); logf("coop: formation leave mirror %s", mir ? "ON" : "OFF (COOP_FORM_MIRROR=0)"); }
+    if (!mir) return;
+    uint32_t orig = 0;
+    for (int i = 0; i < 128 && !orig; i++) if (g_pl_all[i].link == agent) orig = g_pl_all[i].orig;
+    if (orig < 0x80000000 || orig >= 0x84000000) return;   // not one of our private copies
+    if (ft_rd(orig + 0x1F04) != idx || ft_rd(orig + 0x1EF0) != f) return;   // another slot, or the real agent is not in this formation
+    volatile uint32_t *a = (volatile uint32_t *)(uintptr_t)orig, *z = (volatile uint32_t *)(uintptr_t)0x2F4570;
+    a[0x1ED0 / 4] = 0;
+    a[0x1EE0 / 4] = z[0]; a[0x1EE4 / 4] = z[1]; a[0x1EE8 / 4] = z[2]; a[0x1EEC / 4] = z[3];
+    a[0x1EF0 / 4] = 0;
+    a[0x1EC8 / 4] = 0xFFFFFFFF;
+    static uint32_t nl;
+    if (nl++ < 40) logf("coop: formation: %s of formation %08x through our private copy %08x - its real agent %08x (body %08x) leaves too (the host's leave runs on the real agent; leader %08x, mask %04x)",
+                        kind < 2 ? "spawner leave" : "team leave", f, agent, orig, body, lead, mask);
+}
+#define FT_THUNK(K) __declspec(naked) void coop_thunk_ft##K() { __asm { pushad } __asm { push dword ptr [esp + 32] } \
+    __asm { push dword ptr [esp + 40] } __asm { push ecx } __asm { push K } __asm { call coop_form_trace } __asm { add esp, 16 } \
+    __asm { popad } __asm { push ebp } __asm { mov ebp, esp } __asm { and esp, 0FFFFFFF0h } __asm { jmp dword ptr [g_ft_out + K * 4] } }
+FT_THUNK(0) FT_THUNK(1) FT_THUNK(2) FT_THUNK(3)
+void install_form_trace(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    const uint32_t at[4] = {0x001A1760, 0x001A17C0, 0x001A1820, 0x001A1930};
+    void (*th[4])() = {coop_thunk_ft0, coop_thunk_ft1, coop_thunk_ft2, coop_thunk_ft3};
+    const uint8_t expect[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0};
+    for (int k = 0; k < 4; k++) {
+        if (!(k & 1) && !coop_ft_on()) continue;   // the joins: only for the trace; the leaves carry the mirror
+        uint32_t site = xbe_va(at[k]); auto *code = (uint8_t *)(uintptr_t)site;
+        if (memcmp(code, expect, 6) != 0) { logf("coop: formation hooks: bytes differ at %08x - not hooked", at[k]); continue; }
+        g_ft_out[k] = site + 6;
+        int32_t rel = (int32_t)((uintptr_t)th[k] - (site + 5));
+        code[0] = 0xE9; memcpy(code + 1, &rel, 4); code[5] = 0x90;
+    }
+    logf("coop: formation leave hooks installed at FUN_001A17C0 / FUN_001A1930 (private-copy leave mirror)%s", coop_ft_on() ? " + form trace (joins, leader watch)" : "");
+}
+void coop_form_watch(void)
+{
+    if (!coop_ft_on()) return;
+    uint32_t R = *(volatile uint32_t *)(uintptr_t)0x2D1988;
+    if (R < 0x80000000 || R >= 0x84000000) return;
+    static uint32_t seen_f[32], seen_l[32], seen_m[32]; static int seen_n;
+    static uint32_t last_R; if (R != last_R) { last_R = R; seen_n = 0; }
+    uint32_t fs[16]; int nf = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t f = ft_rd(R + 0x2B00 + i * 0x1FE0 + 0x1EF0);
+        if (!f) continue;
+        bool have = false; for (int k = 0; k < nf; k++) if (fs[k] == f) have = true;
+        if (!have) fs[nf++] = f;
+    }
+    {   // the crash's state: an agent whose brain still names a formation it is not a member of (logged once per agent + formation)
+        static uint32_t seen[16]; static uint32_t nn;
+        for (int i = 0; i < 16; i++) {
+            uint32_t a = R + 0x2B00 + i * 0x1FE0, f = ft_rd(a + 0x1EF0);
+            if (!f || (ft_rd(f + 0x20) >> i & 1)) { if (!f) seen[i] = 0; continue; }
+            if (seen[i] == f) continue;
+            seen[i] = f;
+            uint32_t L = ft_rd(f + 0x10);
+            if (nn++ < 60) logf("coop: form watch: STALE - agent %08x (body %08x) names formation %08x but is not in its mask %04x | leader %08x (link %08x life %u weapon %08x)",
+                                a, ft_rd(a + 0x8C), f, ft_rd(f + 0x20) & 0xFFFF, L, ft_rd(L + 0x324), ft_rd(L + 0x384), ft_rd(L + 0x29C));
+        }
+    }
+    static uint32_t nl;
+    for (int k = 0; k < nf; k++) {
+        uint32_t f = fs[k], lead = ft_rd(f + 0x10), mask = ft_rd(f + 0x20) & 0xFFFF;
+        int s = -1; for (int j = 0; j < seen_n; j++) if (seen_f[j] == f) s = j;
+        if (s >= 0 && seen_l[s] == lead && seen_m[s] == mask) continue;
+        if (s < 0) { if (seen_n >= 32) continue; s = seen_n++; seen_f[s] = f; }
+        seen_l[s] = lead; seen_m[s] = mask;
+        char mem[200]; int p = 0; mem[0] = 0;
+        for (int i = 0; i < 16 && p < 180; i++) if (mask >> i & 1) {
+            uint32_t a = R + 0x2B00 + i * 0x1FE0, b = ft_rd(a + 0x8C);
+            p += sprintf_s(mem + p, sizeof mem - p, " %d:%08x(f %08x life %u)", i, b, ft_rd(a + 0x1EF0), ft_rd(b + 0x384));
+        }
+        if (nl++ < 600) logf("coop: form watch: formation %08x leader %08x (link %08x life %u weapon %08x) mask %04x | members%s",
+                             f, lead, ft_rd(lead + 0x324), ft_rd(lead + 0x384), ft_rd(lead + 0x29C), mask, mem);
+    }
+}
 __declspec(naked) void coop_thunk_formation()
 {
     __asm {
@@ -1047,7 +1165,7 @@ extern "C" void coop_think_pre(uint32_t owner, uint32_t brain_edi)
             coop_safe_copy(&vt, bb, 4) && vt == 0x0028C1E8) brain = cand;
     }
     if (g_cap_on == 0xFFFFFFFF) { char e[8] = {0}; g_cap_on = !(GetEnvironmentVariableA("COOP_CLONE_AS_PLAYER", e, sizeof e) && e[0] == '0'); }
-    if (!g_cap_on || g_cfg.coop_role != 1) return;
+    if (!g_cap_on || g_cfg.coop_role != 1 || g_partner_gone || coop_peer_spectating()) return;   // playing alone: the parked clone is nobody's target
     uint32_t c = g_p10_gdst;
     if (c < 0x80000000 || c >= 0x84000000 || brain < 0x80000000 || brain >= 0x84000000) return;
     uint32_t body = 0, R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0, kind = 0, life = 1;

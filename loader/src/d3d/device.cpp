@@ -1830,6 +1830,32 @@ static void coop_partner_tag(const RECT &pic, float a)
         logf("coop: partner tag: drawn at %.3f %.3f of the picture (head %.1f %.1f %.1f, alpha %.2f)", f[0], f[1], head[0], head[1], head[2], a);
 }
 
+// THE ROOM CODE (owner 20261208, hot joining: "the room code is visible in the pause menu"): "ROOM CODE: ABCDEF" in a plate
+// at the top of the picture while the in-level pause menu is up in a session made from a lobby (fe/coop_menu.cpp
+// coop_room_code) - a player who wants to join a running game types it on JOIN GAME > LAN.
+static void coop_pause_code(const RECT &pic)
+{
+    if (!coop_font_load(g_font_small, L"Small.bin")) return;
+    char t[40];
+    snprintf(t, sizeof t, "ROOM CODE: %s", coop_room_code());
+    int pw = pic.right - pic.left, ph = pic.bottom - pic.top;
+    float s = ph / 480.0f * 1.15f;
+    float w = coop_font_width(g_font_small, t, s), cap = 11.0f * s;
+    float x = pic.left + (pw - w) / 2, y = pic.top + ph * 0.045f;
+    float l = x - 10.0f * s, r = x + w + 10.0f * s, tp = y - 5.0f * s, b = y + cap + 6.0f * s;
+    D3DCOLOR bc = 0xB0000000;
+    std::vector<CoopFontV> band = {{l, tp, 0, 1, bc, 0, 0}, {r, tp, 0, 1, bc, 0, 0}, {l, b, 0, 1, bc, 0, 0},
+                                   {r, tp, 0, 1, bc, 0, 0}, {r, b, 0, 1, bc, 0, 0}, {l, b, 0, 1, bc, 0, 0}};
+    std::vector<CoopFontV> txt;
+    coop_font_quads(txt, g_font_small, t, x + 1.5f * s, y + 1.5f * s, s, 0xC0000000);
+    coop_font_quads(txt, g_font_small, t, x, y, s, 0xFFFFFFFF);
+    const CoopFont *fonts[1] = {&g_font_small};
+    const std::vector<CoopFontV> *lists[1] = {&txt};
+    coop_font_draw(band, fonts, lists, 1);
+    static uint32_t n;
+    if (n++ == 0) logf("coop: pause menu: room code %s shown", coop_room_code());
+}
+
 void D3DDevice_Swap_after_compose()
 {
     // Route B: draw the marker (the streamed host / guest role) and the pilot clone's
@@ -1865,15 +1891,17 @@ void D3DDevice_Swap_after_compose()
     bool rv_fresh = g_coop_host_ms && nowm - g_coop_host_ms <= 400;
     int rv_bar = g_coop_downed ? (rv_fresh && !g_coop_bled ? (int)g_coop_peer_revive : 0) : g_coop_revive_prog;
     if (g_coop_mission_failed) rv_bar = 0;
+    bool code_on = g_cfg.coop_role && coop_in_mission() && coop_game_paused() && coop_room_code()[0];   // the room code
     float tag_a = coop_in_mission() && !g_coop_mission_failed && !g_coop_teardown && !coop_game_paused() ? coop_partner_tag_alpha() : 0.0f;
-    if (!marker_on && !clone_on && !downed_hud && !g_gunmark_on && !g_cfg.role_label && !hm_on && !notes_on && !rv_bar && !(tag_a > 0.0f)) return;
+    if (!marker_on && !clone_on && !downed_hud && !g_gunmark_on && !g_cfg.role_label && !hm_on && !notes_on && !rv_bar && !(tag_a > 0.0f) && !code_on) return;
     RECT frame, pic;
     host3d::frame_layout(&frame, &pic);
     int pw = pic.right - pic.left, ph = pic.bottom - pic.top;
     if (pw < 8 || ph < 8) return;
     if (g_cfg.role_label && host3d::dev()) coop_role_label(pic);
     if ((g_coop_lobby_banner[0][0] || g_coop_lobby_banner[1][0] || g_coop_lobby_banner[2][0]) && host3d::dev()) coop_lobby_banners(pic);   // the co-op lobby
-    if (tag_a > 0.0f && host3d::dev()) coop_partner_tag(pic, tag_a);   // under the banners and notes
+    if (tag_a > 0.0f && host3d::dev()) coop_partner_tag(pic, tag_a);
+    if (code_on && host3d::dev()) coop_pause_code(pic);   // under the banners and notes
     if (hm_on && host3d::dev()) coop_hitmarker(pic);
     if (rv_bar && host3d::dev()) coop_revive_bar(pic, rv_bar / 1000.0f, g_coop_downed ? "BEING REVIVED" : "REVIVING");
     // the shared cinematic skip (fe/coop_menu.cpp): drawn over the briefing video

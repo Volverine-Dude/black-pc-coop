@@ -48,6 +48,21 @@ bool movies_playing()   // co-op code (fe/coop_menu.cpp): the same test as movie
     return movie_playing();
 }
 
+int movies_state()
+{
+    const uint8_t *p = g_cfg.supported_build ? player() : nullptr;
+    return p ? *(const int32_t *)(p + kState) : -1;
+}
+void movies_stop(const char *why)
+{
+    uint8_t *p = g_cfg.supported_build ? player() : nullptr;
+    if (!p) return;
+    int32_t st = *(const int32_t *)(p + kState);
+    if (st == 0x37 || st == 0 || (*(const uint32_t *)(p + kFlags) & 1) || p[kStop]) return;   // idle, a looping background, or stopping
+    p[kStop] = 1;   // what the game's own stop does (FUN_001F3610)
+    char nm[64]; memcpy(nm, p + kName, sizeof nm - 1); nm[sizeof nm - 1] = 0;
+    logf("movies: stopped %s (state %x) - %s", nm, st, why);
+}
 const char *movies_name()   // co-op code: the file name of the movie that plays (player + 0x84)
 {
     static char name[64];

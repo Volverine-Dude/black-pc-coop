@@ -19,6 +19,7 @@
 //   from the pause menu, RestartMission from MISSION FAILED; fe/calls.cpp).
 // A start from MISSION SELECT begins at the mission's start as before; a new checkpoint replaces the file.
 #include "checkpoints.h"
+#include "coop/coop.h"
 
 #include "common.h"
 #include "fe/vars.h"
@@ -66,7 +67,56 @@ uint32_t block_size()
 
 std::wstring file() { return g_cfg.hdd_dir + L"\\checkpoint.bin"; }
 
-void publish() { fe_int_set("FEPCHasCheckpoint", g_snap.have ? 1 : 0); }
+// (BLACK_TEST_CHECKPOINT=1, a test: no CONTINUE LAST GAME row - scripted menu presses stay where they were)
+void publish() { fe_int_set("FEPCHasCheckpoint", g_snap.have && !(getenv("BLACK_TEST_CHECKPOINT") && getenv("BLACK_TEST_CHECKPOINT")[0] == '1') ? 1 : 0); }
+
+// HOT JOINING: the host's in-memory snapshot of the running co-op mission (cpt_taken in a session), and the one a hot
+// joiner received - g_use_coop: the next start takes g_coop_snap instead of the file's
+Snapshot g_coop_snap;
+bool g_use_coop;
+const Snapshot &cur() { return g_use_coop ? g_coop_snap : g_snap; }
+
+void to_bytes(const Snapshot &s, std::vector<uint8_t> &out)
+{
+    out.clear();
+    auto put = [&](const void *p, size_t n) { out.insert(out.end(), (const uint8_t *)p, (const uint8_t *)p + n); };
+    auto put32 = [&](uint32_t v) { put(&v, 4); };
+    put32(kMagic);
+    put32((uint32_t)s.mission);
+    put32((uint32_t)s.level);
+    put32((uint32_t)s.difficulty);
+    put32((uint32_t)s.index);
+    put(&s.time, 4);
+    put(s.record, sizeof s.record);
+    put32((uint32_t)s.block.size());
+    put(s.block.data(), s.block.size());
+    put32((uint32_t)s.table.size());
+    put(s.table.data(), s.table.size());
+    put(s.stats, sizeof s.stats);
+}
+
+bool from_bytes(const uint8_t *p, size_t len, Snapshot &s)
+{
+    size_t at = 0;
+    bool ok = true;
+    auto get = [&](void *d, size_t n) { if (ok && at + n <= len) { memcpy(d, p + at, n); at += n; } else ok = false; };
+    auto get32 = [&]() { uint32_t v = 0; get(&v, 4); return v; };
+    ok = get32() == kMagic;
+    s.mission = (int)get32();
+    s.level = (int)get32();
+    s.difficulty = (int)get32();
+    s.index = (int)get32();
+    get(&s.time, 4);
+    get(s.record, sizeof s.record);
+    uint32_t n = get32();
+    if (ok && n < 0x10000) { s.block.resize(n); get(s.block.data(), n); } else ok = false;
+    n = get32();
+    if (ok && n < 0x100000) { s.table.resize(n); get(s.table.data(), n); } else ok = false;
+    get(s.stats, sizeof s.stats);
+    if (!ok || s.mission < 0 || s.mission > 7 || s.difficulty < 0 || s.difficulty > 3) return false;
+    s.have = true;
+    return true;
+}
 
 void save()
 {
@@ -178,7 +228,7 @@ __declspec(naked) void player_thunk()
 
 extern "C" void __cdecl cpt_taken(uint8_t *record)
 {
-    if (g_cfg.coop_role) return;   // co-op merge (owner: 0.4.0's solo features stay out of co-op): no file from a co-op mission
+    if (g_cfg.coop_role == 2) return;   // co-op merge (owner: 0.4.0's solo features stay out of co-op): no file from a co-op mission
     uint8_t *g = game(), *w = world();
     if (!g || !w || !record) return;
     Snapshot s;
@@ -201,6 +251,13 @@ extern "C" void __cdecl cpt_taken(uint8_t *record)
         return;
     }
     s.have = true;
+    if (g_cfg.coop_role) {   // the co-op HOST: kept in memory for a hot joiner (no file, the player's own CONTINUE stays theirs)
+        g_coop_snap = s;
+        logf("checkpoints: co-op: checkpoint %d of mission %d kept in memory for a hot joiner (block %u bytes, table %u bytes)",
+             s.index, s.mission, (unsigned)s.block.size(), (unsigned)s.table.size());
+        coop_journal_mark();   // the hot catch-up replays the objective actions after this one
+        return;
+    }
     g_snap = s;
     save();
     publish();
@@ -210,7 +267,11 @@ extern "C" void __cdecl cpt_taken(uint8_t *record)
 
 extern "C" void __cdecl cpt_world_init(uint8_t *g)
 {
-    const Snapshot &s = g_snap;
+    if (g_cfg.coop_role == 1 && g_coop_snap.have && !g_use_coop && at<uint8_t>(0x002F3BF8) == 0) {
+        g_coop_snap = Snapshot{};   // a fresh start (no checkpoint of its own): the host's snapshot of the run before goes
+        logf("checkpoints: co-op: a fresh mission start - the host's in-memory checkpoint is dropped");
+    }
+    const Snapshot &s = cur();
     // test: BLACK_TEST_CHECKPOINT=1 - the first mission start (a scripted one, COOP_FORCE_LEVEL) begins at the kept
     // checkpoint, whatever difficulty the script picked (scripted runs reaching a place a ghost route cannot: its
     // level parts load with the mission's scripts)
@@ -226,8 +287,9 @@ extern "C" void __cdecl cpt_world_init(uint8_t *g)
         *(int32_t *)(g + 0x2014C) = s.difficulty;
     }
     if (!s.have || own || g[0x2020C] != s.level || *(int32_t *)(g + 0x2014C) != s.difficulty) {
-        logf("checkpoints: CONTINUE LAST GAME, but this start is not its mission (level %d / %d, difficulty %d / %d, own %d)",
+        logf("checkpoints: %s, but this start is not its mission (level %d / %d, difficulty %d / %d, own %d)", g_use_coop ? "HOT JOIN" : "CONTINUE LAST GAME",
              g[0x2020C], s.level, *(int32_t *)(g + 0x2014C), s.difficulty, (int)own);
+        g_use_coop = false;
         return;
     }
     g[0x2020D] = (uint8_t)s.index;
@@ -239,7 +301,7 @@ extern "C" void __cdecl cpt_player_init(uint8_t *player)
 {
     if (!g_pending) return;
     g_pending = false;
-    const Snapshot &s = g_snap;
+    const Snapshot &s = cur();
     uint8_t *w = world();
     uint8_t *record = player + 0x3C0;
     uint32_t blk = *(uint32_t *)(record + 0x50); // the record's block stays where this level put it
@@ -256,8 +318,13 @@ extern "C" void __cdecl cpt_player_init(uint8_t *player)
     at<float>(0x002F3BF4) = s.time;
     at<uint8_t>(0x002F3BF8) = 1;
     at<int32_t>(0x002EC464) = 1;
-    logf("checkpoints: restored checkpoint %d (block %s, table %s)", s.index, block_ok ? "copied" : "size differs, left",
-         table_ok ? "copied" : "size differs, left");
+    logf("checkpoints: restored %scheckpoint %d (block %s, table %s)", g_use_coop ? "the HOST's (hot join) " : "", s.index,
+         block_ok ? "copied" : "size differs, left", table_ok ? "copied" : "size differs, left");
+    if (g_use_coop) { g_use_coop = false; g_coop_snap = Snapshot{}; }
+    else if (g_cfg.coop_role == 1) {   // the co-op HOST started at a checkpoint: that one is the latest a hot joiner can get
+        g_coop_snap = s;
+        logf("checkpoints: co-op: the host starts at checkpoint %d - kept in memory for a hot joiner", s.index);
+    }
 }
 
 void install_checkpoints()
@@ -308,6 +375,7 @@ void checkpoints_continue()
 
 void checkpoints_drop(const char *why)
 {
+    if (g_coop_snap.have && !g_use_coop) { g_coop_snap = Snapshot{}; logf("checkpoints: co-op: %s - the in-memory checkpoint is dropped", why); }
     if (!g_snap.have) return;
     g_snap = Snapshot{};
     _wremove(file().c_str());
@@ -318,4 +386,24 @@ void checkpoints_drop(const char *why)
 void checkpoints_page(const char *page)
 {
     if (_strnicmp(page, "ResultsScreen", 13) == 0 || _strnicmp(page, "MissionComplete", 15) == 0) checkpoints_drop("mission complete");
+}
+
+bool checkpoints_coop_pack(std::vector<uint8_t> &out)
+{
+    out.clear();
+    uint8_t *g = game();
+    if (!g_installed || !g_coop_snap.have || !g || g[0x2020C] != g_coop_snap.level || *(int32_t *)(g + 0x2014C) != g_coop_snap.difficulty) return false;
+    to_bytes(g_coop_snap, out);
+    return true;
+}
+
+bool checkpoints_coop_use(const uint8_t *data, size_t n)
+{
+    Snapshot s;
+    if (!g_installed || !from_bytes(data, n, s)) { logf("checkpoints: HOT JOIN: the host's snapshot (%u bytes) is not usable", (unsigned)n); return false; }
+    g_coop_snap = s;
+    g_use_coop = true;
+    g_requested = true;
+    logf("checkpoints: HOT JOIN: the next start begins at the host's checkpoint %d (mission %d, difficulty %d)", s.index, s.mission, s.difficulty);
+    return true;
 }

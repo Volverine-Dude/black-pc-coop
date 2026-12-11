@@ -1,5 +1,15 @@
 // Co-op module (LAN): additive hooks on top of the loader. See coop.cpp for the plan and facts.
 #pragma once
+#include <cstdint>
+extern volatile int g_partner_gone;
+void coop_start_alone();                  // coop/coop_session.cpp: the host starts a mission with nobody in the lobby (plays alone)
+const char *coop_room_code();
+extern volatile int g_coop_hot_join;      // coop_session.cpp: JOINER, joining a running game - set until our level is loaded
+void coop_hot_accept(uint32_t ip);
+void coop_journal_mark();
+extern volatile int g_hot_spect;          // coop_session.cpp: JOINER, spectating after a hot join until the host's checkpoint / objective
+bool coop_peer_spectating();              // coop_session.cpp: HOST, the hot joiner still spectates (its CLHS is fresh)
+void coop_hot_go(const char *why);        // coop_session.cpp: HOST, a checkpoint / a completed objective - the spectator joins                 // coop/coop_level.cpp: HOST, a checkpoint was kept (checkpoints.cpp) - the hot catch-up's objectives start after it        // coop/coop.cpp: HOST, a hot joiner got the snapshot - it becomes our partner   // fe/coop_menu.cpp: this session's lobby code ("" = none, e.g. a command-line session)   // coop_session.cpp: the host plays on alone (the partner left mid-level)
 
 #include <cstdint>
 

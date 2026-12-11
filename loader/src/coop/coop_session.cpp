@@ -2,6 +2,7 @@
 // loading barrier, heartbeat.
 // Split out of coop.cpp (2026-11-30); shared declarations in coop_internal.h.
 #include "coop/coop_internal.h"
+#include <cmath>
 void coop_open_pause_page()
 {
     g_pp_fe = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D199C);
@@ -346,6 +347,8 @@ void install_restart_rule(void)
 }
 // a restart begins: nobody is downed any more and the mission is no longer failed (mf7: the flags survived
 // the reload -> both still "downed" -> the failed screen came straight back)
+static uint64_t g_peer_spect_ms, g_hot_go_ms;   // the hot join spectator (below)
+static int g_pg_parked;                         // the parked clone (below)
 void coop_restart_reset(void)
 {
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
@@ -354,6 +357,19 @@ void coop_restart_reset(void)
     if (S >= 0x80000000 && S < 0x84000000 && coop_safe_copy(&cur, S + 0x21070, 4) && cur >= 0x80000000 && cur < 0x84000000)
         *(volatile uint32_t *)(uintptr_t)(cur + 0xC) &= ~1u;
     logf("coop: restart: downed / mission failed state cleared");
+    coop_pup_release_all("restart");
+    // owner (two-PC play 20261208 on -183): "if a joiner hot joins and the host dies then restarts the mission, the joiner is
+    // still stuck in spectating" - the go waits for a checkpoint / an objective that a restart takes back to the start. A
+    // restart (pause RESTART, the failed screen's RESTART / CONTINUE; both roles run this) brings both players in: the joiner's
+    // spectating ends where the restart puts it, the host stops treating it as a spectator.
+    if (g_hot_spect) {
+        g_hot_spect = 0;
+        strncpy(g_coop_info_msg, "YOU JOINED THE GAME", sizeof g_coop_info_msg - 1);
+        g_coop_info_msg_until = GetTickCount64() + 5000;
+        logf("coop: HOT JOIN: a restart - spectating ends, we play from the restart");
+    }
+    if (g_peer_spect_ms || g_hot_go_ms) { g_peer_spect_ms = 0; g_hot_go_ms = 0; g_pg_parked = 0; logf("coop: HOT JOIN: a restart - the spectating joiner plays from the restart too"); }
+    coop_journal_clear("restart");
     coop_sync_flush("restart");
     coop_out_pose_end(0); coop_out_pose_end(1);
     g_out_pose_block_until = GetTickCount64() + 3000;   // the partner's last "out" packets are still on the way   // the OUT poses end now, while their bodies still live (the clip lock let go)
@@ -409,14 +425,14 @@ void coop_mission_fail_step(uint32_t obj)
     }
     if (g_cfg.coop_role != 1) return;
     static uint64_t both_since; static int sent;
-    bool both = g_coop_downed && g_coop_peer_downed && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 2000;
+    bool both = g_coop_downed && ((g_coop_peer_downed && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 2000) || g_partner_gone || coop_peer_spectating());
     if (!both) { both_since = 0; sent = 0; return; }
-    if (!both_since) { both_since = GetTickCount64(); logf("coop: BOTH players downed - mission failed in 1.5 s"); }
+    if (!both_since) { both_since = GetTickCount64(); logf(g_partner_gone ? "coop: DOWNED with no partner (playing alone) - mission failed in 1.5 s" : "coop: BOTH players downed - mission failed in 1.5 s"); }
     if (sent || GetTickCount64() - both_since < 1500) return;
     sent = 1;
     struct { uint32_t magic; } m = {0x464D4C43};
     for (int r = 0; r < 3; r++) sendto(g_coop_sock, (const char *)&m, sizeof m, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
-    coop_set_mission_failed("both players downed");
+    coop_set_mission_failed(g_partner_gone ? "downed with no partner" : "both players downed");
 }
 void coop_mf_apply(void)
 {
@@ -707,11 +723,13 @@ void coop_session_end(int reason)
 {
     if (g_session_over || !g_cfg.coop_role) return;
     g_session_over = true;
+    g_partner_gone = 0; g_coop_hot_join = 0; g_hot_wait_ms = 0; g_hot_spect = 0;
     // owner (two-PC play 20261130 on -132): the menus kept the DOWNED banner of a player who was down when the mission was
     // left - nobody is downed once the session is over
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
     if (coop_in_mission()) g_coop_teardown = 1;   // a level is being quit (pause QUIT, the partner left): no AI update until the next load
-    coop_sync_flush("session end / quit");   // owner 20261207: "does the prop-sync also flush when you quit the game ... finished a level"
+    coop_sync_flush("session end / quit");
+    coop_pup_release_all("session end / quit");   // owner 20261207: "does the prop-sync also flush when you quit the game ... finished a level"
     {   // rs5: a quit from the pause menu leaves it without the unpause request too - drop the menu-only pause's input block
         uint32_t I = *(volatile uint32_t *)(uintptr_t)0x002D45E8;
         if (I >= 0x80000000 && I < 0x84000000) *(volatile uint8_t *)(uintptr_t)(I + 0xAEC) = 0;
@@ -768,6 +786,7 @@ void coop_return_to_lobby(int partner)
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
     g_coop_teardown = 1;   // no AI update / weapon re-arm while the level is torn down (as the session-end quit)
     coop_sync_flush("RETURN TO LOBBY");
+    coop_pup_release_all("RETURN TO LOBBY");
     {   // rs5: leaving from the pause menu skips the unpause request - drop the menu-only pause's input block
         uint32_t I = *(volatile uint32_t *)(uintptr_t)0x002D45E8;
         if (I >= 0x80000000 && I < 0x84000000) *(volatile uint8_t *)(uintptr_t)(I + 0xAEC) = 0;
@@ -781,6 +800,15 @@ void coop_return_to_lobby(int partner)
     ((Handler)(uintptr_t)xbe_va(failed ? 0x00124750 : 0x00124850))("");
     g_coop_mission_failed = 0;
 }
+static void coop_partner_gone(int reason);
+// a mission is on its way but not in play: its briefing / a cutscene movie (FE page FMVPlayer), its load, the loading barrier
+bool coop_mission_starting()
+{
+    if (g_load_seq > g_load_base && !g_load_go_ms) return true;   // from a load's start until the barrier lets the level start
+    uint32_t fe = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D199C);
+    const char *page = fe ? (const char *)(uintptr_t)(fe + 0x3840) : "";
+    return _strnicmp(page, "FMVPlayer", 9) == 0;
+}
 // the front end's poll (fe/coop_menu.cpp): what the play tick cannot do because it does not run
 void coop_menu_control_step()
 {
@@ -790,15 +818,177 @@ void coop_menu_control_step()
     // the menus (a lobby after a mission) and only set g_quit_in - the session end ran in the play tick alone. Now it ends
     // here too: co-op off, the title with "YOUR PARTNER LEFT THE CO-OP SESSION".
     if (g_quit_in && !coop_in_mission()) {
+        // hot joining test 20261208 (hj4): the joiner left while the HOST waited at the loading barrier - "in the menus"
+        // ended the host's session. A mission on its way (the briefing / a cutscene movie, the load, the barrier) is part
+        // of the game: the host plays on alone there too.
+        if (g_cfg.coop_role == 1 && coop_mission_starting()) {
+            static int al = -1;
+            if (al < 0) { char e[8] = {0}; al = !(GetEnvironmentVariableA("COOP_PLAY_ALONE", e, sizeof e) && e[0] == '0'); }
+            if (al) { coop_partner_gone(1); return; }
+        }
         logf("coop: session: the partner left while we are in the menus - the session ends here too");
         coop_session_end(1);
     }
 }
-// play tick: the partner left (or went silent for 20 s) while we are in a level -> quit it here
+// PLAY ON ALONE (owner 20261208, hot joining step 1: "if a joiner exits the current game, the game doesn't end for the host,
+// it continues and tells the host the partner left"). The HOST in a level whose partner left (CLQT) or went silent for 20 s
+// no longer quits it: the session stays on (role, sockets, the lobby code - a new partner can join later), and everything
+// that waited on the partner goes on without them while g_partner_gone is set: the loading barrier, the shared movie /
+// intro skips, the shared level exit (ends at once), the enemy think's "the clone is a player" and the mission failed rule
+// (downed alone = MISSION FAILED, no one can revive). The partner's clone is parked 100 m under the spot where it was
+// (coop_partner_park). Cleared at the next mission start from the lobby (coop_activate) and at the session end. The JOINER
+// whose host left still quits (the host runs the world). COOP_PLAY_ALONE=0 = the old quit.
+volatile int g_partner_gone;
+volatile int g_coop_hot_join;        // JOINER: joining a running game (fe/coop_menu.cpp hot_start) until our level is loaded
+uint64_t g_hot_wait_ms;              // HOST: a hot joiner took our checkpoint (coop_hot_accept) - its first state packet ends playing alone
+static float g_pg_park[3];
+// hj8 (host AV 0x1bebac, a null unlink in the world's update of the clone body): the clone had stayed parked from the first
+// partner's leave (a spectating hot joiner never drives it); at that joiner's leave the park was taken AGAIN from the
+// parked spot - 200 m under the level - and the game's update of that body crashed. The park spot is now taken only from
+// a clone a real partner drove since (coop_partner_driven); otherwise the old spot is kept.
+static uint32_t g_pg_body;
+static bool g_pg_driven = true;
+void coop_partner_driven(void) { g_pg_driven = true; }
+void coop_partner_park(void)
+{
+    if ((!g_partner_gone && !coop_peer_spectating()) || !g_p10_done) return;
+    uint32_t c = g_p10_gdst;
+    if (c < 0x80100000 || c >= 0x84000000) return;
+    volatile float *f = (volatile float *)(uintptr_t)(c + 0xA0), *sn = (volatile float *)(uintptr_t)(c + 0x190);
+    if (!g_pg_parked) {
+        if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) return;
+        bool keep = g_pg_body == c && !g_pg_driven;   // still at its old park spot: stay there (hj8)
+        if (!keep) { g_pg_park[0] = f[0] + 3.0f; g_pg_park[1] = f[1] - 100.0f; g_pg_park[2] = f[2]; }   // +3 m: never on another body's point (m2c)
+        g_pg_body = c; g_pg_driven = false;
+        coop_place_body(c, g_pg_park[0], g_pg_park[1], g_pg_park[2], nullptr);
+        g_pg_parked = 1;
+        logf("coop: play alone: the partner's clone %08x parked at %.1f %.1f %.1f (%s)", c, g_pg_park[0], g_pg_park[1], g_pg_park[2],
+             keep ? "its park spot of before - nobody drove it since" : "100 m under its last spot");
+    }
+    for (int k = 0; k < 3; k++) { float d = g_pg_park[k] - f[k]; f[k] += d; sn[k] += d; }   // held there: no fall
+    coop_loco_body(c, 0.0f, 0.0f);
+}
+// HOT JOIN SPECTATOR (owner 20261208, step 4: "when a player hot joins the game, he goes immediately in spectator mode with
+// a text telling the joiner that he will join once the host reaches a checkpoint or completes an objective"). JOINER: from
+// its level's load (coop_load_gate) g_hot_spect is on - the downed spectator's chase cam on the host (coop.cpp), the HUD and
+// gun hidden (coop_update_gates), no input (input/xinput.cpp), not a target and no damage (coop_downed_lifestate), the text
+// every second, and "CLHS" to the host every 500 ms. HOST: while CLHS is fresh (1.5 s; assumed from the joiner's arrival)
+// the joiner's clone stays parked out of the level (coop_partner_park), is nobody's target, has no PARTNER tag, and a downed
+// host / the level exit count as alone. At the host's next KEPT CHECKPOINT (coop_journal_mark) or COMPLETED OBJECTIVE
+// (coop_main_obj_poll, any objective reaching state 3) the host sends "CLHG" {its feet, its yaw} (again every 500 ms while
+// CLHS still comes, 10 s): the joiner respawns next to the host (coop_respawn_at) and plays. COOP_HOT_GO_AT=<s> (test, host):
+// the go at that time after the co-op start.
+volatile int g_hot_spect;
+bool coop_peer_spectating() { return g_cfg.coop_role == 1 && g_peer_spect_ms && GetTickCount64() - g_peer_spect_ms < 1500; }
+void coop_hot_spect_recv(void)
+{
+    if (g_cfg.coop_role != 1) return;
+    if (!coop_peer_spectating()) logf("coop: HOT JOIN: the joiner spectates (CLHS) - its clone stays out of the level until a checkpoint / an objective");
+    g_peer_spect_ms = GetTickCount64();
+}
+static void coop_hot_go_send(void)
+{
+    uint32_t ctrl = g_coop_last_ctrl, po = 0;
+    if (ctrl >= 0x80000000 && ctrl < 0x84000000) coop_safe_copy(&po, ctrl + 0x8C, 4);
+    if (po < 0x80000000 || po >= 0x84000000 || g_coop_sock == INVALID_SOCKET) return;
+    struct { uint32_t magic; float feet[3]; float yaw; } m;
+    m.magic = 0x47484C43;   // "CLHG"
+    for (int k = 0; k < 3; k++) m.feet[k] = *(volatile float *)(uintptr_t)(po + 0xA0 + 4 * k);
+    m.yaw = *(volatile float *)(uintptr_t)(ctrl + 0x18);
+    for (int r = 0; r < 3; r++) sendto(g_coop_sock, (const char *)&m, (int)sizeof m, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+}
+void coop_hot_go(const char *why)
+{
+    if (g_cfg.coop_role != 1 || !coop_peer_spectating() || g_hot_go_ms) return;
+    g_hot_go_ms = GetTickCount64();
+    logf("coop: HOT JOIN: %s - the spectating joiner joins now, next to us (CLHG)", why);
+    coop_hot_go_send();
+}
+static void coop_hot_step(void)   // every play tick, both roles
+{
+    uint64_t now = GetTickCount64();
+    if (g_cfg.coop_role == 2 && g_hot_spect) {
+        static uint64_t sent;
+        if (now - sent >= 500 && g_coop_sock != INVALID_SOCKET) {
+            sent = now;
+            uint32_t m = 0x53484C43;   // "CLHS"
+            sendto(g_coop_sock, (const char *)&m, 4, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+        }
+        strncpy(g_coop_info_msg, "SPECTATING - YOU WILL JOIN WHEN THE HOST REACHES A CHECKPOINT OR COMPLETES AN OBJECTIVE", sizeof g_coop_info_msg - 1);
+        g_coop_info_msg_until = now + 1200;
+    }
+    if (g_cfg.coop_role != 1) return;
+    {   // COOP_HOT_GO_AT=<s> (test): the go at that time after the co-op start
+        static int at = -2;
+        if (at == -2) { char e[16] = {0}; at = GetEnvironmentVariableA("COOP_HOT_GO_AT", e, sizeof e) ? atoi(e) : -1; }
+        if (at > 0 && g_coop_t0 && now - g_coop_t0 >= (uint64_t)at * 1000 && coop_peer_spectating() && !g_hot_go_ms) { at = -1; coop_hot_go("TEST (COOP_HOT_GO_AT)"); }
+    }
+    if (g_hot_go_ms) {
+        if (!coop_peer_spectating()) { g_hot_go_ms = 0; g_pg_parked = 0; g_peer_spect_ms = 0; logf("coop: HOT JOIN: the joiner stopped spectating - its clone is driven again"); }
+        else if (now - g_hot_go_ms > 10000) { g_hot_go_ms = 0; logf("coop: HOT JOIN: the joiner still spectates 10 s after the go - waiting for the next checkpoint / objective"); }
+        else { static uint64_t rs; if (now - rs >= 500) { rs = now; coop_hot_go_send(); } }
+    }
+}
+void coop_hot_go_recv(const uint8_t *raw, int len)
+{
+    if (g_cfg.coop_role != 2 || !g_hot_spect || len < 20) return;
+    float feet[3], yaw;
+    memcpy(feet, raw + 4, 12); memcpy(&yaw, raw + 16, 4);
+    if (!std::isfinite(feet[0]) || !std::isfinite(feet[1]) || !std::isfinite(feet[2]) || !std::isfinite(yaw)) return;
+    g_hot_spect = 0;
+    coop_respawn_at(feet, yaw);
+    strncpy(g_coop_info_msg, "YOU JOINED THE GAME", sizeof g_coop_info_msg - 1);
+    g_coop_info_msg_until = GetTickCount64() + 5000;
+    logf("coop: HOT JOIN: the host's go (CLHG) - spectating ends, we join next to the host at %.1f %.1f %.1f", feet[0], feet[1], feet[2]);
+}
+static void coop_partner_back(void)
+{
+    g_partner_gone = 0; g_hot_wait_ms = 0;
+    g_peer_spect_ms = GetTickCount64(); g_hot_go_ms = 0;   // a hot joiner spectates first (its CLHS follows)
+    strncpy(g_coop_info_msg, "A PLAYER JOINED YOUR GAME", sizeof g_coop_info_msg - 1);
+    g_coop_info_msg_until = GetTickCount64() + 6000;
+    logf("coop: HOT JOIN: the new partner's first state packet is here - playing alone ends, its clone is driven again");
+    coop_catchup_begin();   // step 3: what we did since its checkpoint
+}
+// START ALONE (owner 20261208: "allow the host to start a level with no player"): the lobby's START MISSION with nobody in it
+// starts the session as playing alone from the first frame - the loading barrier, the skips and the shared exit do not wait,
+// the partner's clone is parked once built, and the lobby keeps answering so a player can join the running game.
+void coop_start_alone()
+{
+    g_partner_gone = 1; g_pg_parked = 0;
+    g_coop_host_ms = 0; g_peer_alive_ms = 0;
+    logf("coop: play alone: the host starts the mission with nobody in the lobby (a player can join it later)");
+}
+static void coop_partner_gone(int reason)
+{
+    g_partner_gone = 1; g_pg_parked = 0;
+    g_quit_in = 0;
+    g_coop_host_ms = 0; g_peer_alive_ms = 0;   // no partner: every "fresh partner" test reads stale from now on
+    g_coop_peer_downed = 0; g_coop_peer_revive = 0; g_coop_revive_prog = 0;
+    coop_out_pose_end(0);                      // the clone's OUT pose (gun, clip, lock back)
+    coop_sync_flush(reason == 1 ? "the partner left - playing on alone" : "partner lost - playing on alone");
+    uint64_t now = GetTickCount64();
+    strncpy(g_coop_info_msg, reason == 1 ? "YOUR PARTNER LEFT - YOU PLAY ON ALONE" : "CONNECTION TO YOUR PARTNER LOST - YOU PLAY ON ALONE", sizeof g_coop_info_msg - 1);
+    g_coop_info_msg_until = now + 8000;
+    logf("coop: play alone: %s - the HOST plays on alone (the session stays on; downed alone = mission failed)",
+         reason == 1 ? "the partner left (CLQT)" : "no partner state for 20 s");
+}
+// play tick: the partner left (or went silent for 20 s) while we are in a level -> quit it here (the joiner) or play on
+// alone (the host)
 void coop_quit_step()
 {
     if (!g_cfg.coop_role || g_session_over) return;
     if (g_rl_in) { coop_return_to_lobby(1); return; }   // the partner chose RETURN TO LOBBY
+    if (g_partner_gone) {                                // playing on alone: nobody to wait for
+        g_quit_in = 0;
+        if (g_hot_wait_ms) {   // a hot joiner is loading: our heartbeat to it, its first state packet = it is in
+            coop_heartbeat_send();
+            if (g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 1000) coop_partner_back();
+            else if (GetTickCount64() - g_hot_wait_ms > 180000) { g_hot_wait_ms = 0; logf("coop: HOT JOIN: the joiner never arrived (3 min) - still alone"); }
+        }
+        return;
+    }
+    coop_hot_step();
     uint64_t nowq = GetTickCount64();
     coop_heartbeat_send();
     // two-PC play 20261117 (-26, mission 6 again): the heartbeat went out, but the receive loop runs only in PLAY - during
@@ -812,6 +1002,11 @@ void coop_quit_step()
     if (g_quit_in) reason = 1;
     else if (g_coop_host_ms && nowq - g_coop_host_ms > 20000 && (!g_peer_alive_ms || nowq - g_peer_alive_ms > 20000)) reason = 2;
     if (!reason) return;
+    {
+        static int alone = -1;
+        if (alone < 0) { char e[8] = {0}; alone = !(GetEnvironmentVariableA("COOP_PLAY_ALONE", e, sizeof e) && e[0] == '0'); }
+        if (alone && g_cfg.coop_role == 1 && coop_in_mission()) { coop_partner_gone(reason); return; }
+    }
     logf("coop: session: %s while in a level - quitting it (QuitLevel)", reason == 1 ? "the partner left" : "no partner state for 20 s");
     g_coop_teardown = 1;   // quit crashes 0x1A7F5E (#6, cpprobe): no AI update / weapon re-arm while the level is torn down
     coop_sync_flush("the partner left - quitting the level");
@@ -857,6 +1052,7 @@ void coop_exit_apply(const char *why)
     *(volatile uint32_t *)(uintptr_t)(mode + 0xC) |= 2;   // what FUN_001F45B0 does
     logf("coop: level exit: THE LEVEL ENDS (%s) - mode %08x", why, mode);
     coop_sync_flush("the level ends (shared exit)");
+    coop_pup_release_all("the level ends");
     coop_menu_after_mission(g_cfg.coop_role);   // results + autosave, then back to the lobby
 }
 void coop_exit_send(uint32_t magic, int left)
@@ -938,12 +1134,12 @@ void coop_exit_step(uint32_t obj)
     // the OTHER player (not the one at the exit)
     float o[3] = {0, 0, 0};
     uint32_t other = g_exit_who == 2 ? obj : g_p10_gdst;
-    bool other_down = g_exit_who == 2 ? g_coop_downed != 0 : g_coop_peer_downed != 0;
+    bool other_down = g_exit_who == 2 ? g_coop_downed != 0 : (g_coop_peer_downed != 0 || g_partner_gone || coop_peer_spectating());
     bool have = other >= 0x80000000 && other < 0x84000000 && coop_safe_copy(o, other + 0xA0, 12);
     float dx = o[0] - g_exit_pt[0], dy = o[1] - g_exit_pt[1], dz = o[2] - g_exit_pt[2];
     const char *why = nullptr;
     if (left <= 0) why = "the countdown reached zero";
-    else if (other_down) why = "the other player is downed";
+    else if (other_down) why = g_partner_gone ? "no partner (playing alone)" : "the other player is downed";
     else if (have && dx * dx + dz * dz < 36.0f && fabsf(dy) < 3.0f) why = "both players are at the exit";
     if (why) {
         for (int i = 0; i < 5; i++) coop_exit_send(0x45584C43, 0);
@@ -1020,6 +1216,13 @@ uint32_t __stdcall coop_load_gate(uint32_t world)
     uint32_t st = *(volatile uint32_t *)(uintptr_t)(world + 0x5AE0);
     if ((r & 0xFF) && prev != 0x1C && st == 0x1C) {   // this copy just finished loading
         ULONGLONG now = GetTickCount64();
+        if (g_cfg.coop_role == 2 && g_coop_hot_join) {   // HOT JOIN: the host is already playing - no barrier; our next load is #1 for both
+            g_coop_hot_join = 0;
+            g_load_base = g_load_seq; g_peer_load_seq = 0; g_load_sent_seq = 0; g_load_wait_since = 0; g_load_go_ms = now; g_coop_load_ui = 0;
+            g_hot_spect = 1;
+            logf("coop: HOT JOIN: our level is loaded - the host is already playing (no loading barrier); we SPECTATE until its checkpoint / objective");
+            return r;
+        }
         {   // COOP_LOAD_DELAY=<s> (test): this copy pretends its load took that much longer (a slower PC)
             static int dl = -1; static ULONGLONG first; static uint32_t fseq;
             if (dl < 0) { char e[16] = {0}; dl = GetEnvironmentVariableA("COOP_LOAD_DELAY", e, sizeof e) ? atoi(e) : 0; }
@@ -1035,15 +1238,16 @@ uint32_t __stdcall coop_load_gate(uint32_t world)
                  g_peer_load_seq >= coop_load_n() ? " (it is done too)" : ", waiting for it");
             coop_load_keepalive();
         }
-        if (g_peer_load_seq < coop_load_n() && now - g_load_wait_since < 120000) {
+        if (g_peer_load_seq < coop_load_n() && !g_partner_gone && now - g_load_wait_since < 120000) {
             *(volatile uint32_t *)(uintptr_t)(world + 0x5AE0) = 0x16;   // not yet: the last load step again next frame
             g_coop_load_ui = 1;
             return r & 0xFFFFFF00;
         }
         g_coop_load_ui = 0;
         g_load_go_ms = now;
+        coop_pawn_list_dump("the level starts");
         logf("coop: loading: load #%u - %s after %.1f s of waiting - the level starts", coop_load_n(),
-             g_peer_load_seq >= coop_load_n() ? "both loaded" : "NO WORD FROM THE PARTNER (120 s)", (now - g_load_wait_since) / 1000.0);
+             g_peer_load_seq >= coop_load_n() ? "both loaded" : g_partner_gone ? "no partner (playing alone)" : "NO WORD FROM THE PARTNER (120 s)", (now - g_load_wait_since) / 1000.0);
     }
     return r;
 }

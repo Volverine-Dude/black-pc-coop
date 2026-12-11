@@ -19,6 +19,7 @@
 #include "xbe.h"
 #include "input/movies.h"
 #include "input/bindings.h"
+#include "checkpoints.h"
 
 #include <ws2tcpip.h>
 
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 volatile int g_coop_code_len = -1;
 volatile int g_coop_skip_ui;
@@ -52,6 +54,28 @@ struct Msg {
 constexpr uint32_t kQuery = 0x51444C43 /* CLDQ */, kAnswer = 0x41444C43 /* CLDA */, kJoin = 0x4E4A4C43 /* CLJN */,
                    kOk = 0x4B4F4C43 /* CLOK */, kBeat = 0x424C4C43 /* CLLB */, kLeave = 0x564C4C43 /* CLLV */,
                    kActivate = 0x43414C43 /* CLAC: the host started - co-op on */, kGo = 0x4F474C43 /* CLGO: the mission */;
+// HOT JOINING (owner 20261208): the HOST's lobby socket keeps answering during a mission. A joiner's CLJN while the host
+// plays alone -> "CLHJ" {code, the mission slot, the difficulty, the host's options, the snapshot size} and the snapshot
+// (the host's latest checkpoint of this mission, checkpoints.cpp) in "CLHD" chunks, all sent again every 200 ms until the
+// joiner's "CLHK" (got it all): the joiner becomes the host's partner (coop_hot_accept) and starts the mission at that
+// checkpoint (or at its start when the host has none yet). A host with a partner answers "CLFL" (the game is full).
+constexpr uint32_t kHot = 0x4A484C43 /* CLHJ */, kHotData = 0x44484C43 /* CLHD */, kHotDone = 0x4B484C43 /* CLHK */,
+                   kFull = 0x4C464C43 /* CLFL */;
+constexpr uint32_t kHotChunk = 1024;
+struct HotMsg {
+    uint32_t magic;
+    char code[8];
+    char level[8], difficulty[8];
+    uint8_t sprint, opt, pad[2];
+    uint32_t size;
+};
+struct HotData {
+    uint32_t magic;
+    char code[8];
+    uint32_t off, total;
+    uint16_t n, pad;
+    uint8_t data[kHotChunk];
+};
 // CLGO carries the host's LevelSelect and SelectedDifficulty parameters after the code
 struct GoMsg {
     uint32_t magic;
@@ -90,7 +114,13 @@ ULONGLONG g_joiner_ms;
 // joiner
 char g_entry[kCodeLen + 1];
 int g_cursor;
-enum class Join { Idle, Searching, Joining, InLobby, NotFound, Lost } g_join;
+enum class Join { Idle, Searching, Joining, InLobby, NotFound, Lost, HotLoad, Full } g_join;
+// hot joining (joiner): the host's mission and snapshot as they come in
+HotMsg g_hot_in;
+std::vector<uint8_t> g_hot_blob, g_hot_have;
+uint32_t g_hot_got;
+// hot joining (host): the transfer to one joiner
+struct { bool on; sockaddr_in to; HotMsg hm; std::vector<uint8_t> blob; ULONGLONG t0, last; } g_hot;
 sockaddr_in g_host{};
 ULONGLONG g_join_ms, g_query_ms, g_host_ms;
 
@@ -280,7 +310,7 @@ void host_poll(ULONGLONG now)
     }
     // the lobby redesign (owner 20261118): STATUS and PLAYER 2 are banners at the top of the screen
     snprintf(g_coop_lobby_banner[0], sizeof g_coop_lobby_banner[0], "STATUS: %s", g_sock == INVALID_SOCKET ? "PORT BUSY" : g_started ? "STARTING..." :
-             g_start_refused ? "PLAYER 2 NOT READY" : !g_have_joiner ? "WAITING FOR PLAYER 2" : g_peer_ready ? "ALL READY" : "PLAYER 2 JOINED");
+             g_start_refused ? "PLAYER 2 NOT READY" : !g_have_joiner ? "WAITING FOR PLAYER 2 (START = PLAY ALONE)" : g_peer_ready ? "ALL READY" : "PLAYER 2 JOINED");
     snprintf(g_coop_lobby_banner[1], sizeof g_coop_lobby_banner[1], "PLAYER 2: %s", !g_have_joiner ? "-" : g_peer_ready ? "READY" : "NOT READY");
     snprintf(g_coop_lobby_banner[2], sizeof g_coop_lobby_banner[2], "CODE: %s", g_sock == INVALID_SOCKET ? "-" : g_code);
     g_coop_skipmovies_on = g_cfg.coop_skipmovies ? 1 : 0;
@@ -341,7 +371,7 @@ void join_leave()
 
 void type_char(wchar_t c)
 {
-    if (g_join == Join::Searching || g_join == Join::Joining || g_join == Join::InLobby) return;
+    if (g_join == Join::Searching || g_join == Join::Joining || g_join == Join::InLobby || g_join == Join::HotLoad) return;
     if (c == L'\b') {
         int n = entry_len();
         if (n > 0) {
@@ -382,6 +412,98 @@ void join_connect(ULONGLONG now)
 
 void start_mission(const char *level, const char *difficulty);
 
+// the host's options (the heartbeat's bytes 6 / 7) for this session
+void apply_host_opts(char sprint, uint8_t opt)
+{
+    g_coop_sprint_allowed = sprint == 1;
+    g_coop_diffmode_on = (opt & 0x80) && (opt & 1) ? 1 : 0;
+    g_coop_special_on = (opt & 0x80) ? ((opt & 2) ? 1 : 0) : 1;
+    g_coop_skipmovies_on = (opt & 0x80) && (opt & 4) ? 1 : 0;
+    g_coop_revcost_on = (opt & 0x80) ? ((opt & 8) ? 1 : 0) : 1;
+    g_coop_vmult_on = (opt & 0x80) && (opt & 16) ? 1 : 0;
+}
+
+// JOINER: the host's snapshot is complete - tell it, co-op on, the mission at the host's checkpoint
+void hot_start()
+{
+    for (int i = 0; i < 3; i++) send_to(g_host, kHotDone, g_entry);
+    apply_host_opts((char)g_hot_in.sprint, g_hot_in.opt);
+    logf("coop menu: JOIN: the host's checkpoint is here (%u bytes) - starting its mission (slot %s, difficulty %s); the host plays on",
+         (unsigned)g_hot_blob.size(), g_hot_in.level, g_hot_in.difficulty);
+    g_started = true;
+    g_coop_hot_join = 1;
+    coop_activate(2, g_host.sin_addr.s_addr);
+    if (!g_hot_blob.empty()) checkpoints_coop_use(g_hot_blob.data(), g_hot_blob.size());
+    strncpy(g_coop_warn_msg, "JOINING A RUNNING GAME - THE HOST IS ALREADY PLAYING", sizeof g_coop_warn_msg - 1);
+    g_coop_warn_msg_until = GetTickCount64() + 8000;
+    start_mission(g_hot_in.level, g_hot_in.difficulty);
+    net_close();
+    g_page = None;
+}
+
+// HOST, in a mission: the lobby socket answers - a joiner may join the running game while we play alone
+void hot_host_poll(ULONGLONG now)
+{
+    if (g_sock == INVALID_SOCKET) {
+        static ULONGLONG tried;
+        if (tried && now - tried < 3000) return;
+        tried = now;
+        if (!net_open(kLobbyPort)) return;
+        logf("coop menu: HOST: the lobby (code %s) answers during the mission - a player can join the running game", g_code);
+    }
+    Msg m;
+    sockaddr_in from{};
+    int fl = sizeof from, r;
+    while ((r = recvfrom(g_sock, (char *)&m, sizeof m, 0, (sockaddr *)&from, &fl)) >= (int)sizeof m) {
+        fl = sizeof from;
+        if (memcmp(m.code, g_code, kCodeLen) != 0) continue;
+        if (m.magic == kQuery) send_to(from, kAnswer, g_code);
+        else if (m.magic == kJoin) {
+            if (!g_partner_gone) {
+                static ULONGLONG fl_ms;
+                if (now - fl_ms > 5000) { fl_ms = now; logf("coop menu: HOST: %s wants to join - we have a partner: GAME FULL", ip_text(from).c_str()); }
+                send_to(from, kFull, g_code);
+            } else if (!g_hot.on || g_hot.to.sin_addr.s_addr != from.sin_addr.s_addr || g_hot.to.sin_port != from.sin_port) {
+                uint32_t game = *(const uint32_t *)(uintptr_t)xbe_va(0x002D45F0);
+                uint8_t lid = game ? *(const uint8_t *)(uintptr_t)(game + 0x2020C) : 0xFF;
+                int diff = game ? *(const int32_t *)(uintptr_t)(game + 0x2014C) : 0, slot = -1;
+                const int8_t *tbl = (const int8_t *)(uintptr_t)xbe_va(0x00288648);
+                for (int i = 0; i < 8; i++) if ((uint8_t)tbl[i] == lid) slot = i;
+                if (slot < 0) { logf("coop menu: HOST: a hot join, but level %u is in no mission slot - ignored", lid); continue; }
+                g_hot.on = true; g_hot.to = from; g_hot.t0 = now; g_hot.last = 0;
+                checkpoints_coop_pack(g_hot.blob);
+                memset(&g_hot.hm, 0, sizeof g_hot.hm);
+                g_hot.hm.magic = kHot;
+                memcpy(g_hot.hm.code, g_code, kCodeLen);
+                snprintf(g_hot.hm.level, sizeof g_hot.hm.level, "%d", slot);
+                snprintf(g_hot.hm.difficulty, sizeof g_hot.hm.difficulty, "%d", diff);
+                g_hot.hm.sprint = g_cfg.coop_sprint ? 1 : 0;
+                g_hot.hm.opt = (uint8_t)(0x80 | (g_cfg.coop_diffmode ? 1 : 0) | (g_cfg.coop_special ? 2 : 0) | (g_cfg.coop_skipmovies ? 4 : 0) |
+                                         (g_cfg.coop_revivecost ? 8 : 0) | (g_cfg.coop_vanillamult ? 16 : 0));
+                g_hot.hm.size = (uint32_t)g_hot.blob.size();
+                logf("coop menu: HOST: HOT JOIN from %s:%u - sending mission slot %d, difficulty %d and %s (%u bytes)", ip_text(from).c_str(),
+                     ntohs(from.sin_port), slot, diff, g_hot.blob.empty() ? "no checkpoint (the mission's start)" : "our latest checkpoint", g_hot.hm.size);
+            }
+        } else if (m.magic == kHotDone && g_hot.on && from.sin_addr.s_addr == g_hot.to.sin_addr.s_addr && from.sin_port == g_hot.to.sin_port) {
+            g_hot.on = false;
+            logf("coop menu: HOST: the hot joiner has our checkpoint - it loads the mission now");
+            coop_hot_accept(from.sin_addr.s_addr);
+        }
+    }
+    if (g_hot.on && now - g_hot.last >= 200) {
+        g_hot.last = now;
+        sendto(g_sock, (const char *)&g_hot.hm, sizeof g_hot.hm, 0, (const sockaddr *)&g_hot.to, sizeof g_hot.to);
+        static HotData d;
+        for (uint32_t off = 0; off < g_hot.blob.size(); off += kHotChunk) {
+            d.magic = kHotData; memcpy(d.code, g_code, 8); d.off = off; d.total = (uint32_t)g_hot.blob.size();
+            d.n = (uint16_t)((g_hot.blob.size() - off) < kHotChunk ? g_hot.blob.size() - off : kHotChunk);
+            memcpy(d.data, g_hot.blob.data() + off, d.n);
+            sendto(g_sock, (const char *)&d, (int)(offsetof(HotData, data) + d.n), 0, (const sockaddr *)&g_hot.to, sizeof g_hot.to);
+        }
+        if (now - g_hot.t0 > 30000) { g_hot.on = false; logf("coop menu: HOST: the hot joiner never confirmed (30 s) - given up"); }
+    }
+}
+
 void join_poll(ULONGLONG now)
 {
     wchar_t c;
@@ -395,14 +517,46 @@ void join_poll(ULONGLONG now)
             g_join = Join::NotFound;
         }
     }
-    GoMsg gm;
-    Msg &m = *(Msg *)&gm;
+    union { GoMsg gm; HotMsg hm; HotData hd; } u;
+    GoMsg &gm = u.gm;
+    Msg &m = *(Msg *)&u;
     sockaddr_in from{};
     int fl = sizeof from;
     int r;
-    while (g_sock != INVALID_SOCKET && (r = recvfrom(g_sock, (char *)&gm, sizeof gm, 0, (sockaddr *)&from, &fl)) >= (int)sizeof m) {
+    while (g_sock != INVALID_SOCKET && (r = recvfrom(g_sock, (char *)&u, sizeof u, 0, (sockaddr *)&from, &fl)) >= (int)sizeof m) {
         fl = sizeof from;
         if (memcmp(m.code, g_entry, kCodeLen) != 0) continue;
+        if (m.magic == kHot && r >= (int)sizeof(HotMsg) && (g_join == Join::Joining || g_join == Join::HotLoad)) {
+            if (g_join != Join::HotLoad) {   // the host is already playing: its mission and checkpoint come
+                g_hot_in = u.hm;
+                g_hot_in.level[7] = g_hot_in.difficulty[7] = 0;
+                uint32_t n = g_hot_in.size < 0x200000 ? g_hot_in.size : 0;
+                g_hot_blob.assign(n, 0);
+                g_hot_have.assign((n + kHotChunk - 1) / kHotChunk, 0);
+                g_hot_got = 0;
+                g_join = Join::HotLoad;
+                g_join_ms = now;
+                logf("coop menu: JOIN: the host is IN A MISSION (slot %s, difficulty %s) - joining the running game (%s, %u bytes)",
+                     g_hot_in.level, g_hot_in.difficulty, n ? "the host's checkpoint" : "no checkpoint yet: the mission's start", n);
+            }
+            continue;
+        }
+        if (m.magic == kHotData && g_join == Join::HotLoad && r >= (int)offsetof(HotData, data)) {
+            const HotData &d = u.hd;
+            uint32_t k = d.off / kHotChunk;
+            if (d.total == g_hot_blob.size() && d.off % kHotChunk == 0 && k < g_hot_have.size() && !g_hot_have[k] && d.n <= kHotChunk &&
+                d.off + d.n <= g_hot_blob.size() && r >= (int)(offsetof(HotData, data) + d.n)) {
+                memcpy(g_hot_blob.data() + d.off, d.data, d.n);
+                g_hot_have[k] = 1;
+                g_hot_got++;
+            }
+            continue;
+        }
+        if (m.magic == kFull && g_join == Join::Joining) {
+            logf("coop menu: JOIN: the host's game is FULL (it has a partner)");
+            g_join = Join::Full;
+            continue;
+        }
         if (gm.magic == kGo && r >= (int)sizeof gm && g_started) {   // the host's mission: start it here
             gm.level[7] = gm.difficulty[7] = 0;
             start_mission(gm.level, gm.difficulty);
@@ -451,6 +605,8 @@ void join_poll(ULONGLONG now)
             coop_activate(2, g_host.sin_addr.s_addr);
         }
     }
+    if (g_join == Join::HotLoad && g_hot_got >= g_hot_have.size()) { hot_start(); return; }
+    if (g_join == Join::HotLoad && now - g_join_ms > 15000) { logf("coop menu: JOIN: the host's checkpoint did not arrive in 15 s"); g_join = Join::Lost; }
     if (g_join == Join::Joining && now - g_join_ms > 1000) { send_to(g_host, kJoin, g_entry); g_join_ms = now; }
     if ((g_join == Join::NotFound || g_join == Join::Lost) && g_rejoin_until && now < g_rejoin_until) join_connect(now);   // rejoin: keep looking
     if (g_join == Join::InLobby) g_rejoin_until = 0;
@@ -476,6 +632,8 @@ void join_poll(ULONGLONG now)
     case Join::InLobby: st = g_started ? "HOST PICKS..." : "IN THE LOBBY"; break;
     case Join::NotFound: st = entry_len() < kCodeLen ? "CODE TOO SHORT" : "NO HOST FOUND"; break;
     case Join::Lost: st = "HOST LOST"; break;
+    case Join::HotLoad: st = "JOINING GAME..."; break;
+    case Join::Full: st = "GAME IS FULL"; break;
     }
     show(3, st);
     show(4, g_join == Join::InLobby ? (g_ready ? "YES" : "NO") : "-");
@@ -579,9 +737,21 @@ void coop_menu_action(int id)
         break;
     case 41:   // START MISSION: player 2 in and READY -> co-op on for both, mission select
         if (g_page != HostLobby || g_started) break;
-        if (!g_have_joiner || !g_peer_ready) {
+        if (!g_have_joiner) {   // owner 20261208: "allow the host to start a level with no player" - alone; player 2 can join later
+            g_started = true;
+            logf("coop menu: HOST: START MISSION with nobody in the lobby - the host plays alone (a player can join the running game with code %s)", g_code);
+            // pt2 (local test): peer 0.0.0.0 made the in-game socket fail - a placeholder partner on this PC until a player joins
+            // (coop_hot_accept points the packets at them); and the lobby PAGE ends here (its poll answered the joiner as a lobby
+            // player in the running mission) - the socket stays open for the in-mission hot join (hot_host_poll)
+            coop_activate(1, htonl(INADDR_LOOPBACK));
+            coop_start_alone();
+            g_page = None;
+            fe_goto("MissionModeSelect");
+            break;
+        }
+        if (!g_peer_ready) {
             g_start_refused = true;
-            logf("coop menu: HOST: START MISSION refused - player 2 %s", g_have_joiner ? "is not ready" : "is not in the lobby");
+            logf("coop menu: HOST: START MISSION refused - player 2 is not ready");
             break;
         }
         g_started = true;
@@ -678,7 +848,7 @@ void coop_menu_change(int id, int dir)
         if (g_join == Join::InLobby && !g_started) { g_ready = !g_ready; logf("coop menu: JOIN: %s", g_ready ? "READY" : "not ready"); }
         return;
     }
-    if (g_join == Join::Searching || g_join == Join::Joining || g_join == Join::InLobby) return;
+    if (g_join == Join::Searching || g_join == Join::Joining || g_join == Join::InLobby || g_join == Join::HotLoad) return;
     if (id == 401) {   // CODE: the cursor
         int n = entry_len();
         int hi = n < kCodeLen ? n : kCodeLen - 1;
@@ -746,7 +916,11 @@ void coop_menu_poll()
         show(4, g_cfg.coop_skipmovies ? "ON" : "OFF");
         show(5, g_cfg.alt_flash ? "ON" : "OFF");
     }
-    if (g_page != HostLobby && g_page != JoinCode) { g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0; return; }
+    if (g_page != HostLobby && g_page != JoinCode) {
+        g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0;
+        if (g_cfg.coop_role == 1 && g_code[0] && coop_in_mission()) hot_host_poll(GetTickCount64());   // HOT JOINING
+        return;
+    }
     ULONGLONG now = GetTickCount64();
     if (g_page == HostLobby) host_poll(now);
     else join_poll(now);
@@ -770,6 +944,9 @@ void coop_menu_char(wchar_t c)
 // the CLSK of the partner while we wait makes one real A press for a few polls (the game skips the normal way). The
 // co-op receive loop runs in the play tick, which does not run during a movie: the gate reads the partner's CLSK
 // itself (coop_poll_control). A movie that just ends goes on as always.
+// ms2 (two-PC play 20261209 on -185, Linux host: 05_N played in full after both pressed): an age read as now - t with t newer than now
+// wrapped to ~2^64 (see the gates below) - an age is never negative
+static inline ULONGLONG age_ms(ULONGLONG now, ULONGLONG t) { return now > t ? now - t : 0; }
 static bool g_skip_wait, g_skip_pass, g_skip_was_down;
 static ULONGLONG g_mv_since, g_mv_try;   // SKIP MOVIES: the movie's start, the last skip press (cleared between movies)
 static int g_skip_inject;
@@ -783,7 +960,24 @@ bool coop_skip_waiting() { return g_cfg.coop_role && g_skip_wait && !g_skip_pass
 bool coop_skip_passing() { return g_cfg.coop_role && g_skip_pass && movies_playing(); }
 void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
 {
-    bool movie = g_cfg.coop_role && movies_playing();
+    // ms1 (two-PC play 20261208 on -183, LINUX host: "the cinematics didn't skip at all on 3 levels"): the host pressed ("we pressed -
+    // waiting"), the joiner's press came ("the partner skipped on both presses") - and the host never went on: its movie test
+    // (player state 0x1C, movies_playing) dropped out under the briefing (sk7 saw it read "no movie" for 11 s), the gate took
+    // that for "between movies" and cleared the press. The briefing PAGE (FMVPlayer) counts as the movie too, and once the
+    // skip is decided the movie player gets the game's own stop request directly (movies_stop), whatever its state reads.
+    bool fmv_page = false;
+    {
+        uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
+        const char *page = fe ? (const char *)(uintptr_t)(fe + 0x3840) : "";
+        fmv_page = _strnicmp(page, "FMVPlayer", 9) == 0;
+    }
+    bool movie = g_cfg.coop_role && !g_partner_gone && (movies_playing() || fmv_page);   // playing alone: the game's own skip
+    if (g_cfg.coop_role && fmv_page) {   // diagnostics: the movie player's state under the briefing page (ms1)
+        static int last = -2, n;
+        int st = movies_state();
+        if (st != last && n < 60) { n++; logf("coop: skip: the movie player's state %x (playing test %d)", st, movies_playing() ? 1 : 0); }
+        last = st;
+    }
     static ULONGLONG off_since;
     ULONGLONG now = GetTickCount64();
     if (movie) off_since = 0; else if (!off_since) off_since = now;
@@ -799,7 +993,7 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
         // the host's movie test read "no movie" for 11 s after the page opened): the joiner's press was dropped every
         // frame as stale (off_since was the end of the PREVIOUS movie, minutes before). A press is stale only when it
         // came during a movie of ours that has ended since; one that came after waits for our movie (60 s at most).
-        if (g_coop_peer_skip && ((off_since && now - off_since > 5000 && g_coop_peer_skip_ms < off_since) || now - g_coop_peer_skip_ms > 60000)) {
+        if (g_coop_peer_skip && ((off_since && now - off_since > 5000 && g_coop_peer_skip_ms < off_since) || age_ms(now, g_coop_peer_skip_ms) > 60000)) {
             g_coop_peer_skip = 0;
             logf("coop: skip: the partner's skip press is dropped (stale)");
         }
@@ -807,10 +1001,16 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
         return;
     }
     coop_poll_control();
+    // ms2 (two-PC play 20261209 on -185, LINUX host + Windows joiner: the host pressed first, the joiner's press came - the host's
+    // movie played in full). now was read BEFORE coop_poll_control stamped the partner's CLSK with a newer GetTickCount64; the
+    // 60-s check below took now - g_coop_peer_skip_ms (negative -> ~2^64) for an old press and cleared it the same frame. Wine's
+    // tick moves every ~1 ms (Windows: 15.6 ms), so on Linux the partner's press was lost nearly every time ("the partner wants to
+    // skip" logged 3x in a second, then our press said "waiting"); missions 1 / 3 skipped only through the joiner's CLSA.
+    now = GetTickCount64();
     {   // SKIP MOVIES (owner 20261120, the host's lobby option): every movie of the session skips itself on both copies -
         // one real A press 0.5 s after the movie starts (an earlier press can be lost); again every 2 s while it still plays
         if (!g_mv_since) g_mv_since = now;
-        if (g_coop_skipmovies_on && g_skip_inject == 0 && now - g_mv_since > 500 && (!g_mv_try || now - g_mv_try > 2000)) {
+        if ((g_coop_skipmovies_on || g_coop_hot_join) && g_skip_inject == 0 && now - g_mv_since > 500 && (!g_mv_try || now - g_mv_try > 2000)) {
             logf("coop: skip: SKIP MOVIES is on - the movie is skipped%s", g_mv_try ? " (again: it still plays)" : "");
             g_mv_try = now;
             g_skip_wait = false;
@@ -821,7 +1021,7 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
     // sk5 (owner two-PC play 20261120: a briefing movie played in full): a press that went out before the partner's
     // movie was open could be lost - while we wait, CLSK goes out again every second
     if (g_skip_wait && !g_skip_pass) { static ULONGLONG rs; if (now - rs >= 1000) { rs = now; coop_send_skip(); } }
-    if (g_coop_peer_skip && now - g_coop_peer_skip_ms > 60000) g_coop_peer_skip = 0;
+    if (g_coop_peer_skip && age_ms(now, g_coop_peer_skip_ms) > 60000) g_coop_peer_skip = 0;
     if (g_skip_wait && g_coop_peer_skip && !g_skip_inject) {   // both pressed: one real A press for the game
         logf("coop: skip: both players pressed - the movie is skipped");
         coop_send_skip_done();   // sk7: the partner may still wait for OUR press (it can have reached it before its wait began)
@@ -853,6 +1053,10 @@ void coop_skip_gate(uint16_t &buttons, uint8_t analog[8], bool &enter)
         }
     }
     g_coop_skip_ui = g_skip_wait ? 1 : (g_coop_peer_skip ? 2 : 0);
+    if (g_skip_pass) {   // ms1: decided - the movie stops whatever the player's state reads
+        static ULONGLONG ls;
+        if (now - ls >= 250) { ls = now; movies_stop("the co-op skip"); }
+    }
 }
 
 // SHARED INTRO-TEXT SKIP (owner two-PC play 20261115: "the intro text at the beginning of the level should be skipped
@@ -863,7 +1067,7 @@ void coop_send_intro_skip();
 void coop_intro_gate(uint16_t &buttons, bool enter)
 {
     static bool was_down; static int inject; static ULONGLONG pressed_ms;
-    bool intro = g_cfg.coop_role && coop_in_mission() && !movies_playing() && bindings::intro_text();
+    bool intro = g_cfg.coop_role && !g_partner_gone && coop_in_mission() && !movies_playing() && bindings::intro_text();
     ULONGLONG now = GetTickCount64();
     { static bool was; static int n; if (intro != was && n++ < 20) logf("coop: intro text: phase %s", intro ? "ON" : "off"); was = intro; }
     bool down = (buttons & 0x10) || enter;
@@ -871,7 +1075,7 @@ void coop_intro_gate(uint16_t &buttons, bool enter)
     was_down = down;
     if (!intro) {
         inject = 0;
-        if (g_coop_peer_intro && now - g_coop_peer_intro_ms > 8000) g_coop_peer_intro = 0;
+        if (g_coop_peer_intro && age_ms(now, g_coop_peer_intro_ms) > 8000) g_coop_peer_intro = 0;
         // Our START ended the intro: tell the partner only when it took us INTO PLAY (the "4 DAYS EARLIER" card was up:
         // flow test 20261115, both copies in play 3.2 s after the joiner's press). During the plain fade-in with no card
         // (COOP_FORCE_LEVEL tests) START queues the pause menu instead (intro4: both copies paused 2 s later).
@@ -883,6 +1087,7 @@ void coop_intro_gate(uint16_t &buttons, bool enter)
         return;
     }
     coop_poll_control();
+    now = GetTickCount64();   // ms2: the partner's CLIT may be stamped after the now above
     if (inject > 0) {
         inject--;
         if (inject > 2) buttons |= 0x10; else buttons &= (uint16_t)~0x10;   // down, then up: one press
@@ -891,7 +1096,7 @@ void coop_intro_gate(uint16_t &buttons, bool enter)
     if (press) { pressed_ms = now; g_coop_peer_intro = 0; return; }   // CLIT goes once START has taken us into play (above)
     if (g_coop_peer_intro) {
         g_coop_peer_intro = 0;
-        if (now - g_coop_peer_intro_ms < 8000) {
+        if (age_ms(now, g_coop_peer_intro_ms) < 8000) {
             logf("coop: intro text: the partner skipped it - skipping here too (START)");
             inject = 8;
         }
@@ -910,6 +1115,14 @@ bool coop_menu_game_call(const char *name, const char *p1, const char *, const c
         char e[8] = {0};
         if (strcmp(name, "SelectedDifficulty") == 0 && GetEnvironmentVariableA("COOP_FORCE_LEVEL", e, sizeof e) && e[0]) {
             logf("coop menu: test: COOP_FORCE_LEVEL=%s - starting that mission instead", e);
+            if (g_page == HostLobby && g_started && g_have_joiner) {   // ... and the joiner gets that mission (hj4: it waited for ever)
+                memset(&g_go, 0, sizeof g_go);
+                g_go.magic = kGo;
+                memcpy(g_go.code, g_code, kCodeLen);
+                strncpy(g_go.level, e, 7);
+                strncpy(g_go.difficulty, p1, 7);
+                g_go_sends = 5;
+            }
             start_mission(e, p1);
             return true;
         }
@@ -932,4 +1145,14 @@ bool coop_lobby_peer(int *role, uint32_t *ip, uint16_t *port)
     if (g_page == HostLobby && g_have_joiner) { *role = 1; *ip = g_joiner.sin_addr.s_addr; *port = g_joiner.sin_port; return true; }
     if (g_page == JoinCode && g_join == Join::InLobby) { *role = 2; *ip = g_host.sin_addr.s_addr; *port = g_host.sin_port; return true; }
     return false;
+}
+
+// THE ROOM CODE IN THE PAUSE MENU (owner 20261208, hot joining): the lobby code this session was made with - the host's
+// own, the joiner's typed one - for d3d/device.cpp to show while the pause menu is up. "" when the session did not come
+// from a lobby (the command-line test sessions).
+const char *coop_room_code()
+{
+    if (g_cfg.coop_role == 1 && g_code[0] && (int)strlen(g_code) == kCodeLen) return g_code;
+    if (g_cfg.coop_role == 2 && g_entry[0] && (int)strnlen(g_entry, kCodeLen + 1) == kCodeLen) return g_entry;
+    return "";
 }
