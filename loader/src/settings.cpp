@@ -144,7 +144,7 @@ void settings_save()
     fprintf(f, "hitmarker = %d\n", g_cfg.coop_hitmarker ? 1 : 0);
     fprintf(f, "ppl = %d\n", g_cfg.ppl);
     fprintf(f, "alt_muzzle_flash = %d\n", g_cfg.alt_flash ? 1 : 0);
-    fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - yaw 200 deg/s x pad_sens at full push (low / med slow the fine aim to 0.6 / 0.8), pitch x pad_pitch, radial dead zone, curve (1 linear, 2 standard),\n"
+    fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - yaw 160 deg/s x pad_sens at full push (low / med slow the fine aim to 0.6 / 0.8), pitch x pad_pitch, radial dead zone, curve (1 linear, 2 standard),\n"
                "# turn boost x pad_boost after pad_boost_delay s at the edge over pad_boost_ramp s, x pad_ads while aiming\n");
     fprintf(f, "modern_aim = %d\npad_sens = %.2f\npad_pitch = %.2f\npad_deadzone = %.2f\npad_curve = %.2f\n", g_cfg.modern_aim,
             g_cfg.pad_sens, g_cfg.pad_pitch, g_cfg.pad_deadzone, g_cfg.pad_curve);

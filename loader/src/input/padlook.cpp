@@ -11,7 +11,8 @@
 //     up / down = 7 / 8; channels 4-11 are the stick halves), so the game's controller presets still apply; the
 //     vertical sign is the game's: (down - up), negated with the invert flag ctrl+0x101 (FUN_001ec450);
 //   - radial dead zone pad_deadzone, the rest rescaled to 0..1 (no jump), response curve pad_curve (2 = "standard");
-//   - the speed at once, no ramp: yaw 200 deg/s x pad_sens at full deflection on every level, pitch x pad_pitch of
+//   - the speed at once, no ramp: yaw 160 deg/s x pad_sens at full deflection on every level (owner 20261212: 200
+//     was 20 % too fast on every level), pitch x pad_pitch of
 //     that, x the frame time;
 //   - the level slows the fine aim only: the curved deflection c is scaled by share + (1 - share) * c (LOW 0.6, MED
 //     0.8, HIGH 1.0), so a small push turns at 60 / 80 / 100 % of HIGH and a full push at HIGH's full speed (owner
@@ -148,6 +149,6 @@ void padlook_poll(int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool look)
     float boost = 1.0f + k * (std::max(g_cfg.pad_boost, 1.0f) - 1.0f);
 
     if (!look || dt <= 0.0f) return;
-    float yaw_rate = 200.0f * lvl * g_cfg.pad_sens * (aiming(ctrl) ? g_cfg.pad_ads : 1.0f);
+    float yaw_rate = 160.0f * lvl * g_cfg.pad_sens * (aiming(ctrl) ? g_cfg.pad_ads : 1.0f);
     mouselook_add_frame(h * yaw_rate * boost * dt, v * yaw_rate * g_cfg.pad_pitch * dt);
 }
