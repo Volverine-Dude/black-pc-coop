@@ -89,7 +89,7 @@ void settings_load()
         else if (k == "hitmarker") g_cfg.coop_hitmarker = v != 0;
         else if (k == "modern_aim") g_cfg.modern_aim = std::clamp(atoi(val), 0, 3);   // MODERN AIM OFF / LOW / MED / HIGH (input/padlook.cpp)
         else if (k == "pad_sens") g_cfg.pad_sens = std::clamp(v, 0.1f, 5.0f);
-        else if (k == "pad_pitch") g_cfg.pad_pitch = std::clamp(v, 0.1f, 2.0f);
+        else if (k == "pad_yaw") g_cfg.pad_yaw = std::clamp(v, 0.1f, 3.0f);   // (the earlier pad_pitch = yaw x 0.65 is ignored)
         else if (k == "pad_deadzone") g_cfg.pad_deadzone = std::clamp(v, 0.0f, 0.5f);
         else if (k == "pad_curve") g_cfg.pad_curve = std::clamp(v, 0.5f, 4.0f);
         else if (k == "pad_boost") g_cfg.pad_boost = std::clamp(v, 1.0f, 4.0f);
@@ -144,10 +144,10 @@ void settings_save()
     fprintf(f, "hitmarker = %d\n", g_cfg.coop_hitmarker ? 1 : 0);
     fprintf(f, "ppl = %d\n", g_cfg.ppl);
     fprintf(f, "alt_muzzle_flash = %d\n", g_cfg.alt_flash ? 1 : 0);
-    fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - yaw 160 deg/s x pad_sens at full push (low / med slow the fine aim to 0.6 / 0.8), pitch x pad_pitch, radial dead zone, curve (1 linear, 2 standard),\n"
+    fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - 104 deg/s x pad_sens at full push, up/down and left/right alike (yaw x pad_yaw; low / med slow the fine aim to 0.6 / 0.8), radial dead zone, curve (1 linear, 2 standard),\n"
                "# turn boost x pad_boost after pad_boost_delay s at the edge over pad_boost_ramp s, x pad_ads while aiming\n");
-    fprintf(f, "modern_aim = %d\npad_sens = %.2f\npad_pitch = %.2f\npad_deadzone = %.2f\npad_curve = %.2f\n", g_cfg.modern_aim,
-            g_cfg.pad_sens, g_cfg.pad_pitch, g_cfg.pad_deadzone, g_cfg.pad_curve);
+    fprintf(f, "modern_aim = %d\npad_sens = %.2f\npad_yaw = %.2f\npad_deadzone = %.2f\npad_curve = %.2f\n", g_cfg.modern_aim,
+            g_cfg.pad_sens, g_cfg.pad_yaw, g_cfg.pad_deadzone, g_cfg.pad_curve);
     fprintf(f, "pad_boost = %.2f\npad_boost_delay = %.2f\npad_boost_ramp = %.2f\npad_ads = %.2f\n", g_cfg.pad_boost,
             g_cfg.pad_boost_delay, g_cfg.pad_boost_ramp, g_cfg.pad_ads);
     fprintf(f, "coop_sprint = %d\n", g_cfg.coop_sprint ? 1 : 0);
