@@ -826,6 +826,7 @@ CopyJob *coop_copy_job(uint32_t obj, bool make);
 bool coop_spawner_live(uint32_t o);
 void coop_copy_on_spawn(uint32_t o, uint32_t b);
 int coop_copy_ready(CopyJob *j, uint64_t now);
+bool coop_copy_reuse_test(void);   // test: COOP_COPY_REUSE_TEST=1 (coop_enemies.cpp)
 uint32_t coop_copy_spawn(uint32_t o);
 void coop_copy_step(void);
 void coop_enemy_spacing(void);   // host: two soldiers on one spot moved apart (coop_enemies.cpp)

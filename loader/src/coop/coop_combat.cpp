@@ -2386,6 +2386,21 @@ extern "C" void coop_kill_test(void)
         }
         if (kf && bd != 0) return;
     }
+    {   // COOP_COPY_REUSE_TEST=1 (test, 20261212 same-address respawn): the target is the live ORIGINAL of a planned
+        // enemy copy (once the body ring wraps, a copy can land on its dead original's address). None yet = wait.
+        if (coop_copy_reuse_test()) {
+            uint32_t pick = 0;
+            for (int i = 0; i < g_copy_n && !pick; i++) {
+                uint32_t b = g_copy[i].last_body;
+                if (!g_copy[i].pend || b < 0x80000000 || b >= 0x84000000 || *(volatile uint32_t *)(uintptr_t)b != 0x0028C1E8) continue;
+                float hp = *(volatile float *)(uintptr_t)(b + 0x2F0);
+                if (*(volatile uint32_t *)(uintptr_t)(b + 0x384) == 0 && hp > 0.0f && hp < 1e30f) pick = b;
+            }
+            if (!pick) return;
+            logf("coop: kill test: %08x is the original of a planned copy -> the target", pick);
+            best = pick; bd = 0;
+        }
+    }
     ti++;
     if (!best) { logf("coop: kill test #%d: no live enemy", ti); return; }
     alignas(16) static float hv[4] = {0, 0, 0, 1}, dir[4] = {0, 0, 1, 0};   // 16-aligned (movaps)

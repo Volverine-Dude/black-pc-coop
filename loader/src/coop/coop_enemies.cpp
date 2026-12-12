@@ -41,6 +41,16 @@ uint8_t g_sp_cnt[256], g_sp_host_cnt[256]; uint32_t g_sp_last[256]; int g_sp_hos
 // living enemy. g_sp_gone[i] = the enemy this spawner made was seen dead (health <= 0 or life state past 1) - the
 // spawner is free from then on, whatever its old body became, until it spawns again.
 uint8_t g_sp_gone[256];
+// SAME-ADDRESS RESPAWN (owner two-PC play 20261212, Linux host + Windows joiner, mission 1: "some enemies appeared only
+// on the host"). The host's spawner 81a66760 made 801e48a0 at 663.6 s; it died, and the ENEMY MULTIPLIERS copy at 689.0 s
+// came out on the SAME body address 801e48a0 (the pool reuses addresses). The walk below counts a spawn only when the
+// spawner's +0x24 CHANGES, so the copy was never counted: the host's ledger stayed at 1, the joiner was never behind,
+// and that enemy (id 6a73d373) fought the joiner unseen for 100+ s (also 81a66d10 / 801e8860, id 9df3c643). The spawn
+// gate (FUN_001b3030's entry, ESI = the spawner) now notes every spawn call it lets through (g_sp_try); the walk counts
+// an unchanged +0x24 as a NEW spawn when that body was seen dead (g_sp_gone), is alive again, its spawner called its
+// spawn since the last pass and the body's owner (+0x10) is not another spawner. A refused call leaves +0x24 on the dead
+// body (not alive -> not counted).
+uint8_t g_sp_try[256];
 // PART CARRY (owner, two-PC play 20261201 on -139, level_04: "enemy desync still occurs for the joiner" - an enemy the
 // joiner could not see shot at it): part 4's spawners #0-#3 fired on BOTH copies at the 4 -> 5 switch. The host's
 // spawned 50 ms before its switch (ledger part 4); the joiner had switched first, held them while its table was indexed
@@ -93,6 +103,7 @@ void coop_spawn_table(void)
     if (old_n) memcpy(old_gone, g_sp_gone, old_n);
     memset(g_sp_cnt, 0, sizeof g_sp_cnt); memset(g_sp_host_cnt, 0, sizeof g_sp_host_cnt); memset(g_sp_last, 0, sizeof g_sp_last); g_sp_host_n = 0;
     memset(g_sp_gone, 0, sizeof g_sp_gone);
+    memset(g_sp_try, 0, sizeof g_sp_try);
     idx_part = wp;
     g_sp_idx_part = wp;
     g_sp_T = T; g_sp_n = 0;
@@ -143,7 +154,14 @@ bool coop_pool_full(void)
 }
 uint32_t g_pool_holds;
 bool coop_build_test(void);
+static void coop_spawn_gate_rule(void);
 extern "C" void coop_spawn_gate_check(void)
+{
+    coop_spawn_gate_rule();
+    if (g_sg_deny) return;
+    for (int k = 0; k < g_sp_n; k++) if (g_sp_obj[k] == g_sg_esi) { g_sp_try[k] = 1; break; }   // SAME-ADDRESS RESPAWN
+}
+static void coop_spawn_gate_rule(void)
 {
     g_sg_deny = 0;
     if (g_cfg.coop_role == 2 && coop_build_test() && g_p10_done) { g_sg_deny = 1; return; }
@@ -426,6 +444,19 @@ void coop_copy_on_spawn(uint32_t o, uint32_t b)
     while (j->acc >= 0.999f && j->pend < 3) { j->pend++; j->acc -= 1.0f; }
     if (j->pend) { static int ln; if (ln++ < 200) logf("coop: copies: spawner %08x made %08x - %u cop%s planned (x%.1f)", o, b, j->pend, j->pend == 1 ? "y" : "ies", mul); }
 }
+// COOP_COPY_REUSE_TEST=1 (test, host; the SAME-ADDRESS RESPAWN fix, see g_sp_try): COOP_KILL_TEST's target is the live
+// original of a planned copy (coop_kill_test). Bodies are handed out in address order around a ring (801e4120, +0x3C0,
+// ...); a copy lands on its own dead original's address only by chance, after the ring wraps (5 local runs: never). So
+// the test STAGES that state: right after a copy is made, the walk is told that this spawner's last body was this very
+// address and died (g_sp_last = the copy, g_sp_gone = 1) - what a real same-address reuse leaves. The next walk must
+// count it through the new path (gate call seen, alive, owner check) and the joiner must catch up. Not exercised: the
+// game's own choice of address.
+bool coop_copy_reuse_test(void)
+{
+    static int t = -1;
+    if (t < 0) { char e[8] = {0}; t = GetEnvironmentVariableA("COOP_COPY_REUSE_TEST", e, sizeof e) && e[0] == '1'; if (t) logf("coop: copies: COOP_COPY_REUSE_TEST - the kill test takes the originals of planned copies; each copy is staged as a same-address respawn"); }
+    return t == 1 && g_cfg.coop_role == 1;
+}
 // has the enemy before the copy left the spawn point? (or gone / 8 s passed)
 int coop_copy_ready(CopyJob *j, uint64_t now)
 {
@@ -482,6 +513,11 @@ void coop_copy_step(void)   // HOST: make the planned copies
         j->copy_body = nb;
         g_copy_made++;
         logf("coop: copies: spawner %08x made the copy %08x (%u made, %u dropped; %d free pool entries before)", j->obj, nb, g_copy_made, g_copy_dropped, fr);
+        if (coop_copy_reuse_test()) for (int k = 0; k < g_sp_n; k++) if (g_sp_obj[k] == j->obj) {   // test: stage a same-address respawn
+            logf("coop: copies: TEST - spawner #%d %08x staged as if its dead enemy had been %08x (walk: last %08x -> %08x, gone 1)", k, j->obj, nb, g_sp_last[k], nb);
+            g_sp_last[k] = nb; g_sp_gone[k] = 1;
+            break;
+        }
         return;   // one per frame
     }
 }
@@ -557,7 +593,20 @@ void coop_spawn_track(void)   // both roles: count each spawner's spawns (+0x24 
     for (int i = 0; i < g_sp_n; i++) {
         uint32_t o = g_sp_obj[i], b = 0;
         if (!o || !coop_safe_copy(&b, o + 0x24, 4)) continue;
-        if (b && b != g_sp_last[i]) {
+        bool tried = g_sp_try[i] != 0; g_sp_try[i] = 0;
+        bool reborn = false;   // SAME-ADDRESS RESPAWN (see g_sp_try)
+        if (b && b == g_sp_last[i] && g_sp_gone[i] && tried) {
+            float hp = 0.0f; uint32_t life = 2;
+            reborn = coop_safe_copy(&hp, b + 0x2F0, 4) && hp > 0.0f && coop_safe_copy(&life, b + 0x384, 4) && life <= 1;
+            // body +0x10 = its spawner's owner interface (spawner + 0x50) or 0 (no owner, +0x14 = 0; seen from the spawn
+            // on for some spawners) - never another spawner's: one that names ANOTHER spawner is that one's enemy
+            uint32_t ow = 0;
+            if (reborn && coop_safe_copy(&ow, b + 0x10, 4) && ow && ow != o + 0x50) reborn = false;
+            static int rl;
+            if (reborn && rl++ < 60) logf("coop: spawn sync: %s spawner #%d %08x made a NEW enemy on the same body %08x as its dead one - counted",
+                                          g_cfg.coop_role == 1 ? "HOST" : "JOINER", i, o, b);
+        }
+        if (b && (b != g_sp_last[i] || reborn)) {
             // the joiner's PART CARRY spawn (let through by the gate in the last 3 s) belongs to the previous part
             bool carry = g_cfg.coop_role == 2 && g_sp_carry_ms[i] && GetTickCount64() - g_sp_carry_ms[i] < 3000;
             g_sp_carry_ms[i] = 0;
