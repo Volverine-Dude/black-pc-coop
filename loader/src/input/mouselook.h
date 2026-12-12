@@ -11,3 +11,7 @@ uint32_t mouselook_play_frame();
 // The mouse angle for the next player update, in degrees (yaw + = left, pitch + = the game's pitch rate
 // direction). Called once per pad poll; replaces what the previous frame did not use.
 void mouselook_set_frame(float yaw_deg, float pitch_deg);
+// Adds to it (the pad's MODERN AIM, input/padlook.cpp; after mouselook_set_frame in the same poll).
+void mouselook_add_frame(float yaw_deg, float pitch_deg);
+// The player controller of the last player update (null before one); valid while bindings::in_play().
+uint8_t *mouselook_ctrl();

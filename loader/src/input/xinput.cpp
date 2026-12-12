@@ -9,6 +9,7 @@
 #include "input/bindings.h"
 #include "input/menu_mouse.h"
 #include "input/mouselook.h"
+#include "input/padlook.h"
 #include "input/movies.h"
 #include "fe/coop_menu.h"
 #include "coop/coop.h"
@@ -351,6 +352,9 @@ void read_pad(uint32_t port, XGamepad &g)
     int wheel = mouse_look(live, &raw_wheel);
     if (!bindings::capture_poll(focus, raw_wheel)) // while the key bindings page waits for a key, keys bind instead
         bindings::apply(g.wButtons, g.bAnalogButtons, g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY, focus, live, wheel);
+    // MODERN AIM: the look stick (pad, scripted pushes and look keys alike) turns the view here and the game sees it
+    // centred; no look while downed, spectating a hot join or under the co-op pause menu (as the mouse, mouse_look)
+    padlook_poll(g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY, !g_coop_downed && !g_hot_spect && !coop_game_paused());
     // the co-op PARTNER tag: the Show objectives action (36; the pad's BACK, the keyboard's Space by default) held in play
     // - read before the downed wipe below, so a downed player can find the partner too (coop/coop.cpp)
     if (g_cfg.coop_role) coop_partner_tag_input(bindings::in_play() && bindings::action_down(36, g.wButtons, g.bAnalogButtons));

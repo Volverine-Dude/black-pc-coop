@@ -53,6 +53,7 @@ namespace {
 bool g_installed;
 bool g_aim_mode; // the read of controller +0x103 is where it was analysed
 std::atomic<uint32_t> g_play_frame; // the frame of the last player update (ml_sway runs once in each)
+uint8_t *g_ctrl;                    // its player controller
 
 // 0x1BD6A8: addss xmm3, [esi+0x18]  (xmm3 = this frame's stick yaw step; xmm2 = zoom factor)
 __declspec(naked) void yaw_thunk()
@@ -137,9 +138,12 @@ bool mouselook_installed() { return g_installed; }
 
 uint32_t mouselook_play_frame() { return g_play_frame; }
 
+uint8_t *mouselook_ctrl() { return g_ctrl; }
+
 extern "C" void __cdecl ml_sway(uint8_t *ctrl)
 {
     g_play_frame = std::max(1u, g_frame_count.load());
+    g_ctrl = ctrl;
     if (g_aim_mode) ctrl[0x103] = g_cfg.aim_hold ? 0 : 1;
     cheats_frame();
     sprint_frame(ctrl); // before the movement later in this update (0x1ECFBC)
@@ -168,4 +172,10 @@ void mouselook_set_frame(float yaw_deg, float pitch_deg)
 {
     g_ml_pending_yaw = yaw_deg;
     g_ml_pending_pitch = pitch_deg;
+}
+
+void mouselook_add_frame(float yaw_deg, float pitch_deg)
+{
+    g_ml_pending_yaw += yaw_deg;
+    g_ml_pending_pitch += pitch_deg;
 }

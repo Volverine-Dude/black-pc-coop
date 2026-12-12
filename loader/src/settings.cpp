@@ -87,6 +87,15 @@ void settings_load()
         else if (k == "reverb_gain") g_cfg.reverb_gain = std::clamp(v, 0.0f, 8.0f);
         else if (k == "speakers") g_cfg.speakers = !strcmp(val, "5.1") ? 6 : !strcmp(val, "stereo") ? 2 : 0;
         else if (k == "hitmarker") g_cfg.coop_hitmarker = v != 0;
+        else if (k == "modern_aim") g_cfg.modern_aim = std::clamp(atoi(val), 0, 3);   // MODERN AIM OFF / LOW / MED / HIGH (input/padlook.cpp)
+        else if (k == "pad_sens") g_cfg.pad_sens = std::clamp(v, 0.1f, 5.0f);
+        else if (k == "pad_pitch") g_cfg.pad_pitch = std::clamp(v, 0.1f, 2.0f);
+        else if (k == "pad_deadzone") g_cfg.pad_deadzone = std::clamp(v, 0.0f, 0.5f);
+        else if (k == "pad_curve") g_cfg.pad_curve = std::clamp(v, 0.5f, 4.0f);
+        else if (k == "pad_boost") g_cfg.pad_boost = std::clamp(v, 1.0f, 4.0f);
+        else if (k == "pad_boost_delay") g_cfg.pad_boost_delay = std::clamp(v, 0.0f, 2.0f);
+        else if (k == "pad_boost_ramp") g_cfg.pad_boost_ramp = std::clamp(v, 0.0f, 2.0f);
+        else if (k == "pad_ads") g_cfg.pad_ads = std::clamp(v, 0.1f, 1.0f);
         else if (k == "alt_muzzle_flash") g_cfg.alt_flash = v != 0;   // the CO-OP page's ALT MUZZLE FLASH (d3d/texture.cpp)
         else if (k == "coop_sprint") g_cfg.coop_sprint = v != 0;   // co-op sprint (the host's lobby option); "sprint" = the solo Sprint option
         else if (k == "coop_difficulty") g_cfg.coop_diffmode = v != 0 ? 1 : 0;   // the host's lobby DIFFICULTY: 0 VANILLA, 1 CO-OP
@@ -135,6 +144,12 @@ void settings_save()
     fprintf(f, "hitmarker = %d\n", g_cfg.coop_hitmarker ? 1 : 0);
     fprintf(f, "ppl = %d\n", g_cfg.ppl);
     fprintf(f, "alt_muzzle_flash = %d\n", g_cfg.alt_flash ? 1 : 0);
+    fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - yaw 200 deg/s x 0.6 / 0.8 / 1.0 x pad_sens, pitch x pad_pitch, radial dead zone, curve (1 linear, 2 standard),\n"
+               "# turn boost x pad_boost after pad_boost_delay s at the edge over pad_boost_ramp s, x pad_ads while aiming\n");
+    fprintf(f, "modern_aim = %d\npad_sens = %.2f\npad_pitch = %.2f\npad_deadzone = %.2f\npad_curve = %.2f\n", g_cfg.modern_aim,
+            g_cfg.pad_sens, g_cfg.pad_pitch, g_cfg.pad_deadzone, g_cfg.pad_curve);
+    fprintf(f, "pad_boost = %.2f\npad_boost_delay = %.2f\npad_boost_ramp = %.2f\npad_ads = %.2f\n", g_cfg.pad_boost,
+            g_cfg.pad_boost_delay, g_cfg.pad_boost_ramp, g_cfg.pad_ads);
     fprintf(f, "coop_sprint = %d\n", g_cfg.coop_sprint ? 1 : 0);
     fprintf(f, "coop_difficulty = %d\n", g_cfg.coop_diffmode);
     fprintf(f, "coop_special_weapons = %d\n", g_cfg.coop_special ? 1 : 0);

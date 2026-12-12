@@ -247,6 +247,8 @@ void press_channel(int ch, Pad &p)
 
 } // namespace
 
+const int32_t *binding_table() { return game_table(); }
+
 const Action *actions(int *count)
 {
     *count = kCount;

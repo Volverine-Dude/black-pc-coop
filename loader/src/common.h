@@ -157,6 +157,17 @@ struct Config {
     bool coop_vanillamult = true;  // co-op (HOST's lobby option ENEMY MULTIPLIERS, black.ini coop_enemy_multipliers): the enemy copies, VANILLA and CO-OP  // co-op (HOST's lobby option SKIP MOVIES, black.ini coop_skip_movies): movies skip themselves for both
     bool coop_special = true;    // co-op (HOST's lobby option SPECIAL WEAPONS, black.ini coop_special_weapons): the game's silver / gold weapons
     bool coop_hitmarker = false; // co-op: a local hit marker at the crosshair (white = hit, red = kill); CO-OP page, black.ini hitmarker
+    // MODERN AIM (input/padlook.cpp; black.ini modern_aim, the CO-OP options): the look stick turns the view directly -
+    // radial dead zone, response curve, no ramp, turn boost at the edge. Off = the game's own stick aim.
+    int modern_aim = 0;             // 0 OFF, 1 LOW (x0.6 speed), 2 MED (x0.8), 3 HIGH (x1.0: the first MODERN AIM)
+    float pad_sens = 1.0f;          // x 200 deg/s yaw at full deflection (times the level's share)
+    float pad_pitch = 0.65f;        // pitch speed as a share of yaw
+    float pad_deadzone = 0.08f;     // radial, the rest rescaled
+    float pad_curve = 2.0f;         // response exponent: 1 linear, 2 "standard"
+    float pad_boost = 1.9f;         // turn boost: yaw x this at the horizontal edge ...
+    float pad_boost_delay = 0.15f;  // ... after this many seconds there ...
+    float pad_boost_ramp = 0.25f;   // ... reached over this many
+    float pad_ads = 0.7f;           // x this while aiming (the game's own aim slowdown is 0.7)
     bool alt_flash = false;      // the CO-OP page's ALT MUZZLE FLASH (black.ini alt_muzzle_flash): the guns' flash textures in gold (d3d/texture.cpp); BLACK_ALT_FLASH=0/1 overrides
     bool coop_downed = false;  // --coop-downed: killing blows clamp to hp 1 (DOWNED, no death branch); spectator cam on the survivor; the survivor's X respawns them
     std::wstring skip_caller;     // --skip-caller "S:hex,S:hex,...": (test) from S seconds skip draws whose game caller chain contains hex, until the next stage

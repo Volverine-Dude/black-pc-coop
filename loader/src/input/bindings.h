@@ -33,6 +33,7 @@ void save_ini(FILE *f);
 // mouse_live: the mouse is captured.
 void apply(uint16_t &buttons, uint8_t analog[8], int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool focus,
            bool mouse_live, int wheel);
+const int32_t *binding_table(); // the game's live action -> channel table (37 entries); null if not this build
 bool in_play(); // the player is being updated (not a menu, pause or cutscene)
 bool sprint_held(); // the Sprint key (a port action) is held
 bool intro_text();  // a mission's intro text is up (no menu page, no player update, no stopping hint): START skips it
