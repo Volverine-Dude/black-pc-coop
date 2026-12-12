@@ -11,8 +11,11 @@
 //     up / down = 7 / 8; channels 4-11 are the stick halves), so the game's controller presets still apply; the
 //     vertical sign is the game's: (down - up), negated with the invert flag ctrl+0x101 (FUN_001ec450);
 //   - radial dead zone pad_deadzone, the rest rescaled to 0..1 (no jump), response curve pad_curve (2 = "standard");
-//   - the speed at once, no ramp: yaw 200 deg/s x the level (LOW 0.6, MED 0.8, HIGH 1.0: 20 points apart, HIGH =
-//     the first, playtested speed) x pad_sens, pitch x pad_pitch of that, x the frame time;
+//   - the speed at once, no ramp: yaw 200 deg/s x pad_sens at full deflection on every level, pitch x pad_pitch of
+//     that, x the frame time;
+//   - the level slows the fine aim only: the curved deflection c is scaled by share + (1 - share) * c (LOW 0.6, MED
+//     0.8, HIGH 1.0), so a small push turns at 60 / 80 / 100 % of HIGH and a full push at HIGH's full speed (owner
+//     20261212: scaling the whole range made a full push on LOW only build up speed through the boost);
 //   - turn boost: the stick held at the horizontal edge (|yaw input| >= 0.9) for pad_boost_delay s ramps the yaw
 //     speed up to x pad_boost over pad_boost_ramp s; it resets when the stick leaves the edge or turns the other way;
 //   - x pad_ads while aiming (the game's own aim check); the view update multiplies by the scope's zoom factor, as
@@ -92,7 +95,7 @@ void padlook_poll(int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool look)
 {
     if (level() != g_was_level) {
         g_was_level = level();
-        if (g_was_level) logf("[input] MODERN AIM %s: the look stick turns the view directly (x%.1f speed)", kLevelName[g_was_level], kLevelSpeed[g_was_level]);
+        if (g_was_level) logf("[input] MODERN AIM %s: the look stick turns the view directly (fine aim x%.1f, full push at full speed)", kLevelName[g_was_level], kLevelSpeed[g_was_level]);
         else logf("[input] MODERN AIM OFF: the game's own stick aim");
         g_fallback = -1;
         reset();
@@ -123,6 +126,7 @@ void padlook_poll(int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool look)
 
     float dz = std::clamp(g_cfg.pad_deadzone, 0.0f, 0.5f);
     float mag = sqrtf(h * h + v * v);
+    float lvl = 1.0f; // the level's share of the speed at this deflection (1 at full)
     if (mag <= dz) {
         h = v = 0.0f;
     } else {
@@ -130,6 +134,8 @@ void padlook_poll(int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool look)
         float c = powf(n, std::clamp(g_cfg.pad_curve, 0.5f, 4.0f));
         h = h / mag * c;
         v = v / mag * c;
+        float share = kLevelSpeed[level()];
+        lvl = share + (1.0f - share) * c;
     }
 
     float dt = game_dt();
@@ -142,6 +148,6 @@ void padlook_poll(int16_t &lx, int16_t &ly, int16_t &rx, int16_t &ry, bool look)
     float boost = 1.0f + k * (std::max(g_cfg.pad_boost, 1.0f) - 1.0f);
 
     if (!look || dt <= 0.0f) return;
-    float yaw_rate = 200.0f * kLevelSpeed[level()] * g_cfg.pad_sens * (aiming(ctrl) ? g_cfg.pad_ads : 1.0f);
+    float yaw_rate = 200.0f * lvl * g_cfg.pad_sens * (aiming(ctrl) ? g_cfg.pad_ads : 1.0f);
     mouselook_add_frame(h * yaw_rate * boost * dt, v * yaw_rate * g_cfg.pad_pitch * dt);
 }

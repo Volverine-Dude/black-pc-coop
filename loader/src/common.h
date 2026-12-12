@@ -159,8 +159,8 @@ struct Config {
     bool coop_hitmarker = false; // co-op: a local hit marker at the crosshair (white = hit, red = kill); CO-OP page, black.ini hitmarker
     // MODERN AIM (input/padlook.cpp; black.ini modern_aim, the CO-OP options): the look stick turns the view directly -
     // radial dead zone, response curve, no ramp, turn boost at the edge. Off = the game's own stick aim.
-    int modern_aim = 0;             // 0 OFF, 1 LOW (x0.6 speed), 2 MED (x0.8), 3 HIGH (x1.0: the first MODERN AIM)
-    float pad_sens = 1.0f;          // x 200 deg/s yaw at full deflection (times the level's share)
+    int modern_aim = 0;             // 0 OFF, 1 LOW (fine aim x0.6), 2 MED (x0.8), 3 HIGH (x1.0); a full push is full speed on all
+    float pad_sens = 1.0f;          // x 200 deg/s yaw at full deflection (the level slows only the fine aim)
     float pad_pitch = 0.65f;        // pitch speed as a share of yaw
     float pad_deadzone = 0.08f;     // radial, the rest rescaled
     float pad_curve = 2.0f;         // response exponent: 1 linear, 2 "standard"
