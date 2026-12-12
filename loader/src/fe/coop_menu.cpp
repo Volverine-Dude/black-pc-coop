@@ -19,6 +19,7 @@
 #include "xbe.h"
 #include "input/movies.h"
 #include "input/bindings.h"
+#include "input/padlook.h"
 #include "checkpoints.h"
 
 #include <ws2tcpip.h>
@@ -45,7 +46,7 @@ constexpr char kAlphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 symbols, 
 constexpr int kCodeLen = 6;
 constexpr ULONGLONG kBeatMs = 500, kLostMs = 3000, kSearchMs = 5000, kQueryEveryMs = 400;
 
-enum Page { None = 0, Menu = 200, HostMode = 210, JoinMode = 211, HostLobby = 220, JoinCode = 230 };
+enum Page { None = 0, Menu = 200, Options = 202, HostMode = 210, JoinMode = 211, HostLobby = 220, JoinCode = 230 };
 
 struct Msg {
     uint32_t magic;
@@ -807,7 +808,7 @@ void coop_menu_change(int id, int dir)
         g_cfg.coop_skipmovies = !g_cfg.coop_skipmovies;
         settings_save();
         logf("coop menu: SKIP MOVIES %s", g_cfg.coop_skipmovies ? "ON" : "OFF");
-        show(4, g_cfg.coop_skipmovies ? "ON" : "OFF");
+        show(2, g_cfg.coop_skipmovies ? "ON" : "OFF");
         return;
     }
     if (id == 408) {   // the host lobby: SPRINT on / off (host only; it reaches the joiner with the heartbeat)
@@ -824,7 +825,7 @@ void coop_menu_change(int id, int dir)
         g_cfg.coop_hitmarker = !g_cfg.coop_hitmarker;
         settings_save();
         logf("coop menu: HIT MARKER %s", g_cfg.coop_hitmarker ? "ON" : "OFF");
-        show(2, g_cfg.coop_hitmarker ? "ON" : "OFF");
+        show(0, g_cfg.coop_hitmarker ? "ON" : "OFF");
         return;
     }
     if (id == 6) {   // the CO-OP page: ALT MUZZLE FLASH on / off (the guns' flash textures in gold, d3d/texture.cpp; local, solo too)
@@ -832,7 +833,14 @@ void coop_menu_change(int id, int dir)
         g_cfg.alt_flash = !g_cfg.alt_flash;
         settings_save();
         logf("coop menu: ALT MUZZLE FLASH %s", g_cfg.alt_flash ? "ON" : "OFF");
-        show(5, g_cfg.alt_flash ? "ON" : "OFF");
+        show(3, g_cfg.alt_flash ? "ON" : "OFF");
+        return;
+    }
+    if (id == 8) {   // CO-OP OPTIONS: MODERN AIM OFF / LOW / MED / HIGH (the look stick turns the view directly, input/padlook.cpp; local, solo too)
+        // owner 20261212: HIGH = the playtested speed, MED and LOW 20 % slower each
+        int v = g_cfg.modern_aim + (dir < 0 ? -1 : 1);
+        padlook_set(v < 0 ? 3 : v > 3 ? 0 : v);   // saves; padlook_poll logs the change
+        show(4, padlook_name());
         return;
     }
     if (id == 4) {   // the CO-OP page: LIGHTING OFF / LOW / MED / HIGH / ULTRA (per-pixel dynamic lights, d3d/ppl.h; solo play too)
@@ -840,7 +848,7 @@ void coop_menu_change(int id, int dir)
         g_cfg.ppl = v < 0 ? 4 : v > 4 ? 0 : v;
         settings_save();
         logf("coop menu: LIGHTING %s", lighting_name());
-        show(3, lighting_name());
+        show(1, lighting_name());
         return;
     }
     if (g_page != JoinCode) return;
@@ -910,11 +918,12 @@ void coop_menu_poll()
             fe_goto(to);
         }
     }
-    if (g_page == Menu || g_page == Menu + 1) {   // the CO-OP page's HIT MARKER, LIGHTING, SKIP MOVIES and ALT MUZZLE FLASH rows
-        show(2, g_cfg.coop_hitmarker ? "ON" : "OFF");
-        show(3, lighting_name());
-        show(4, g_cfg.coop_skipmovies ? "ON" : "OFF");
-        show(5, g_cfg.alt_flash ? "ON" : "OFF");
+    if (g_page == Options || g_page == Options + 1) {   // CO-OP OPTIONS: HIT MARKER, LIGHTING, SKIP MOVIES, ALT MUZZLE FLASH and MODERN AIM
+        show(0, g_cfg.coop_hitmarker ? "ON" : "OFF");
+        show(1, lighting_name());
+        show(2, g_cfg.coop_skipmovies ? "ON" : "OFF");
+        show(3, g_cfg.alt_flash ? "ON" : "OFF");
+        show(4, padlook_name());
     }
     if (g_page != HostLobby && g_page != JoinCode) {
         g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0;

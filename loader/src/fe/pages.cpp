@@ -1709,18 +1709,26 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
         // step 2 (fe/coop_menu.cpp): HOST GAME / JOIN GAME > INTERNET (later) / LAN > the host lobby / the join code page
         // owner (20261115): "a hit marker option ... each time the player hits a target the hit marker appears, a red one
         // for a kill" - on the CO-OP page (the join page has no free row): left / right toggles, saved in black.ini
-        const std::vector<RowSpec> coop_rows = {{RowSpec::Link, 1, "HOST GAME", "", "CoopHost"},
-                                                {RowSpec::Link, 2, "JOIN GAME", "", "CoopJoin"},
-                                                {RowSpec::Choice, 3, "HIT MARKER", "&PC_V2", "PCCoopChange"},
-                                                {RowSpec::Choice, 4, "LIGHTING", "&PC_V3", "PCCoopChange"},
-                                                // owner 20261121: SKIP MOVIES moves here from the host lobby (the host's setting)
-                                                {RowSpec::Choice, 5, "SKIP MOVIES", "&PC_V4", "PCCoopChange"},   // dynamic lights (d3d/ppl.h), solo too
-                                                // owner 20261127: the gold flash colours as an option, not tied to LIGHTING (d3d/texture.cpp)
-                                                {RowSpec::Choice, 6, "ALT MUZZLE FLASH", "&PC_V5", "PCCoopChange"}};
+        // owner 20261212: "put all the current coop options in the coop menu in a COOP OPTIONS section" - the CO-OP page
+        // keeps HOST GAME / JOIN GAME and links to CO-OP OPTIONS (page 202 / 203, one copy per CO-OP page so Back returns to it)
+        const std::vector<RowSpec> opt_rows = {{RowSpec::Choice, 3, "HIT MARKER", "&PC_V0", "PCCoopChange"},
+                                               {RowSpec::Choice, 4, "LIGHTING", "&PC_V1", "PCCoopChange"},   // dynamic lights (d3d/ppl.h), solo too
+                                               // owner 20261121: SKIP MOVIES moves here from the host lobby (the host's setting)
+                                               {RowSpec::Choice, 5, "SKIP MOVIES", "&PC_V2", "PCCoopChange"},
+                                               // owner 20261127: the gold flash colours as an option, not tied to LIGHTING (d3d/texture.cpp)
+                                               {RowSpec::Choice, 6, "ALT MUZZLE FLASH", "&PC_V3", "PCCoopChange"},
+                                               // owner 20261212: the CoD-style look stick as "MODERN AIM" (input/padlook.cpp; local, solo too)
+                                               {RowSpec::Choice, 8, "MODERN AIM", "&PC_V4", "PCCoopChange"}};
         for (int k = 0; k < 2; k++) {
+            const std::vector<RowSpec> coop_rows = {{RowSpec::Link, 1, "HOST GAME", "", "CoopHost"},
+                                                    {RowSpec::Link, 2, "JOIN GAME", "", "CoopJoin"},
+                                                    {RowSpec::Link, 7, "CO-OP OPTIONS", "", k ? "CoopOptions2" : "CoopOptions"}};
             Movie page(sound);
             choice_page(page, "CO-OP", coop_rows, k ? "BlackTitleMenu2" : "BlackTitleMenu", true, 200 + k);
             add_movie(c, k ? "coopmenu2" : "coopmenu", page.build());
+            Movie opt_page(sound);
+            choice_page(opt_page, "CO-OP OPTIONS", opt_rows, k ? "CoopMenu2" : "CoopMenu", true, 202 + k);
+            add_movie(c, k ? "coopoptions2" : "coopoptions", opt_page.build());
         }
         {
             Movie host(sound);

@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-// page ids (PCPage): 200 / 201 CO-OP, 210 HOST GAME, 211 JOIN GAME, 220 the host lobby (LAN), 230 the join code (LAN)
+// page ids (PCPage): 200 / 201 CO-OP, 202 / 203 CO-OP OPTIONS, 210 HOST GAME, 211 JOIN GAME, 220 the host lobby (LAN), 230 the join code (LAN)
 bool coop_menu_page(int id);           // every PCPage: true for a co-op page (no PC SETTINGS values); others leave a lobby
 void coop_menu_action(int id);         // PCCoop(id): an action row
 void coop_menu_change(int id, int dir); // PCCoopChange(id, -1 / +1): a choice row's arrows
