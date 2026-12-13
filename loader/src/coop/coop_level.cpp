@@ -742,7 +742,10 @@ extern "C" void coop_on_trigger_fire(void)
             rl++;
             const uint32_t *sp = (const uint32_t *)_AddressOfReturnAddress();
             char buf[400]; int bo = 0, cnt = 0;
-            for (int i = 0; i < 0x200 && cnt < 16 && bo < 360; i++) {
+            // the scan stops at this thread's stack top (it used to run on until a read faulted there - a caught first-chance
+            // access violation per relay fire near the top, at 036e0000 / 03720000 in the fence replays)
+            const uint32_t *top = (const uint32_t *)((NT_TIB *)NtCurrentTeb())->StackBase;
+            for (int i = 0; i < 0x200 && sp + i < top && cnt < 16 && bo < 360; i++) {
                 uint32_t v = 0;
                 if (!coop_safe_copy(&v, (uint32_t)(uintptr_t)(sp + i), 4)) break;
                 if (v >= 0x00011000 && v < 0x00230000) { bo += snprintf(buf + bo, sizeof buf - bo, " %06x", v); cnt++; }
@@ -3233,6 +3236,26 @@ static void coop_prop_trace_tick(void)
     g_ptr_next = now + 250;
     uint64_t keep = g_ptr_until; coop_prop_trace(g_ptr_prop, "(after)"); g_ptr_until = keep;
 }
+// FLOATS PROBED AS POINTERS (owner's log 20261213 on -219: 20 first-chance access violations at 52.9 - 54.0 s, every one a read
+// of 41d00000 inside coop_safe_copy, called from coop_pk_check's argument sort; coop_prop_check sorts its arguments the same
+// way). The sorts took any value from 0x00100000 to 0x80000000 as a possible pointer, and nearly every positive float lies there
+// (26.0 = 0x41d00000): a damage amount or a radius was read through twice (the object test, then the vector test), each read
+// faulted and was caught - an exception dispatch per argument (dearer under Wine, the Linux host) and, for the first 20 of a run,
+// a stack dump in the log (the 38 ms hitch at 54.08 s). A low value is now read only when it lies in committed, readable memory
+// (VirtualQuery; the last readable regions are kept). What is sent does not change: a value that faulted was already sent raw.
+// The reads stay guarded (a kept region may have been freed since).
+static bool coop_arg_readable(uint32_t v, uint32_t n)
+{
+    static uint32_t lo[4], hi[4]; static int w;
+    for (int i = 0; i < 4; i++) if (hi[i] && v >= lo[i] && v + n <= hi[i]) return true;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery((const void *)(uintptr_t)v, &mi, sizeof mi) || mi.State != MEM_COMMIT) return false;
+    DWORD p = mi.Protect & 0xFF;
+    if ((mi.Protect & PAGE_GUARD) || p == PAGE_NOACCESS || p == PAGE_EXECUTE) return false;
+    uint32_t b = (uint32_t)(uintptr_t)mi.BaseAddress, e = b + (uint32_t)mi.RegionSize;
+    lo[w] = b; hi[w] = e; w = (w + 1) & 3;
+    return v + n <= e || coop_arg_readable(e, v + n - e);   // runs on into the next region: that one must be readable too
+}
 extern "C" void coop_prop_check(void)
 {
     g_pr_skip = 0; g_rec_swap = 0;
@@ -3297,6 +3320,11 @@ extern "C" void coop_prop_check(void)
     for (int i = 0; i < nargs[w]; i++) {
         uint32_t v = a[1 + i], ovt = 0; m.raw[i] = v;
         bool heap = v >= 0x80000000 && v < 0x84000000, lowp = v >= 0x00100000 && v < 0x80000000;
+        if (lowp && !coop_arg_readable(v, 16)) {   // not memory (a float, a count): raw, without a faulting read (see coop_arg_readable)
+            static int nl; float f; memcpy(&f, &v, 4);
+            if (nl++ < 5) logf("coop: prop sync: argument %d of vt+0x%X = %08x (%.3g as a float) is not readable memory - sent raw, not read through", i + 1, slots[w], v, f);
+            continue;
+        }
         if (heap && coop_safe_copy(&ovt, v, 4) && (ovt == 0x0028C1E8 || ovt == 0x0028CFE0)) {                        // a pawn / player
             uint32_t k = 1; coop_safe_copy(&k, v + 0xC4, 4);
             m.kinds |= (k == 2 ? 3u : 2u) << (2 * i);
@@ -3598,6 +3626,11 @@ extern "C" void coop_pk_check(void)
     for (int i = 0; i < nargs[w]; i++) {
         uint32_t v = a[1 + i], ovt = 0; m.raw[i] = v;
         bool heap = v >= 0x80000000 && v < 0x84000000, lowp = v >= 0x00100000 && v < 0x80000000;
+        if (lowp && !coop_arg_readable(v, 16)) {   // not memory (a float, a count): raw, without a faulting read (see coop_arg_readable)
+            static int nl; float f; memcpy(&f, &v, 4);
+            if (nl++ < 5) logf("coop: piece host: argument %d of vt+0x%X = %08x (%.3g as a float) is not readable memory - sent raw, not read through", i + 1, slots[w], v, f);
+            continue;
+        }
         if (heap && coop_safe_copy(&ovt, v, 4) && (ovt == 0x0028C1E8 || ovt == 0x0028CFE0)) {                        // a pawn / player
             uint32_t kk = 1; coop_safe_copy(&kk, v + 0xC4, 4);
             m.kinds |= (kk == 2 ? 3u : 2u) << (2 * i);
