@@ -10,7 +10,7 @@ This is a fork of [black-pc](https://github.com/Spark198rus/black-pc) by **Spark
 
 - **All 8 missions can be finished in two-PC co-op**: every mission has been played through start to finish.
 - Latest release: [**BLACK co-op releases**](../../releases/latest) (the zip holds `port\black.exe`, `port\blackrt.dll`, README-COOP.txt and the license).
-- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4 has no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
+- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4 and 0.9.9-beta have no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
 - Both players must run the same release.
 
 What co-op does:
@@ -22,7 +22,7 @@ What co-op does:
   - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
   - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them. Soldiers keep at least 0.6 m apart, so a copy never stands on top of its original.
   - SPRINT, SPECIAL WEAPONS (silver / gold weapons on or off) and REVIVE COST.
-  - On the CO-OP page: SKIP MOVIES (the host's setting: every movie skips itself for both).
+  - On the CO-OP OPTIONS page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
 - Silencers are synced: the joiner's silenced shots stay quiet for the enemies, as the host's do, and each player's silencer shows on the partner's character.
 - The partner's character follows their moves: it walks backward when they backpedal, crouches when they crouch (it keeps the standing walk while crouch-moving) and its legs follow a sideways strafe. It aims where the partner looks, reloads like the enemy soldiers, swings its gun when the partner changes weapons and works the shotgun's pump when they fire it.
@@ -38,8 +38,16 @@ What co-op does:
 - RETURN TO LOBBY (the host's pause menu and mission failed screen): both players leave the mission and go back to the lobby together.
 - Leaving the lobby after a mission and joining again works without restarting the game.
 - Faster frames: a geometry cache and lighter per-frame drawing work (LIGHTING ULTRA at 1440p: 8.6 -> 6.6 ms a frame on our test PC; an older quad-core PC now holds full speed).
-- **LIGHTING** (CO-OP page, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows that characters and props cast from the lights, the sun and lamps. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
-- **ALT MUZZLE FLASH** (CO-OP page): gold muzzle flashes instead of white-orange.
+- **CO-OP OPTIONS** (title menu > CO-OP > CO-OP OPTIONS): HIT MARKER, LIGHTING, SKIP MOVIES, ALT MUZZLE FLASH, MODERN AIM and VIOLENCE. Each player sets their own (SKIP MOVIES: the host's counts), solo play too.
+- **LIGHTING** (CO-OP OPTIONS, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows that characters and props cast from the lights, the sun and lamps. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
+- **ALT MUZZLE FLASH** (CO-OP OPTIONS): gold muzzle flashes instead of white-orange.
+- **VIOLENCE** (CO-OP OPTIONS, VANILLA / BLOOD): VANILLA is the game as it was. With BLOOD:
+  - a bullet that hits an enemy or a squad mate leaves a blood splatter on the wall behind him, or the floor below;
+  - it also leaves a splatter on his body where it hit. It stays on him, alive or dead, and every pellet of a shotgun blast counts;
+  - the hit puff is red;
+  - a soldier who bled and dies smears blood where his body slides along a wall or floor.
+- **MODERN AIM** (CO-OP OPTIONS, OFF / LOW / MED / HIGH, pad only): the look stick turns the view directly, at full speed at once, like a modern console shooter. A full push turns at 104 / 130 / 160 degrees a second, small pushes turn slower for fine aim, and holding the stick to the side speeds the turn up to x1.5.
+- More bullet holes: each map area keeps three times as many, shown out to about 100 m. Far enemies keep their full-detail model.
 
 ## Setup and playing
 
@@ -49,7 +57,7 @@ What co-op does:
 4. **Joiner:** title menu > CO-OP > JOIN GAME > LAN, type the code, CONNECT, set READY to YES.
 5. **Host:** set DIFFICULTY, ENEMY MULTIPLIERS, SPRINT, SPECIAL WEAPONS and REVIVE COST in the lobby, then START MISSION and pick the mission and difficulty. The joiner follows automatically. With nobody in the lobby, START MISSION starts the mission alone, and a player can hot join it later with the code from the host's pause menu.
 
-README-COOP.txt in the zip has the details (the revive, the lobby options, the level exit, sprint, the hit marker, LIGHTING).
+README-COOP.txt in the zip has the details (the revive, the lobby options, the level exit, sprint, the hit marker, LIGHTING, MODERN AIM, VIOLENCE).
 
 ## Known limits
 
