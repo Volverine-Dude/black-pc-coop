@@ -1718,7 +1718,10 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
                                                // owner 20261127: the gold flash colours as an option, not tied to LIGHTING (d3d/texture.cpp)
                                                {RowSpec::Choice, 6, "ALT MUZZLE FLASH", "&PC_V3", "PCCoopChange"},
                                                // owner 20261212: the CoD-style look stick as "MODERN AIM" (input/padlook.cpp; local, solo too)
-                                               {RowSpec::Choice, 8, "MODERN AIM", "&PC_V4", "PCCoopChange"}};
+                                               {RowSpec::Choice, 8, "MODERN AIM", "&PC_V4", "PCCoopChange"},
+                                               // owner 20261212: "VIOLENCE with VANILLA being the original with no blood and BLOOD with our
+                                               // current blood" (blood.cpp; local, solo too). The sixth row: the page is full now
+                                               {RowSpec::Choice, 9, "VIOLENCE", "&PC_V5", "PCCoopChange"}};
         for (int k = 0; k < 2; k++) {
             const std::vector<RowSpec> coop_rows = {{RowSpec::Link, 1, "HOST GAME", "", "CoopHost"},
                                                     {RowSpec::Link, 2, "JOIN GAME", "", "CoopJoin"},

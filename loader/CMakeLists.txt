@@ -27,6 +27,7 @@ add_library(blackrt SHARED
   src/fov.cpp
   src/hud_widescreen.cpp
   src/reload_blur.cpp
+  src/blood.cpp
   src/cheats.cpp
   src/checkpoints.cpp
   src/bigbuf.cpp

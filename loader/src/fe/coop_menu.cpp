@@ -843,6 +843,14 @@ void coop_menu_change(int id, int dir)
         show(4, padlook_name());
         return;
     }
+    if (id == 9) {   // CO-OP OPTIONS: VIOLENCE VANILLA (the game as it was) / BLOOD (wall blood behind close hits, blood.cpp; local, solo too, live)
+        (void)dir;
+        g_cfg.blood = !g_cfg.blood;
+        settings_save();
+        logf("coop menu: VIOLENCE %s", g_cfg.blood ? "BLOOD" : "VANILLA");
+        show(5, g_cfg.blood ? "BLOOD" : "VANILLA");
+        return;
+    }
     if (id == 4) {   // the CO-OP page: LIGHTING OFF / LOW / MED / HIGH / ULTRA (per-pixel dynamic lights, d3d/ppl.h; solo play too)
         int v = (g_cfg.ppl > 4 ? 4 : g_cfg.ppl) + (dir < 0 ? -1 : 1);
         g_cfg.ppl = v < 0 ? 4 : v > 4 ? 0 : v;
@@ -918,12 +926,13 @@ void coop_menu_poll()
             fe_goto(to);
         }
     }
-    if (g_page == Options || g_page == Options + 1) {   // CO-OP OPTIONS: HIT MARKER, LIGHTING, SKIP MOVIES, ALT MUZZLE FLASH and MODERN AIM
+    if (g_page == Options || g_page == Options + 1) {   // CO-OP OPTIONS: HIT MARKER, LIGHTING, SKIP MOVIES, ALT MUZZLE FLASH, MODERN AIM, VIOLENCE
         show(0, g_cfg.coop_hitmarker ? "ON" : "OFF");
         show(1, lighting_name());
         show(2, g_cfg.coop_skipmovies ? "ON" : "OFF");
         show(3, g_cfg.alt_flash ? "ON" : "OFF");
         show(4, padlook_name());
+        show(5, g_cfg.blood ? "BLOOD" : "VANILLA");
     }
     if (g_page != HostLobby && g_page != JoinCode) {
         g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0;

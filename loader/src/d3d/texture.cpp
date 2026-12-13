@@ -36,6 +36,9 @@ struct Entry {
 constexpr uint32_t kStableChecks = 30;
 
 std::unordered_map<const Resource *, Entry> g_cache;
+// texture_set_override: a resource's host texture is this image instead of the game's data (blood.cpp)
+struct Override { uint32_t w = 0, h = 0, levels = 1; std::vector<uint32_t> argb; };
+std::unordered_map<const Resource *, Override> g_over;
 CRITICAL_SECTION g_cs;
 struct Init {
     Init() { InitializeCriticalSection(&g_cs); }
@@ -397,9 +400,42 @@ const RecolorRule *recolor_for(Resource *r)
     return k;
 }
 
+// An override image into texture t: level 0 as given, each further level the alpha-weighted 2x2 average of the one above
+// (no dark fringes around the shapes).
+void fill_override(IDirect3DTexture9 *t, const Override &o)
+{
+    std::vector<uint32_t> cur = o.argb, next;
+    uint32_t w = o.w, h = o.h;
+    for (uint32_t l = 0; l < t->GetLevelCount(); l++) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(t->LockRect(l, &lr, nullptr, 0))) {
+            for (uint32_t y = 0; y < h; y++) memcpy((uint8_t *)lr.pBits + y * lr.Pitch, &cur[y * w], w * 4);
+            t->UnlockRect(l);
+        }
+        if (w < 2 || h < 2) break;
+        const uint32_t nw = w / 2, nh = h / 2;
+        next.assign(nw * nh, 0);
+        for (uint32_t y = 0; y < nh; y++)
+            for (uint32_t x = 0; x < nw; x++) {
+                uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+                for (uint32_t k = 0; k < 4; k++) {
+                    const uint32_t p = cur[(2 * y + (k >> 1)) * w + 2 * x + (k & 1)], a = p >> 24;
+                    sa += a, sr += ((p >> 16) & 0xFF) * a, sg += ((p >> 8) & 0xFF) * a, sb += (p & 0xFF) * a;
+                }
+                next[y * nw + x] = sa ? ((sa / 4) << 24 | (sr / sa) << 16 | (sg / sa) << 8 | (sb / sa)) : 0;
+            }
+        cur.swap(next);
+        w = nw, h = nh;
+    }
+}
+
 // Refill an existing host texture (same size/format) from Xbox memory. *recolorable: a recolour rule's texture.
 void refill(IDirect3DBaseTexture9 *base, Resource *r, Palette *pal, bool *recolorable)
 {
+    {
+        auto o = g_over.find(r);
+        if (o != g_over.end() && base->GetType() == D3DRTYPE_TEXTURE) { fill_override((IDirect3DTexture9 *)base, o->second); return; }
+    }
     auto *pc = (PixelContainer *)r;
     const uint32_t *palette = pal ? (const uint32_t *)phys_to_virt(pal->Data) : nullptr;
     if (base->GetType() == D3DRTYPE_CUBETEXTURE) {
@@ -460,6 +496,18 @@ IDirect3DBaseTexture9 *create_and_upload(Resource *r, Palette *pal, bool *recolo
         return t;
     }
     IDirect3DTexture9 *t = nullptr;
+    {
+        auto o = g_over.find(r);
+        if (o != g_over.end()) {
+            if (FAILED(dev->CreateTexture(o->second.w, o->second.h, o->second.levels, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr))) {
+                logf("[tex] override %ux%u x%u failed - the game's own %ux%u", o->second.w, o->second.h, o->second.levels, w, h);
+                t = nullptr;
+            } else {
+                fill_override(t, o->second);
+                return t;
+            }
+        }
+    }
     if (FAILED(dev->CreateTexture(w, h, levels, 0, hf, D3DPOOL_MANAGED, &t, nullptr))) {
         logf("[tex] CreateTexture %ux%u x%u %s failed", w, h, levels, format_info(fmt).name);
         return nullptr;
@@ -727,6 +775,20 @@ void texture_mark_dirty(const Resource *r)
     auto it = g_cache.find(r);
     if (it != g_cache.end()) it->second.dirty = true;
     LeaveCriticalSection(&g_cs);
+}
+
+void texture_set_override(const Resource *r, uint32_t w, uint32_t h, uint32_t levels, const uint32_t *argb)
+{
+    EnterCriticalSection(&g_cs);
+    if (argb) {
+        Override &o = g_over[r];
+        o.w = w, o.h = h, o.levels = levels ? levels : 1;
+        o.argb.assign(argb, argb + (size_t)w * h);
+    } else {
+        g_over.erase(r);
+    }
+    LeaveCriticalSection(&g_cs);
+    texture_forget(r);   // made again at its next use, from the override
 }
 
 void texture_forget(const Resource *r)

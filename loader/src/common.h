@@ -89,6 +89,8 @@ struct Config {
     float lean_offset = 0.35f; // (--lean-angle, --lean-offset)
     bool fast_menus = false;   // menu animations twice as fast at 60 fps (fe/menu_speed.cpp; --fast-menus, PC SETTINGS)
     bool reload_blur = true;   // the game's screen blur while reloading (reload_blur.cpp; --no-reload-blur, PC SETTINGS)
+    bool blood = false;        // CO-OP OPTIONS VIOLENCE: false VANILLA, true BLOOD = splatters on the wall behind a character hit at close range
+                               // (blood.cpp; black.ini violence 0/1, --blood / --no-blood)
     float fov = 70.0f;         // horizontal field of view in play, degrees (fov.cpp; --fov, PC SETTINGS; the game's is 70)
     bool skip_movies = true;   // A / START skip any movie, also unseen ones (input/movies.cpp; --no-movie-skip, PC SETTINGS)
     bool known_build = false;  // the XBE is the address-table source build (NTSC-U)

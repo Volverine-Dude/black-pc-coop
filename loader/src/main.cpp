@@ -22,6 +22,7 @@
 #include "input/mouselook.h"
 #include "kernel/ktable.h"
 #include "reload_blur.h"
+#include "blood.h"
 #include "cheats.h"
 #include "checkpoints.h"
 #include "input/menu_mouse.h"
@@ -296,6 +297,8 @@ bool parse_args()
             else g_cfg.lean_offset = std::clamp(f, -2.0f, 2.0f);
         } else if (a == L"--no-reload-blur") { g_cfg.reload_blur = false; settings_mark_cli("reloadblur"); }
         else if (a == L"--reload-blur") { g_cfg.reload_blur = true; settings_mark_cli("reloadblur"); }
+        else if (a == L"--no-blood") { g_cfg.blood = false; settings_mark_cli("violence"); }
+        else if (a == L"--blood") { g_cfg.blood = true; settings_mark_cli("violence"); }
         else if (a == L"--fast-menus" || a == L"--no-fast-menus") { g_cfg.fast_menus = a == L"--fast-menus"; settings_mark_cli("fast_menus"); }
         else if (a == L"--cheat") {
             std::wstring v;
@@ -684,6 +687,7 @@ int run(void *reserve, unsigned reserve_size)
     if (supported_build) install_mouselook_patches();
     if (supported_build) install_autoaim_patch();
     if (supported_build) install_reload_blur_patch();
+    if (supported_build) install_blood_patch();
     if (supported_build) install_cheats();
     if (supported_build) xd3d::ppl_install();   // per-pixel lighting prototype (BLACK_PPL): explosion lights; off: nothing
     if (supported_build) install_checkpoints();
