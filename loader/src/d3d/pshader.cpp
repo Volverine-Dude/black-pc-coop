@@ -57,6 +57,9 @@ void log_def(const PixelShaderDef &d)
 
 } // namespace
 
+bool g_blood_want;      // this draw wants body blood (draw.cpp: a skinned draw, blood.cpp has hits in view)
+int g_blood_ps_mode;     // what the bound pixel shader has: 0 none, 1 constants at c23 (shader model 2), 2 at c200 (ps_3_0 light pass)
+
 IDirect3DPixelShader9 *ps_host_shader()
 {
     const uint32_t *rs = render_state();
@@ -72,17 +75,21 @@ IDirect3DPixelShader9 *ps_host_shader()
     key[n++] = def.PSTextureModes;
     key[n++] = cube | (ppl_this_draw() ? 0x100u : 0u) | (ppl_this_draw() && g_ppl_sm3_want ? 0x200u : 0u) | // the light pass (d3d/ppl.h), ps_3_0 or not
                (ppl_this_draw() && ppl_level() == 1 ? (g_ppl_low_n <= 2 ? 0x800u : 0x1000u) : 0u) | // LIGHTING LOW's own forms
-               (ppl_this_draw() && g_ppl_sm3_want && ppl_ultra_shader() ? 0x400u : 0u); // ... and its LIGHTING ULTRA variant (soft + screen-space shadows)
+               (ppl_this_draw() && g_ppl_sm3_want && ppl_ultra_shader() ? 0x400u : 0u) | // ... and its LIGHTING ULTRA variant (soft + screen-space shadows)
+               (g_blood_want ? 0x4000u : 0u); // body blood (blood.cpp)
     static std::unordered_set<IDirect3DPixelShader9 *> sm3_shaders; // the ps_3_0 light passes (need the vs_3_0 partner)
+    static std::unordered_map<IDirect3DPixelShader9 *, int> blood_modes; // the shaders built with body blood, and where its constants are
     static uint32_t last_key[48], last_n;
     static IDirect3DPixelShader9 *last_ps;
-    if (n == last_n && !memcmp(key, last_key, n * 4)) { g_ppl_ps_sm3 = last_ps && sm3_shaders.count(last_ps); return last_ps; } // most draws keep the previous shader
+    auto blood_of = [&](IDirect3DPixelShader9 *p) { auto b = p ? blood_modes.find(p) : blood_modes.end(); return b == blood_modes.end() ? 0 : b->second; };
+    if (n == last_n && !memcmp(key, last_key, n * 4)) { g_ppl_ps_sm3 = last_ps && sm3_shaders.count(last_ps); g_blood_ps_mode = blood_of(last_ps); return last_ps; } // most draws keep the previous shader
     std::string k((const char *)key, n * 4);
     auto it = g_cache.find(k);
     if (it != g_cache.end()) {
         memcpy(last_key, key, n * 4);
         last_n = n;
         g_ppl_ps_sm3 = it->second && sm3_shaders.count(it->second);
+        g_blood_ps_mode = blood_of(it->second);
         return last_ps = it->second;
     }
 
@@ -91,9 +98,15 @@ IDirect3DPixelShader9 *ps_host_shader()
     std::string errors;
     bool ok = false;
     bool sm3 = false;
+    int blood = 0; // what the compiled shader got
     if (ppl_this_draw() && g_ppl_sm3_want) { // ps_3_0: 12 world lights, fog in the shader (its vs_3_0 partner compiled)
         std::string lit = psh_to_hlsl(def, cube, true, true);
-        ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
+        if (g_blood_want) { // body blood in the light pass; without it if that does not compile
+            ok = sm3 = compile_cached(psh_to_hlsl(def, cube, true, true, 2), "nv2a_psh", {"ps_3_0"}, code, errors);
+            if (ok) blood = 2;
+            else { static int nb3; if (nb3++ < 3) logf("[blood] ps_3_0 light pass with body blood did not compile (without it): %s", errors.c_str()); }
+        }
+        if (!ok) ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
         // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
         // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell
         // back to shader model 2. The same shader with every loop unrolled (its branches are flattened anyway) compiles,
@@ -119,6 +132,12 @@ IDirect3DPixelShader9 *ps_host_shader()
         static int nf;
         if (!ok && nf++ < 3) logf("[ppl] light pass compile failed, plain shader instead: %s", errors.c_str());
     }
+    if (!ok && g_blood_want && !ppl_this_draw()) { // body blood in the plain shader (not lit: c23-c28 are free)
+        std::string err2;
+        ok = compile_cached(psh_to_hlsl(def, cube, false, false, 1), "nv2a_psh", {"ps_2_0", "ps_2_a", "ps_2_b"}, code, err2);
+        if (ok) blood = 1;
+        else { static int nb2; if (nb2++ < 3) logf("[blood] pixel shader with body blood did not compile (without it): %s", err2.c_str()); }
+    }
     if (!ok) ok = compile_cached(hlsl, "nv2a_psh", {"ps_2_0", "ps_2_a", "ps_2_b"}, code, errors);   // disk cache, see shader_cache.h
     IDirect3DPixelShader9 *ps = nullptr;
     static int logged;
@@ -136,7 +155,9 @@ IDirect3DPixelShader9 *ps_host_shader()
     }
     g_cache[k] = ps; // failures are cached too (drawn with the fallback)
     if (ps && sm3) sm3_shaders.insert(ps);
+    if (ps && blood) blood_modes[ps] = blood;
     g_ppl_ps_sm3 = ps && sm3;
+    g_blood_ps_mode = ps ? blood : 0;
     memcpy(last_key, key, n * 4);
     last_n = n;
     return last_ps = ps;

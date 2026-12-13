@@ -32,6 +32,9 @@ static_assert(sizeof(PixelShaderDef) == 0xF0, "");
 // HLSL source. Constants: c0-c7 stage C0, c8-c15 stage C1, c16/c17 final combiner C0/C1 (all RGBA 0..1).
 // Samplers s0-s3. Inputs: COLOR0/COLOR1 (v0/v1), TEXCOORD0-3, FOG.
 // tex_cube: bit n set when stage n samples a cube map.
-std::string psh_to_hlsl(const PixelShaderDef &def, uint32_t tex_cube, bool ppl = false, bool sm3 = false); // ppl: d3d/ppl.h light pass; sm3: its ps_3_0 form
+std::string psh_to_hlsl(const PixelShaderDef &def, uint32_t tex_cube, bool ppl = false, bool sm3 = false, int blood = 0); // ppl: d3d/ppl.h light pass; sm3: its ps_3_0 form
+// blood (body blood, blood.cpp): 1 = plain (its blood vertex shader puts the rest pose x in TEXCOORD4.w; bloodC at c23),
+// 2 = the ps_3_0 light pass (the rest pose x in TEXCOORD7.y; bloodC at c200); the soldier's blood mask on sampler 3
+const int kBloodC2 = 23, kBloodC3 = 200;
 
 } // namespace xd3d

@@ -121,6 +121,8 @@ void vs_delete(VertexShader *vs)
     if (vs->host_vs) vs->host_vs->Release();
     if (vs->host_vs_ppl) vs->host_vs_ppl->Release();
     if (vs->host_vs_sm3) vs->host_vs_sm3->Release();
+    if (vs->host_vs_blood) vs->host_vs_blood->Release();
+    if (vs->host_vs_pick) vs->host_vs_pick->Release();
     if (vs->program) xk::ExFreePool(vs->program);
     vs->magic = 0;
     xk::ExFreePool(vs);
@@ -159,6 +161,50 @@ IDirect3DVertexShader9 *vs_host_shader(VertexShader *vs)
         if (++n <= 30) logf("[vsh] shader %p translated (%u instructions)", vs, vs->program_insts);
     }
     return host;
+}
+
+// BODY BLOOD (blood.cpp) with LIGHTING off: the plain translation plus the view-space position in TEXCOORD4 (as the lighting
+// variant makes it: clip x / P00, clip y / P11, w), read by the blood pixel shader. Null when it does not compile.
+IDirect3DVertexShader9 *vs_host_shader_blood(VertexShader *vs)
+{
+    if (!vs || !vs->program) return nullptr;
+    if (vs->host_vs_blood || vs->blood_failed) return vs->host_vs_blood;
+    std::string hlsl = vsh_to_hlsl(vs->program, vs->program_insts, vs_input_mask(vs), false, false, true);
+    if (getenv("BLACK_BLOOD_VSDUMP")) {   // tests: the skinned programs' HLSL (body blood: where the bones come from)
+        static int nd;
+        char fn[64];
+        snprintf(fn, sizeof fn, "blood_vs_%02d.hlsl", nd++);
+        if (nd <= 6) if (FILE *f = fopen(fn, "w")) fputs(hlsl.c_str(), f), fclose(f);
+    }
+    std::vector<uint8_t> code;
+    std::string errors;
+    if (!compile_cached(hlsl, "nv2a_vsh", {"vs_2_0", "vs_2_a"}, code, errors) ||
+        FAILED(host3d::dev()->CreateVertexShader((const DWORD *)code.data(), &vs->host_vs_blood))) {
+        vs->blood_failed = true;
+        vs->host_vs_blood = nullptr;
+        static std::atomic<int> nf{0};
+        if (nf++ < 5) logf("[blood] vertex shader with the view position failed for %p: %s", vs, errors.c_str());
+    }
+    return vs->host_vs_blood;
+}
+
+// Body blood's pick (draw.cpp blood_pick_draw): the program with its position put into the pick's view and the rest pose
+// point (v0) out in TEXCOORD0
+IDirect3DVertexShader9 *vs_host_shader_pick(VertexShader *vs)
+{
+    if (!vs || !vs->program) return nullptr;
+    if (vs->host_vs_pick || vs->pick_failed) return vs->host_vs_pick;
+    std::string hlsl = vsh_to_hlsl(vs->program, vs->program_insts, vs_input_mask(vs), false, false, false, true);
+    std::vector<uint8_t> code;
+    std::string errors;
+    if (!compile_cached(hlsl, "nv2a_vsh", {"vs_2_0", "vs_2_a"}, code, errors) ||
+        FAILED(host3d::dev()->CreateVertexShader((const DWORD *)code.data(), &vs->host_vs_pick))) {
+        vs->pick_failed = true;
+        vs->host_vs_pick = nullptr;
+        static std::atomic<int> nf{0};
+        if (nf++ < 5) logf("[blood] pick vertex shader failed for %p: %s", vs, errors.c_str());
+    }
+    return vs->host_vs_pick;
 }
 
 // The lighting variant compiled as vs_3_0: a ps_3_0 light pass (12 world lights) needs a vs_3_0 partner (D3D9 does not

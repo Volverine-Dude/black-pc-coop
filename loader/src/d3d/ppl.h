@@ -28,6 +28,9 @@ void ppl_upload_vs(IDirect3DDevice9 *d);
 void ppl_frame_prepare(const VertexShader *vs); // once a frame, before a draw applies its state: world lights + shadow cube
 bool ppl_world_rows(float rows[3][4], float inv[2]);
 void ppl_capture_camera(const VertexShader *vs);   // LIGHTING off: keep the frame's world -> clip rows (the co-op PARTNER tag)
+bool ppl_world_to_view(const float X[3], float v[3]);   // a world point -> the view space the shaders' TEXCOORD4 holds (body blood); false = no camera
+bool ppl_inv_proj(float *inv_p00, float *inv_p11);      // 1 / P00, 1 / P11 of the frame's camera (c201)
+bool ppl_camera_eye(float eye[3]);                       // the frame's camera position (world)
 bool ppl_world_to_picture(const float X[3], float out[2]);   // a world point -> fractions of the picture; false = behind / no rows
 bool ppl_draw_in_world_space();
 // ppl_shadow.cpp

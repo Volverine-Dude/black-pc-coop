@@ -28,11 +28,13 @@
 #include "common.h"
 #include "d3d/state.h"
 #include "d3d/xd3d.h"
+#include "d3d/ppl.h"
 #include "xbe.h"
 
 #include <windows.h>
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -54,6 +56,9 @@ static bool g_installed, g_tex_ok, g_log;
 static int g_test;             // BLACK_BLOOD_TEST: 1 every wall hit bleeds, 2 the nearest soldier is hit by each round
 static float g_range = 1e9f;   // shooter distance limit: none (owner 20261212 "if an enemy gets hits by a bullet"; was 3 m; BLACK_BLOOD_RANGE, tests)
 static int g_lines, g_splats;
+static uint32_t g_holes_loads;   // bulletholes loads so far (= level loads)
+static void *g_holes_res;        // the bulletholes sheet (its host copy is the 8x one): sampler 3 of the body blood
+static uint32_t g_hitshot_at[2], g_hitshot_n;   // BLACK_BLOOD_HITSHOT (tests): screenshots 0.1 / 0.25 s after the player's body hits
 static uint8_t *g_decal_mgr;   // the moved decal manager (install_more_holes), null = the game's own at world + 0x33030
 static constexpr uint32_t kDecalRecords = 0x1D80, kDecalMgrBytes = 0x1C0 + kDecalRecords * 0x20;
 static uint32_t decal_mgr() { return (uint32_t)(uintptr_t)g_decal_mgr; }
@@ -186,6 +191,7 @@ static void patch_holes_texture()
         return;
     }
     xd3d::texture_mark_dirty(pc);
+    g_holes_res = pc;
     if (!getenv("BLACK_BLOOD_LOWRES")) {   // test switch: the game's own 128x256 sheet (with the 32 px blood row)
         __try { make_hires_sheet(pc, (const uint8_t *)xd3d::phys_to_virt(pc->Data)); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("blood: the big sheet faulted; the game's own size"); }
     }
@@ -264,11 +270,32 @@ static bool spawn_at_rec(float half)
 }
 
 // ---------------------------------------------------------------- the hit
-static volatile uint32_t g_hit_rec, g_hit_shot, g_hit_dir;   // g_hit_dir: FUN_001D89E0's first argument, the shot's unit direction
+static volatile uint32_t g_hit_rec, g_hit_shot, g_hit_dir;
+// PLAYER HIT TRACE (owner after -222: "shotgun stills has issues creating blood splatters on enemies"; the shotgun could not
+// be had on the solo test route, and his log carries no per-hit lines without BLACK_BLOOD_LOG): always on, capped - each of
+// the player's own hits on a soldier with its weapon's pellets a round, then what became of it (queued, picked, baked, or
+// dropped and why), so one fight's log shows where a shotgun's pellets are lost
+static uint32_t g_pt_pel;   // the hit being handled is the player's: its weapon's pellets a round (0: not the player's)
+static int g_pt_lines;
+static void pt_log(const char *fmt, ...)
+{
+    if (g_pt_lines >= 300) return;
+    if (++g_pt_lines == 300) { logf("blood: player hit trace: 300 lines - no more this run"); return; }
+    char buf[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    logf("blood: player hit: %s", buf);
+}   // g_hit_dir: FUN_001D89E0's first argument, the shot's unit direction
 static void bleed(uint32_t victim, uint32_t shooter, const float p[3], const float *shot_dir);
 static void test_nearest_soldier(uint32_t shooter);
 static int line_test(const float p[3], const float d[3], float reach, uint32_t world, uint32_t ignore);
 static float random_half();
+static void fx_dump_once();
+static void puff_update();
+static void bone_probe(uint32_t body, const float P[3], uint8_t part);
+static void body_blood_add(uint32_t body, const float P[3], const float dir[3]);
 static bool measure_cut(const float P[3], const float n[3], float half, uint32_t world, uint32_t ignore, float e[4], const float *shot);
 
 static void on_hit()
@@ -276,6 +303,26 @@ static void on_hit()
     const uint32_t rec = g_hit_rec, shot = g_hit_shot;
     // not in_ram(): the hit records of object / body hits sit in the game's static hit buffer (0x2F5800, FUN_001B5480),
     // inside the image - only a null-ish pointer is refused, the reads are guarded
+    if (rec >= 0x10000) {   // a body hit: the red puff follows VIOLENCE (also when it is VANILLA: puts the game's back)
+        uint32_t v = 0, kk = 0;
+        if (rd(rec + 0x24, &v) && in_ram(v) && rd(v + 0xC4, &kk) && kk == 1) {
+            puff_update();
+            {
+                float hp[3] = {};
+                uint8_t part = 0xFF;
+                for (int k = 0; k < 3; k++) rd(rec + 4 * k, &hp[k]);
+                rd(rec + 0x2C, &part);
+                bone_probe(v, hp, part);
+            }
+            static const bool hitshot = getenv("BLACK_BLOOD_HITSHOT") != nullptr;
+            uint32_t w = 0, sh = 0, sk = 0;
+            if (hitshot && g_hitshot_n < 24 && !g_hitshot_at[0] && in_ram(shot) && rd(shot + 4, &w) && in_ram(w) && rd(w + 0xF0, &sh) && in_ram(sh) &&
+                rd(sh + 0xC4, &sk) && sk == 2) {
+                const uint32_t now = GetTickCount();
+                g_hitshot_at[0] = now + 150, g_hitshot_at[1] = now + 1200;   // the puff, then the body after it
+            }
+        }
+    }
     if (!g_tex_ok || !g_cfg.blood || rec < 0x10000) return;
     uint32_t victim = 0;
     if (!rd(rec + 0x24, &victim)) return;
@@ -305,6 +352,7 @@ static void on_hit()
         return;
     }
     if (!in_ram(victim)) return;
+    { uint32_t kk = 0; if (rd(victim + 0xC4, &kk) && kk == 1) fx_dump_once(); }
     if (g_log && g_lines < 400) {
         uint32_t k = 0, l = 0, vt = 0, w = 0, s = 0, st = 0;
         rd(victim + 0xC4, &k), rd(victim + 0x384, &l), rd(victim + 0x39C, &vt);
@@ -324,7 +372,25 @@ static void on_hit()
         static int dl;
         if (g_log && dl++ < 20) logf("blood: shot direction %.3f %.3f %.3f (|d|^2 %.3f) %s", sd[0], sd[1], sd[2], l2, sd_ok ? "used" : "not a unit vector - eye to hit instead");
     }
+    {
+        uint32_t sk = 0, a = 0, b = 0, pel = 1;
+        g_pt_pel = 0;
+        if (rd(shooter + 0xC4, &sk) && sk == 2) {
+            if (rd(weapon + 0xF4, &a) && in_ram(a) && rd(a + 0xC, &b) && in_ram(b) && rd(b, &pel) && (pel < 1 || pel > 64)) pel = 1;
+            uint32_t vk = 0;
+            if (rd(victim + 0xC4, &vk) && vk == 1) {
+                g_pt_pel = pel;
+                if (!sd_ok) {
+                    float d[3] = {};
+                    if (g_hit_dir >= 0x10000) rd(g_hit_dir, &d[0]), rd(g_hit_dir + 4, &d[1]), rd(g_hit_dir + 8, &d[2]);
+                    pt_log("on %08x (weapon %08x, %u pellets a round): no shot direction (arg %08x reads %.3f %.3f %.3f) - no body blood",
+                           victim, weapon, pel, (uint32_t)g_hit_dir, d[0], d[1], d[2]);
+                }
+            }
+        }
+    }
     bleed(victim, shooter, p, sd_ok ? sd : nullptr);
+    g_pt_pel = 0;
 }
 
 static float random_half()
@@ -482,8 +548,18 @@ static void shape_quad(float *v, const Look &c)
     if (g_cut_used++ < 6 && g_log)
         logf("blood: drew a splatter at %.2f %.2f %.2f: tile %d, orientation %d, reach +A %.2f -A %.2f +B %.2f -B %.2f", P[0], P[1], P[2], tile, k, ap, am, bp, bm);
 }
+namespace xd3d { void request_screenshot(const char *tag); }
 extern "C" void blood_cut_quads()
 {
+    for (int k = 0; k < 2; k++)
+        if (g_hitshot_at[k] && (int32_t)(GetTickCount() - g_hitshot_at[k]) >= 0) {
+            static char tag[32];
+            snprintf(tag, sizeof tag, "hit%02u_%c", g_hitshot_n, k ? 'b' : 'a');
+            xd3d::request_screenshot(tag);
+            g_hitshot_at[k] = 0;
+            if (k) g_hitshot_n++;
+            break;
+        }
     if (g_log && g_decal_mgr) {   // tests: the world groups' fill every 15 s
         static uint32_t last;
         const uint32_t now = GetTickCount();
@@ -514,15 +590,856 @@ extern "C" void blood_cut_quads()
     }
 }
 
+// BLACK_BLOOD_FXDUMP=1 (investigation, 20261212 "the white bullet hit effect when an enemy is hit"): at the first body hit,
+// the impact-effect table of the effects manager (world + 0x68AF0; FUN_0015F2E0: table = [mgr + 0x1A010], entries at
+// [table + 0x18], count u16 table + 0x32) - every entry's name, and IM_A_GUY_V01 (a hit on a person) dumped with what
+// its pointers lead to.
+static void dump_hex(const char *tag, uint32_t a, uint32_t n)
+{
+    for (uint32_t o = 0; o < n; o += 32) {
+        uint32_t w[8] = {};
+        for (int k = 0; k < 8; k++) rd(a + o + 4 * k, &w[k]);
+        float f[8];
+        memcpy(f, w, sizeof f);
+        logf("blood: fx %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x | %.3g %.3g %.3g %.3g %.3g %.3g %.3g %.3g", tag, o, w[0], w[1], w[2], w[3],
+             w[4], w[5], w[6], w[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+    }
+}
+// the particle systems of a live IM_A_GUY_V01 (the manager's live list: u16 indices at [mgr + 0x1A000], count u16
+// mgr + 0x1A008, instance = mgr + index * 0x70: +0x00..0x1C particle systems, +0x60 the definition)
+static void fx_dump_live(uint32_t guy)
+{
+    static bool done;
+    if (done || !guy) return;
+    uint32_t world = 0, idx = 0;
+    uint16_t n = 0;
+    if (!rd(xbe_va(0x002D1990), &world)) return;
+    const uint32_t mgr = world + 0x68AF0;
+    if (!rd(mgr + 0x1A000, &idx) || !rd(mgr + 0x1A008, &n)) return;
+    for (uint32_t i = 0; i < n && i < 512; i++) {
+        uint16_t k = 0;
+        uint32_t def = 0;
+        if (!rd(idx + 2 * i, &k) || !rd(mgr + k * 0x70 + 0x60, &def) || def != guy) continue;
+        const uint32_t inst = mgr + k * 0x70;
+        done = true;
+        dump_hex("live IM_A_GUY instance", inst, 0x70);
+        for (int j = 0; j < 8; j++) {
+            uint32_t ps = 0, psdef = 0;
+            if (!rd(inst + 4 * j, &ps) || ps < 0x80000000u || ps >= 0x84000000u) continue;
+            char tag[48];
+            snprintf(tag, sizeof tag, "ps%d %08x", j, ps);
+            dump_hex(tag, ps, 0xC0);
+            if (rd(ps + 0x40, &psdef) && psdef >= 0x80000000u && psdef < 0x84000000u) {
+                snprintf(tag, sizeof tag, "ps%d def %08x", j, psdef);
+                dump_hex(tag, psdef, 0x120);
+            }
+        }
+        return;
+    }
+}
+static uint32_t g_fx_guy;
+static void fx_dump_once()
+{
+    static bool done;
+    if (!getenv("BLACK_BLOOD_FXDUMP")) return;
+    if (done) { fx_dump_live(g_fx_guy); return; }
+    done = true;
+    uint32_t world = 0, table = 0, arr = 0;
+    uint16_t count = 0;
+    if (!rd(xbe_va(0x002D1990), &world) || !rd(world + 0x68AF0 + 0x1A010, &table) || !rd(table + 0x18, &arr) || !rd(table + 0x32, &count)) {
+        logf("blood: fx dump: no table");
+        return;
+    }
+    logf("blood: fx dump: world %08x, table %08x, %u impact effects at %08x", world, table, count, arr);
+    uint32_t guy = 0;
+    for (uint32_t i = 0; i < count && i < 64; i++) {
+        uint32_t def = 0;
+        char name[33] = {};
+        if (!rd(arr + 4 * i, &def) || !def) continue;
+        for (int k = 0; k < 32; k++) if (!rd(def + k, &name[k])) break;
+        logf("blood: fx impact effect %u: %08x '%s'", i, def, name);
+        if (!strncmp(name, "IM_A_GUY", 8) && !guy) guy = def;
+    }
+    {   // the particle texture entries (FUN_00164F50: [world + 0x2D008] + texture id * 12) and who shares their textures
+        uint32_t tbl = 0, pdef = 0, lvl = 0;
+        rd(world + 0x2D008, &tbl), rd(world + 0x86830, &lvl), rd(lvl + 0x10, &pdef);
+        logf("blood: fx texture entries at %08x, particle system defs at %08x", tbl, pdef);
+        uint32_t texof[400] = {};
+        for (uint32_t id = 0; id < 400; id++) {
+            uint32_t e[3] = {};
+            if (!rd(tbl + id * 12, &e[0]) || !rd(tbl + id * 12 + 4, &e[1]) || !rd(tbl + id * 12 + 8, &e[2])) break;
+            texof[id] = e[0];
+            if (id >= 0x28 && id < 0x38) {
+                uint32_t fmt = 0, sz = 0, data = 0;
+                rd(e[0] + 0xC, &fmt), rd(e[0] + 0x10, &sz), rd(e[0] + 4, &data);
+                logf("blood: fx texture entry %#x: %08x %08x %08x (format %08x size %08x data %08x)", id, e[0], e[1], e[2], fmt, sz, data);
+            }
+        }
+        for (uint32_t id = 0x2D; id <= 0x32; id++) {
+            char tag[40];
+            snprintf(tag, sizeof tag, "look %#x %08x", id, texof[id]);
+            dump_hex(tag, texof[id], 0xE0);
+        }
+        for (uint32_t id = 0x2D; id <= 0x32; id++) {
+            char who[256];
+            int w = 0;
+            for (uint32_t j = 0; j < 400 && w < 220; j++)
+                if (j != id && texof[j] && texof[j] == texof[id]) w += snprintf(who + w, sizeof who - w, " %#x", j);
+            logf("blood: fx texture of %#x (%08x) also used by:%s", id, texof[id], w ? who : " none");
+        }
+    }
+    if (!guy) return;
+    g_fx_guy = guy;
+    dump_hex("IM_A_GUY def", guy, 0x2C0);
+    int shown = 0;
+    for (uint32_t o = 0; o < 0x2C0 && shown < 10; o += 4) {   // what its pointers lead to
+        uint32_t ptr = 0;
+        if (!rd(guy + o, &ptr) || ptr < 0x80000000u || ptr >= 0x84000000u || ptr == guy) continue;
+        char tag[48];
+        snprintf(tag, sizeof tag, "IM_A_GUY+%03x -> %08x", o, ptr);
+        dump_hex(tag, ptr, 0x100);
+        shown++;
+    }
+}
+
+// ---------------------------------------------------------------- the RED HIT PUFF (owner 20261212: "theres is a white bullet hit
+// effect when an enemy is hit by a player bullet, we can try to grow the effect and change its color to be as red as the
+// texture blood"). The puff is the impact effect IM_A_GUY_V01: FUN_0016A140 queues it (FUN_0015F2E0) from the effects
+// manager's impact table ([world + 0x68AF0 + 0x1A010]: entries at +0x18, count u16 +0x32; a body hit takes the level
+// material table's +0x3C entry). Its definition lists its particle systems as u16 ids at +0x0E (0xFFFF ends; mission 1:
+// 0x2D..0x32); each id's APPEARANCE record (0xE0 B) is [world + 0x2D008] + id * 12 -> ptr (FUN_00164F50 / FUN_00161580),
+// one per id (no other id shares them - checked in mission 1): +0x00 / +0x10 / +0x20 colour keys (RGB + an alpha that
+// fades), +0x30 / +0x40 two more RGB sets, +0x60 the texture (shared puff textures - untouched), +0x70 / +0x74 the start /
+// end size (m). With VIOLENCE BLOOD each RGB becomes blood red at its own brightness (r = lum x 0.8, g = b = lum x 0.05),
+// alphas kept, sizes x 1.75; VANILLA puts the saved originals back. Level data: redone after each load (at the first
+// body hit, before that hit's puff is spawned).
+struct PuffLook { uint32_t rec; float orig[0x78 / 4], applied[0x78 / 4]; bool wrote; };   // applied: what we last wrote there
+static PuffLook g_puff[8];
+static int g_puff_n;
+static uint32_t g_puff_world, g_puff_load;      // the world / bulletholes load count they were found for
+static int g_puff_red = -1;                     // what is applied now: 1 red, 0 the game's, -1 not found
+static constexpr float kPuffGrow = 1.75f;
+static constexpr float kPuffAlpha = 0.4f;    // owner 20261212 "perhaps make the puff more transparent" (x0.55), then "a bit more": the alpha keys (+0x0C, +0x1C, +0x2C) x 0.4
+static void puff_apply(bool red)
+{
+    for (int i = 0; i < g_puff_n; i++) {
+        float *f = (float *)(uintptr_t)g_puff[i].rec;
+        const float *o = g_puff[i].orig;
+        __try {
+            for (int k = 0; k < 5; k++) {   // the 5 RGB(A) sets at +0x00 .. +0x40
+                if (!red) { f[k * 4] = o[k * 4], f[k * 4 + 1] = o[k * 4 + 1], f[k * 4 + 2] = o[k * 4 + 2]; continue; }
+                const float l = 0.299f * o[k * 4] + 0.587f * o[k * 4 + 1] + 0.114f * o[k * 4 + 2];
+                f[k * 4] = l * 0.8f, f[k * 4 + 1] = l * 0.05f, f[k * 4 + 2] = l * 0.05f;   // dark blood red (tried x1.1: a neon glow)
+            }
+            for (int k = 0; k < 3; k++) f[k * 4 + 3] = o[k * 4 + 3] * (red ? kPuffAlpha : 1.0f);   // the fading alpha keys
+            f[0x70 / 4] = o[0x70 / 4] * (red ? kPuffGrow : 1.0f);
+            f[0x74 / 4] = o[0x74 / 4] * (red ? kPuffGrow : 1.0f);
+            memcpy(g_puff[i].applied, f, sizeof g_puff[i].applied);
+            g_puff[i].wrote = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            g_puff_n = 0;
+            return;
+        }
+    }
+    g_puff_red = red ? 1 : 0;
+}
+// owner's playtest of -209: "the puff stopped from emiting after a level restart" - a restart keeps the level's effect data
+// (same records, already red): they were read back as "originals" and changed again (alpha x0.4 x0.4, sizes x1.75 x1.75 ...).
+// A record that still holds what we wrote keeps its first originals.
+static void puff_find()
+{
+    PuffLook old[8];
+    const int old_n = g_puff_n;
+    memcpy(old, g_puff, sizeof old);
+    g_puff_n = 0, g_puff_red = -1;
+    uint32_t world = 0, table = 0, arr = 0, texs = 0;
+    uint16_t count = 0;
+    if (!rd(xbe_va(0x002D1990), &world) || !rd(world + 0x68AF0 + 0x1A010, &table) || !rd(table + 0x18, &arr) || !rd(table + 0x32, &count) ||
+        !rd(world + 0x2D008, &texs))
+        return;
+    g_puff_world = world, g_puff_load = g_holes_loads;
+    uint32_t guy = 0;
+    for (uint32_t i = 0; i < count && i < 64 && !guy; i++) {
+        uint32_t def = 0;
+        char name[13] = {};
+        if (!rd(arr + 4 * i, &def) || !def) continue;
+        for (int k = 0; k < 12; k++) rd(def + k, &name[k]);
+        if (!strcmp(name, "IM_A_GUY_V01")) guy = def;
+    }
+    if (!guy) { logf("blood: red hit puff: no IM_A_GUY_V01 in this level's impact effects"); return; }
+    for (int j = 0; j < 8 && g_puff_n < 8; j++) {
+        uint16_t id = 0xFFFF;
+        uint32_t rec = 0;
+        if (!rd(guy + 0x0E + 2 * j, &id) || id == 0xFFFF) break;
+        if (!rd(texs + id * 12u, &rec) || !in_ram(rec)) continue;
+        PuffLook &p = g_puff[g_puff_n];
+        float now[0x78 / 4];
+        bool ok = true;
+        for (int k = 0; k < 0x78 / 4 && ok; k++) ok = rd(rec + 4 * k, &now[k]);
+        if (!ok) continue;
+        p = PuffLook{};
+        p.rec = rec;
+        memcpy(p.orig, now, sizeof now);
+        for (int q = 0; q < old_n; q++)   // still ours (a restart): the originals from before
+            if (old[q].rec == rec && old[q].wrote && !memcmp(old[q].applied, now, sizeof now)) {
+                memcpy(p.orig, old[q].orig, sizeof p.orig);
+                logf("blood: red hit puff: look %08x still holds our colours (a restart) - its first originals kept", rec);
+                break;
+            }
+        g_puff_n++;
+    }
+    logf("blood: red hit puff: IM_A_GUY_V01 %08x, %d particle looks", guy, g_puff_n);
+}
+// at each body hit (before the game spawns its puff): the puff follows VIOLENCE
+static void puff_update()
+{
+    uint32_t world = 0;
+    if (!rd(xbe_va(0x002D1990), &world)) return;
+    {   // BLACK_BLOOD_REFIND=1 (tests): the restart path every 20 s (the lookup again over the same, already red records)
+        static const bool refind = getenv("BLACK_BLOOD_REFIND") != nullptr;
+        static uint32_t last;
+        if (refind && GetTickCount() - last > 20000) last = GetTickCount(), g_puff_load = 0xFFFFFFFFu;
+    }
+    if (world != g_puff_world || g_puff_load != g_holes_loads) puff_find();
+    if (!g_puff_n) return;
+    const int want = g_cfg.blood ? 1 : 0;
+    if (want != g_puff_red) {
+        puff_apply(want != 0);
+        float a0 = 0, sz = 0;
+        if (g_puff_n) rd(g_puff[0].rec + 0x1C, &a0), rd(g_puff[0].rec + 0x70, &sz);
+        logf("blood: red hit puff %s - first look: alpha key %.3f, start size %.3f", want ? "on (blood red, x1.75, alpha x0.4)" : "off (the game's own)", a0, sz);
+    }
+}
+
+// BLACK_BLOOD_BONEPROBE=1 (investigation, owner 20261212 "add splatters on enemies textures too"): for the first body hits,
+// the hit point against the soldier's bones (anim instance [body + 0x328], bone matrices [inst + 0x30], 0x40 each, rows =
+// axes, row 3 = position - model space per the co-op notes) mapped two ways: through the body's +0x70 matrix, and as is.
+static void bone_probe(uint32_t body, const float P[3], uint8_t part)
+{
+    static int n;
+    if (n >= 8 || !getenv("BLACK_BLOOD_BONEPROBE")) return;
+    n++;
+    uint32_t A = 0, B = 0;
+    float M[16];
+    if (!rd(body + 0x328, &A) || !in_ram(A) || !rd(A + 0x30, &B) || !in_ram(B)) { logf("blood: bone probe: no skeleton (%08x)", A); return; }
+    for (int k = 0; k < 16; k++) rd(body + 0x70 + 4 * k, &M[k]);
+    logf("blood: bone probe %d: body %08x part %u hit %.2f %.2f %.2f | +0x70 rows X %.2f %.2f %.2f Y %.2f %.2f %.2f Z %.2f %.2f %.2f T %.2f %.2f %.2f",
+         n, body, part, P[0], P[1], P[2], M[0], M[1], M[2], M[4], M[5], M[6], M[8], M[9], M[10], M[12], M[13], M[14]);
+    int bw = -1, br = -1;
+    float dw = 1e9f, dr = 1e9f;
+    for (int i = 0; i < 64; i++) {
+        float t[3];
+        bool ok = true;
+        for (int k = 0; k < 3; k++) ok &= rd(B + i * 0x40 + 0x30 + 4 * k, &t[k]);
+        if (!ok || !(fabsf(t[0]) < 1e4f)) break;
+        float w[3];
+        for (int k = 0; k < 3; k++) w[k] = t[0] * M[k] + t[1] * M[4 + k] + t[2] * M[8 + k] + M[12 + k];
+        const float d1 = sqrtf((w[0] - P[0]) * (w[0] - P[0]) + (w[1] - P[1]) * (w[1] - P[1]) + (w[2] - P[2]) * (w[2] - P[2]));
+        const float d2 = sqrtf((t[0] - P[0]) * (t[0] - P[0]) + (t[1] - P[1]) * (t[1] - P[1]) + (t[2] - P[2]) * (t[2] - P[2]));
+        if (d1 < dw) dw = d1, bw = i;
+        if (d2 < dr) dr = d2, br = i;
+    }
+    logf("blood: bone probe %d: nearest bone via +0x70: %d at %.2f m | as is: %d at %.2f m", n, bw, dw, br, dr);
+}
+
+// ---------------------------------------------------------------- BLOOD ON BODIES (owner 20261212 "add splatters on enemies textures
+// too"). Each hit is a decal in the soldier mesh's REST POSE (its vertices' own positions before skinning, register 0): it
+// follows every bend of the body exactly, torso included, and it is one point only (the soldiers' textures are mirrored:
+// 55-74 % of left / right twin vertices share a texel - painting in texture space would bleed on both sides).
+// History: a stamp facing the camera ("move related to the player camera"), then a decal kept on a "bone" of
+// [[body + 0x328] + 0x30] - that array is no skeleton (only entries 0, 1, 10 are rigid transforms): hits hung at hip level
+// and slid off the torso ("still has trouble showing on the torso").
+//   1. a hit (body_blood_add): the victim, the hit point relative to its origin (+0xA0) and the shot's direction;
+//   2. the PICK (d3d/draw.cpp blood_pick_draw): the next frame redraws that soldier's skinned meshes into a 5 x 5 target
+//      looking down the shot's line (2 cm a pixel, 1 m before the hit point to 1 m past it, the depth test keeps the first
+//      surface): each pixel = the rest pose point there and the mesh (slot) - blood_pick_result makes the decal's frame
+//      from the centre and its neighbours (right, up);
+//   3. each skinned draw (blood_match, blood_draw_hits): its soldier = the hit victim whose space is the draw's (c10-c13 =
+//      the body's +0x70 matrix x the camera: BLACK_BLOOD_IDPROBE run), its mesh = the picked one: up to 4 decals to the
+//      blood shaders, which project them in the rest pose.
+struct BodyBlood {
+    uint32_t body, anim, serial, mesh;   // mesh: the picked vertex data (host pointer)
+    uint8_t dead;                        // its soldier was seen dead (body_same)
+    uint8_t state, tries, tile;          // state 0 free, 1 to pick, 2 to bake (into its body's mask, d3d/draw.cpp)
+    uint8_t pl;                          // the player's hit: its weapon's pellets a round (PLAYER HIT TRACE); 0 = another's
+    uint32_t born;                       // the frame of the hit
+    float near_min;                      // the log: the closest a draw's eye came to its soldier's while it waited (m)
+    uint32_t tried;                      // the frame of its last pick (a miss goes behind the others)
+    uint32_t baked;                      // the frame it was baked in (each draw of the mesh that frame bakes it: a mesh drawn in pieces)
+    float half, pm[3], dm[3];            // the hit point and the shot's direction in the body's own space (+0x70 matrix)
+    BloodPoint rp;                       // the decal in the rest pose: centre, side axes / width, normal (toward the shooter)
+};
+static BodyBlood g_bb[64];
+static int g_bb_n;
+static uint32_t g_bb_serial;
+static uint32_t g_bf_frame = 0xFFFFFFFFu;   // the frame body_frame last ran for
+// the same soldier still in this body slot? (owner after the first masks: blood gone when a soldier fell - the anim object
+// at +0x328 is swapped at a death, which these checks took for a new soldier.) A slot is reused when a dead body (+0x384
+// non-zero) comes back alive (0): `dead` remembers the last state seen.
+static bool body_same(uint32_t body, uint8_t &dead)
+{
+    uint32_t vt = 0, life = 0;
+    if (!rd(body, &vt) || !rd(body + 0x384, &life)) return false;
+    if (vt != 0x0028C1E8) {   // the log: which other classes get hit (their blood was dropped here)
+        static uint32_t seen[8];
+        static int ns;
+        int i = 0;
+        while (i < ns && seen[i] != vt) i++;
+        if (i == ns && ns < 8) { seen[ns++] = vt; if (g_log) logf("blood: a hit body %08x of class %08x (not the soldiers' 0028c1e8): dropped", body, vt); }
+        return false;
+    }
+    if (dead && !life) return false;   // back alive: another soldier now
+    dead = life != 0;
+    return true;
+}
+static constexpr int kMasks = 96;   // (was 32: per texture now, and the multiplier's copies - soldiers took each other's)
+struct BodyMask { uint32_t body, anim, mesh, used; bool on; uint8_t dead; uint32_t dead_ms; float dead_pos[3]; };   // mesh: the draw's vertex data and texture (blood_mask_key)   // see THE MASKS
+static BodyMask g_masks[kMasks];
+static constexpr float kBodyHalfMin = 0.176f, kBodyHalfMax = 0.294f;   // (owner after -217: "40 % bigger" on the enemies; was 0.126-0.21)  // the decal's half size on the body (m; owner after -209: "40 % bigger", was 0.09-0.15)
+
+// the body's world matrix (+0x70: 3 axis rows, the origin at +0xA0 - the same space the soldier's draws take, c10-c13)
+static bool body_matrix(uint32_t body, float M[12])
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 3; c++)
+            if (!rd(body + 0x70 + r * 16 + c * 4, &M[r * 3 + c])) return false;
+    return M[9] == M[9] && fabsf(M[9]) < 1e5f && fabsf(M[0] * M[0] + M[1] * M[1] + M[2] * M[2] - 1.0f) < 0.1f;
+}
+static void to_model(const float M[12], const float X[3], bool point, float m[3])   // world -> the body's space (rigid M)
+{
+    const float v[3] = {X[0] - (point ? M[9] : 0.0f), X[1] - (point ? M[10] : 0.0f), X[2] - (point ? M[11] : 0.0f)};
+    for (int r = 0; r < 3; r++) m[r] = v[0] * M[r * 3] + v[1] * M[r * 3 + 1] + v[2] * M[r * 3 + 2];
+}
+static void body_blood_add(uint32_t body, const float P[3], const float dir[3])
+{
+    uint32_t anim = 0;
+    float M[12];
+    if (!rd(body + 0x328, &anim) || !in_ram(anim) || !body_matrix(body, M)) {
+        static int nl;   // (always: the owner's logs say why a hit never bled)
+        if (nl++ < 20) logf("blood: body hit on %08x not kept: anim %08x, its matrix %s", body, anim, body_matrix(body, M) ? "fine" : "unreadable / not rigid");
+        return;
+    }
+    {   // at most 12 per body per frame (owner after -218: "shotgun seems to have problems producing blood splatters on enemies" -
+        // the old one per body per 60 ms kept one pellet of a blast; 8 picks a frame take a blast now). Was 6: owner's -223 log
+        // (PLAYER HIT TRACE), Level_00's shotgun fires 9 pellets a round - 88 of 109 pellet hits kept and every one baked, 21
+        // over the 6; owner: "less than expected". 12 keeps a whole round (the picks beyond 8 go the next frame).
+        static uint32_t last_body, last_frame;
+        static int n;
+        if (body != last_body || g_bf_frame != last_frame) last_body = body, last_frame = g_bf_frame, n = 0;
+        if (++n > 12) {
+            if (g_pt_pel) pt_log("on %08x: hit %d on him this frame - over the 12 kept a frame, no body blood", body, n);
+            return;
+        }
+    }
+    static uint32_t seed = GetTickCount() * 2246822519u;
+    BodyBlood b = {};
+    b.body = body, b.anim = anim, b.serial = ++g_bb_serial, b.state = 1;
+    b.pl = (uint8_t)(g_pt_pel > 255 ? 255 : g_pt_pel);
+    b.born = g_bf_frame;
+    b.near_min = 1e9f;
+    b.half = kBodyHalfMin + (kBodyHalfMax - kBodyHalfMin) * frand(&seed);
+    b.tile = (uint8_t)(frand(&seed) * 4.0f) & 3;
+    to_model(M, P, true, b.pm), to_model(M, dir, false, b.dm);
+    // a queue (to pick, then to bake into the body's mask): a free entry, else the oldest
+    int slot = -1;
+    for (int k = 0; k < g_bb_n && slot < 0; k++) if (!g_bb[k].state) slot = k;
+    if (slot < 0 && g_bb_n < 64) slot = g_bb_n++;
+    if (slot < 0) {
+        slot = 0;
+        for (int k = 1; k < 64; k++) if (g_bb[k].serial < g_bb[slot].serial) slot = k;
+    }
+    if (g_bb[slot].state && g_bb[slot].pl) pt_log("#%u on %08x: pushed out of the full queue (state %u) by #%u", g_bb[slot].serial, g_bb[slot].body, g_bb[slot].state, b.serial);
+    g_bb[slot] = b;
+    if (b.pl) {
+        int waiting = 0;
+        for (int k = 0; k < g_bb_n; k++) waiting += g_bb[k].state == 1;
+        pt_log("#%u on %08x (%u pellets a round): queued to pick, %d waiting (frame %u)", b.serial, body, b.pl, waiting, g_bf_frame);
+    }
+    if (g_log && g_lines++ < 400) logf("blood: body hit %u on %08x, %.2f m wide: to pick", b.serial, body, 2 * b.half);
+}
+
+void *blood_sheet_resource() { return g_tex_ok ? g_holes_res : nullptr; }
+bool blood_body_any()
+{
+    static const bool test = getenv("BLACK_BLOOD_BODYTEST") != nullptr;
+    bool masks = false;
+    for (int k = 0; k < kMasks && !masks; k++) masks = g_masks[k].on;
+    return (g_bb_n > 0 || masks || test) && g_cfg.blood && g_tex_ok;
+}
+
+// BLACK_BLOOD_BODYTEST=1 (tests): every 1.5 s a chest hit on the nearest live soldier in front of the camera (the soldier
+// list [[0x2D1980] + 0x79BC]) - body blood where the screenshots can see it
+static void body_test_tick()
+{
+    static const char *env = getenv("BLACK_BLOOD_BODYTEST");
+    static const bool on = env != nullptr, fast = env && env[0] == '2';   // 2: 4 a second, scattered over the upper body
+    static uint32_t last;
+    const uint32_t now = GetTickCount();
+    if (!on || now - last < (fast ? 250u : 1500u)) return;
+    float eye[3];
+    uint32_t mgr = 0, arr = 0;
+    if (!xd3d::ppl_camera_eye(eye) || !rd(xbe_va(0x002D1980), &mgr) || !in_ram(mgr) || !rd(mgr + 0x79BC, &arr) || !in_ram(arr)) return;
+    last = now;
+    uint32_t best = 0;
+    float bd = 1e30f, bp[3] = {};
+    for (int i = 0; i < 16; i++) {
+        uint32_t b = 0, vt = 0, life = 1;
+        if (!rd(arr + 4 * i, &b) || !in_ram(b) || !rd(b, &vt) || vt != 0x0028C1E8 || !rd(b + 0x384, &life) || life) continue;
+        float f[3], v[3];
+        if (!rd(b + 0xA0, &f[0]) || !rd(b + 0xA4, &f[1]) || !rd(b + 0xA8, &f[2])) continue;
+        f[1] += 1.25f;
+        if (!xd3d::ppl_world_to_view(f, v) || !(v[2] > 1.0f) || fabsf(v[0]) > v[2]) continue;   // in front, near the middle
+        const float d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (d < bd && d < 30.0f * 30.0f) bd = d, best = b, memcpy(bp, f, 12);
+    }
+    if (!best) return;
+    float dir[3] = {bp[0] - eye[0], bp[1] - eye[1], bp[2] - eye[2]};
+    const float l = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    for (int k = 0; k < 3; k++) dir[k] /= l, bp[k] -= dir[k] * 0.15f;   // on its near side
+    if (fast) {
+        static uint32_t seed = 12345;
+        bp[0] += (frand(&seed) - 0.5f) * 0.4f, bp[1] += (frand(&seed) - 0.5f) * 0.5f, bp[2] += (frand(&seed) - 0.5f) * 0.4f;
+    }
+    body_blood_add(best, bp, dir);
+    if (g_log && g_lines++ < 400) logf("blood: BODYTEST chest hit on %08x at %.1f m", best, sqrtf(bd));
+}
+
+// once a frame (the first skinned draw): the bodies' origins in view space, and the hit to pick this frame
+static uint32_t g_drawn[64], g_drawn_prev[64];   // the soldiers matched to a skinned draw this frame / last frame
+static int g_ndrawn, g_ndrawn_prev;
+static int g_pick_k = -1;                 // (unused: one pick a frame before -218)
+static constexpr int kPicks = 8;          // picks a frame (owner's -217 log: 30 hits waiting, 137 missed pick frames in 5 s - one a
+                                          // frame, a missing one retried 30 frames, jammed the queue in automatic fire)
+static int g_picks[kPicks], g_npicks;     // this frame's (g_bb indices); tile i of the pick target = g_picks[i]
+struct MatchUse { uint32_t body, mesh; };
+static MatchUse g_used[128];              // this frame's draw matches (soldier, mesh): a copy on top of its original takes the next
+static int g_nused;
+struct BodyCand { uint32_t body; float eye[3]; };   // this frame's soldiers with hits or masks: the camera in each one's space
+static BodyCand g_cand[96];
+static int g_ncand;
+static void cand_add(uint32_t body, const float M[12], const float eye[3])
+{
+    for (int i = 0; i < g_ncand; i++) if (g_cand[i].body == body) return;
+    if (g_ncand >= 96) return;
+    g_cand[g_ncand].body = body;
+    to_model(M, eye, true, g_cand[g_ncand].eye);
+    g_ncand++;
+}
+static int g_pk_stats[4];                 // the log: picks made, missed, failed, hits baked
+static void body_frame(uint32_t frame)
+{
+    if (frame == g_bf_frame) return;
+    g_bf_frame = frame;
+    body_test_tick();
+    g_pick_k = -1;
+    g_npicks = 0, g_nused = 0;
+    g_ncand = 0;
+    memcpy(g_drawn_prev, g_drawn, sizeof g_drawn), g_ndrawn_prev = g_ndrawn, g_ndrawn = 0;
+    float eye[3];
+    const bool eye_ok = xd3d::ppl_camera_eye(eye);
+    for (int k = 0; k < g_bb_n; k++) {
+        BodyBlood &b = g_bb[k];
+        if (b.state == 2 && b.baked && b.baked != frame) b.state = 0;   // baked last frame: it is in the mask now
+        if (!b.state) continue;
+        uint32_t vt = 0, anim = 0;
+        float M[12];
+        if (!body_same(b.body, b.dead) || !body_matrix(b.body, M)) {
+            if (b.pl) pt_log("#%u on %08x: dropped in state %u - the body gone or not rigid (body_same / body_matrix)", b.serial, b.body, b.state);
+            b.state = 0;   // the body is gone, or its slot holds another one now
+            continue;
+        }
+        if (eye_ok) cand_add(b.body, M, eye);
+        // to pick: only a hit whose soldier was drawn (skinned) last frame - a far one (drawn without skinning, or not at
+        // all) waits, up to 30 s, and does not hold up the others
+        bool drawn = false;
+        for (int i = 0; i < g_ndrawn_prev && !drawn; i++) drawn = g_drawn_prev[i] == b.body;
+        if (b.state == 1 && !drawn && frame - b.born > 1800) {   // (30 s; was 10: owner's -219 log - squad mates shot a soldier
+            // behind the player for 10+ s, his hits dropped before the player turned to him)
+            b.state = 0, g_pk_stats[2]++;
+            if (b.pl) pt_log("#%u on %08x: dropped - its soldier not drawn skinned for 30 s", b.serial, b.body);
+            static int ndrop;   // (always: the owner's logs say why a hit never bled)
+            if (ndrop++ < 60) {
+                float cd = 0, org[3] = {}, v[3] = {};
+                uint8_t lod = 0;
+                uint32_t life = 0;
+                rd(b.body + 0xC0, &cd), rd(b.body + 0xC8, &lod), rd(b.body + 0x384, &life);
+                rd(b.body + 0xA0, &org[0]), rd(b.body + 0xA4, &org[1]), rd(b.body + 0xA8, &org[2]);
+                const bool vis = xd3d::ppl_world_to_view(org, v);
+                logf("blood: body hit %u: its soldier %08x not drawn skinned for 30 s - dropped (camera distance %.1f m, detail level %u, life %u, view %.1f %.1f %.1f%s; nearest draw eye %.2f m)",
+                     b.serial, b.body, cd, lod, life, v[0], v[1], v[2], vis ? "" : " no camera", b.near_min);
+            }
+            continue;
+        }
+        if (b.state == 1 && drawn && eye_ok) {   // the 8 least recently tried (then oldest)
+            auto before = [&](int x, int y) { return g_bb[x].tried != g_bb[y].tried ? g_bb[x].tried < g_bb[y].tried : g_bb[x].serial < g_bb[y].serial; };
+            if (g_npicks < kPicks) g_picks[g_npicks++] = k;
+            else {
+                int w = 0;
+                for (int i = 1; i < kPicks; i++) if (before(g_picks[w], g_picks[i])) w = i;
+                if (before(k, g_picks[w])) g_picks[w] = k;
+            }
+        }
+    }
+    for (int k = 0; k < kMasks; k++) {   // a mask's soldier gone (or its slot another's now): the mask is free
+        BodyMask &m = g_masks[k];
+        uint32_t vt = 0, anim = 0;
+        if (m.on && rd(m.body + 0x328, &anim) && anim != m.anim) {
+            static int nl;
+            if (g_log && nl++ < 12) logf("blood: soldier %08x's anim object %08x -> %08x (mask %d kept)", m.body, m.anim, anim, k);
+            m.anim = anim;
+        }
+        (void)vt;
+        const uint8_t was_dead = m.dead;
+        if (m.on && !body_same(m.body, m.dead)) {
+            m.on = false;
+            static int nl;
+            uint32_t vt2 = 0, life2 = 0;
+            float pos[3] = {};
+            rd(m.body, &vt2), rd(m.body + 0x384, &life2);
+            rd(m.body + 0xA0, &pos[0]), rd(m.body + 0xA4, &pos[1]), rd(m.body + 0xA8, &pos[2]);
+            const float dx = pos[0] - m.dead_pos[0], dy = pos[1] - m.dead_pos[1], dz = pos[2] - m.dead_pos[2];
+            if (nl++ < 30) logf("blood: body mask %d freed: soldier %08x %s (class %08x, life %u; was dead %.2f s, moved %.1f m since)", k, m.body,
+                                vt2 != 0x0028C1E8 ? "gone" : "back alive (another soldier)", vt2, life2, (GetTickCount() - m.dead_ms) / 1000.0f,
+                                sqrtf(dx * dx + dy * dy + dz * dz));
+        } else if (m.on && m.dead && !was_dead) {
+            m.dead_ms = GetTickCount();
+            rd(m.body + 0xA0, &m.dead_pos[0]), rd(m.body + 0xA4, &m.dead_pos[1]), rd(m.body + 0xA8, &m.dead_pos[2]);
+            uint32_t life3 = 0;
+            rd(m.body + 0x384, &life3);
+            static int nd;
+            if (g_log && nd++ < 30) logf("blood: soldier %08x (mask %d) now life %u", m.body, k, life3);
+        }
+        float M[12];
+        if (m.on && eye_ok && body_matrix(m.body, M)) cand_add(m.body, M, eye);
+    }
+    static int reports;
+    static uint32_t last;
+    if (frame - last >= 300) {
+        last = frame;
+        if (reports++ < 16) {
+            int bake = 0, wait = 0, masks = 0, dead = 0, dead_drawn = 0, alive_drawn = 0;
+            for (int k = 0; k < g_bb_n; k++) bake += g_bb[k].state == 2, wait += g_bb[k].state == 1;
+            for (int k = 0; k < kMasks; k++) {
+                const BodyMask &m = g_masks[k];
+                if (!m.on) continue;
+                masks++;
+                const bool drawn = frame - m.used < 300;
+                if (m.dead) dead++, dead_drawn += drawn;
+                else alive_drawn += drawn;
+            }
+            logf("blood: body blood: %d hits to pick, %d to bake, %d soldier masks (%d dead soldiers', %d of them drawn; %d live ones drawn); in the last 300 frames %d picked, %d pick frames missed, %d given up, %d baked",
+                 wait, bake, masks, dead, dead_drawn, alive_drawn, g_pk_stats[0], g_pk_stats[1], g_pk_stats[2], g_pk_stats[3]);
+        }
+        memset(g_pk_stats, 0, sizeof g_pk_stats);
+    }
+}
+
+// a draw's soldier, without the camera's direction (owner after the first rest pose build at LIGHTING OFF: "its seems to
+// flicker" - matching the draw's origin with the bodies' in view space took the camera, which there is caught from the
+// level's draws: soldiers drawn before them, or a turning camera a frame late, matched nothing for that frame). Each draw's
+// camera position in its own model space (eye_model: where c10, c11, c13 are all 0) against the camera's position
+// taken into each hit's body's space (+0x70): the same within 0.75 m = that body. A frame-late camera costs only its move.
+uint32_t blood_match(uint32_t frame, const float eye_model[3], uint32_t mesh)
+{
+    if (!g_cfg.blood || !g_tex_ok) return 0;
+    body_frame(frame);
+    // the nearest within 0.3 m + 2.5 cm a metre of distance (a draw's model space and the body's +0x70 differ by a small
+    // rotation at times - its error grows with the distance: owner's -218 log, a soldier 25 m off missed at 0.55 m with a flat
+    // 0.35 m; was 0.75 m before -218); of those as near as it (within 5 cm), the first not matched yet for this mesh this frame
+    // (a multiplier copy standing on its original: its draws took the first one in the list)
+    float dk[96];
+    const float tol = 0.3f + 0.025f * sqrtf(eye_model[0] * eye_model[0] + eye_model[1] * eye_model[1] + eye_model[2] * eye_model[2]);
+    float bd = tol;
+    for (int k = 0; k < g_ncand; k++) {
+        const float *e = g_cand[k].eye;
+        const float dx = e[0] - eye_model[0], dy = e[1] - eye_model[1], dz = e[2] - eye_model[2];
+        dk[k] = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dk[k] < bd) bd = dk[k];
+    }
+    uint32_t best = 0, first = 0;
+    for (int k = 0; k < g_ncand && !best; k++) {
+        if (!(dk[k] <= bd + 0.05f) || !(dk[k] < tol)) continue;
+        if (!first) first = g_cand[k].body;
+        bool used = false;
+        for (int u = 0; u < g_nused && !used; u++) used = g_used[u].body == g_cand[k].body && g_used[u].mesh == mesh;
+        if (!used) best = g_cand[k].body;
+    }
+    if (!best) best = first;
+    if (best && g_nused < 128) g_used[g_nused++] = MatchUse{best, mesh};
+    for (int k = 0; k < g_ncand; k++) {   // the log: waiting hits' closest draw
+            const float *e = g_cand[k].eye;
+            const float dx = e[0] - eye_model[0], dy = e[1] - eye_model[1], dz = e[2] - eye_model[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
+            for (int j = 0; j < g_bb_n; j++)
+                if (g_bb[j].state == 1 && g_bb[j].body == g_cand[k].body && d < g_bb[j].near_min) g_bb[j].near_min = d;
+        }
+    if (best) {   // drawn this frame (skinned): its hits can be picked next frame
+        int i = 0;
+        while (i < g_ndrawn && g_drawn[i] != best) i++;
+        if (i == g_ndrawn && g_ndrawn < 64) g_drawn[g_ndrawn++] = best;
+    }
+    if (g_log) {   // the log: a few draws' eyes against the hits' (matching)
+        static int nl;
+        if (nl < 40 && frame % 60 == 0) {
+            nl++;
+            char line[600];
+            int o = snprintf(line, sizeof line, "blood: match: draw eye %.2f %.2f %.2f -> %08x; hits' eyes:", eye_model[0], eye_model[1], eye_model[2], best);
+            for (int k = 0; k < g_ncand && o < 520; k++)
+                o += snprintf(line + o, sizeof line - o, " %08x %.2f %.2f %.2f", g_cand[k].body, g_cand[k].eye[0], g_cand[k].eye[1], g_cand[k].eye[2]);
+            logf("%s", line);
+        }
+    }
+    return best;
+}
+
+int blood_pick_tiles() { return g_npicks; }   // (last frame's, until the first skinned draw of the next)
+// this frame's picks of `body`: each one's tile (of the pick target) and the shot's line in the body's own space
+int blood_pick_begin(uint32_t frame, uint32_t body, int tiles[8], float pm[8][3], float dm[8][3])
+{
+    if (!body || !g_bb_n) return 0;
+    body_frame(frame);
+    int n = 0;
+    for (int i = 0; i < g_npicks; i++)
+        if (g_bb[g_picks[i]].body == body) {
+            tiles[n] = i;
+            memcpy(pm[n], g_bb[g_picks[i]].pm, 12), memcpy(dm[n], g_bb[g_picks[i]].dm, 12);
+            n++;
+        }
+    return n;
+}
+
+// the pick's 9 x 9 pixels (rest pose xyz, slot + 1 in w; 0 = nothing; 2 cm a pixel, the shot's line through 4,4) and each
+// slot's mesh; drawn = whether any of the soldier's draws went into it. The hit pixel nearest the line (owner's -213 log:
+// 9 of 14 real hits given up - the game's hit point is on its collision shape, and the line can pass beside the visible
+// body: the centre alone missed), within 8 cm; its right / up neighbours give the decal's frame.
+void blood_pick_result(int tile, bool drawn, const float px[9][9][4], const uint32_t *slot_mesh, int nslots)
+{
+    if (tile < 0 || tile >= g_npicks) return;
+    BodyBlood &b = g_bb[g_picks[tile]];
+    if (b.state != 1) return;
+    b.tried = g_bf_frame;
+    auto fail = [&](const char *why) {   // (the reason logged only for the last try)
+        if (++b.tries >= 30) {
+            b.state = 0, g_pk_stats[2]++;
+            if (b.pl) pt_log("#%u on %08x: dropped - no pick after 30 tries (%s)", b.serial, b.body, why);
+            static int nmiss;   // (always: the owner's logs say why a hit never bled)
+            if (nmiss++ < 60) logf("blood: body hit %u on %08x: no pick after %d frames (%s) - dropped", b.serial, b.body, b.tries, why);
+        } else g_pk_stats[1]++;
+    };
+    if (!drawn) return fail("its soldier not drawn");
+    int cx = -1, cy = -1, cd = 1 << 30;
+    for (int y = 0; y < 9; y++)
+        for (int x = 0; x < 9; x++) {
+            const int d = (x - 4) * (x - 4) + (y - 4) * (y - 4);
+            if (px[y][x][3] > 0.5f && d < cd && d <= 16) cd = d, cx = x, cy = y;
+        }
+    if (cx < 0) return fail("the shot's line passes 8 cm from all of its meshes");
+    const float *c = px[cy][cx];
+    const int slot = (int)(c[3] + 0.5f) - 1;
+    if (slot < 0 || slot >= nslots) return fail("a bad slot");
+    auto same = [&](int x, int y) { return x >= 0 && x < 9 && y >= 0 && y < 9 && (int)(px[y][x][3] + 0.5f) - 1 == slot; };
+    float T[3], B[3];
+    if (same(cx + 1, cy)) for (int q = 0; q < 3; q++) T[q] = px[cy][cx + 1][q] - c[q];
+    else if (same(cx - 1, cy)) for (int q = 0; q < 3; q++) T[q] = c[q] - px[cy][cx - 1][q];
+    else return fail("no neighbour across");
+    if (same(cx, cy - 1)) for (int q = 0; q < 3; q++) B[q] = px[cy - 1][cx][q] - c[q];
+    else if (same(cx, cy + 1)) for (int q = 0; q < 3; q++) B[q] = c[q] - px[cy + 1][cx][q];
+    else return fail("no neighbour up");
+    float tl = sqrtf(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
+    if (!(tl > 1e-4f)) return fail("a flat frame");
+    for (int q = 0; q < 3; q++) T[q] /= tl;
+    const float tb = T[0] * B[0] + T[1] * B[1] + T[2] * B[2];
+    for (int q = 0; q < 3; q++) B[q] -= T[q] * tb;
+    const float bl = sqrtf(B[0] * B[0] + B[1] * B[1] + B[2] * B[2]);
+    if (!(bl > 1e-4f)) return fail("a flat frame");
+    for (int q = 0; q < 3; q++) B[q] /= bl;
+    const float N[3] = {-(T[1] * B[2] - T[2] * B[1]), -(T[2] * B[0] - T[0] * B[2]), -(T[0] * B[1] - T[1] * B[0])};   // toward the shooter
+    const float inv = 0.5f / b.half;
+    for (int q = 0; q < 3; q++) b.rp.p[q] = c[q], b.rp.t[q] = T[q] * inv, b.rp.b[q] = B[q] * inv, b.rp.n[q] = N[q];
+    b.rp.p[3] = b.rp.t[3] = b.rp.b[3] = b.rp.n[3] = 0.0f;
+    b.mesh = slot_mesh[slot];
+    b.state = 2;
+    g_pk_stats[0]++;
+    if (b.pl) pt_log("#%u on %08x: picked on mesh %08x, %d cm off the line, after %d miss(es) (frame %u)", b.serial, b.body, b.mesh, (int)(2.0f * sqrtf((float)cd) + 0.5f), b.tries, g_bf_frame);
+    if (g_log && g_lines++ < 400)
+        logf("blood: body hit %u on %08x: picked on mesh %08x at rest point %.3f %.3f %.3f (normal %.2f %.2f %.2f), %d cm off the line, after %d miss(es)",
+             b.serial, b.body, b.mesh, c[0], c[1], c[2], N[0], N[1], N[2], (int)(2.0f * sqrtf((float)cd) + 0.5f), b.tries);
+}
+
+// THE MASKS (owner after -213: "the limits of 4 is a problem since its a game with lots of automatic guns"): each picked
+// hit is baked once into a blood mask of its soldier's mesh (d3d/draw.cpp blood_bake_draw: the mesh drawn in its texture
+// space, each texel taking the decal at its rest pose point - one texture per soldier and mesh, its left and right halves
+// for the mesh's two sides, the soldiers' textures being mirrored); the shaders then read the mask at the texel: every hit
+// stays, as many as the soldier takes. 96 masks (soldier x mesh x texture: a soldier is drawn in pieces sharing one vertex
+// buffer with their own textures - helmet, pack, uniform - each texture its own layout; owner's screenshot after -215: a squad
+// mate's helmet and pack solid red, the uniform's blood read through their layouts), the least recently drawn one reused.
+
+int blood_mask(uint32_t frame, uint32_t body, uint32_t mesh, bool create, bool *fresh)
+{
+    if (fresh) *fresh = false;
+    if (!body) return -1;
+    int free_k = -1, lru = -1;
+    for (int k = 0; k < kMasks; k++) {
+        BodyMask &m = g_masks[k];
+        if (m.on && m.body == body && m.mesh == mesh) { m.used = frame; return k; }
+        if (!m.on) { if (free_k < 0) free_k = k; }
+        else if (lru < 0 || m.used < g_masks[lru].used) lru = k;
+    }
+    if (!create) return -1;
+    const int k = free_k >= 0 ? free_k : lru;
+    uint32_t anim = 0;
+    rd(body + 0x328, &anim);
+    static int nreuse;
+    if (free_k < 0 && nreuse++ < 20) logf("blood: body mask %d reused (soldier %08x's, the least recently drawn; all %d taken)", k, g_masks[k].body, kMasks);
+    g_masks[k] = BodyMask{body, anim, mesh, frame, true, 0, 0, {}};
+    body_same(body, g_masks[k].dead);
+    if (fresh) *fresh = true;
+    return k;
+}
+
+// the picked hits of `body` on `mesh` to bake this frame (into every draw of that mesh this frame; freed the next frame)
+int blood_bake_take(uint32_t body, uint32_t mesh, BloodPoint *pts, float *U, int max)
+{
+    int n = 0;
+    for (int k = 0; k < g_bb_n && n < max; k++) {
+        BodyBlood &b = g_bb[k];
+        if (b.state != 2 || b.body != body || b.mesh != mesh || (b.baked && b.baked != g_bf_frame)) continue;
+        pts[n] = b.rp, U[n] = b.tile * 0.25f;
+        n++;
+        if (!b.baked) {
+            b.baked = g_bf_frame, g_pk_stats[3]++;
+            if (b.pl) pt_log("#%u on %08x: baked into mesh %08x's mask (frame %u)", b.serial, b.body, b.mesh, g_bf_frame);
+        }
+    }
+    return n;
+}
+
+
+// RAGDOLL SMEARS (owner 20261213: "enemy ragdoll can paint wall and floor with blood if they rub them while in ragdoll for
+// 1.5s"). A soldier who bled (bleed) and then dies: for 1.5 s, every frame (blood_frame_end, at the game's frame swap)
+// a spread of his bones - their positions from his own draws' bone palettes (blood_body_bones, d3d/draw.cpp: c60 + 3k
+// rows' translations, model space, through his +0x70 matrix) - is tested against the world: a wall or floor within 20 cm
+// of a bone gets a splatter, at most one per 120 ms per soldier and 30 cm from his last smears.
+struct Bleeder {
+    uint32_t body, died_ms, last_ms, nb_frame;
+    uint8_t dead;
+    int nsm, nb;
+    float sm[8][3];          // his smears so far (world)
+    float bones[16][3];      // this frame's bone positions (model space)
+};
+static Bleeder g_bleeders[16];
+static int g_nbleed;
+// EMPTY SLOTS READ EVERY FRAME (owner's -221 log 20261213: 20 first-chance AVs from 88.0 s, one a frame, reads of address 0
+// from blood_frame_end): a slot whose body went away was set to body 0 and stayed in the list, and blood_frame_end read
+// [0] for it every frame (caught, an exception dispatch a frame from then on); the 16th add also counted slot 15 and then
+// wrote an older finished slot, leaving slot 15 empty. An empty slot (body 0) is now skipped there and taken first here.
+static Bleeder *bleeder(uint32_t body, bool add)
+{
+    if (!body) return nullptr;
+    for (int i = 0; i < g_nbleed; i++) if (g_bleeders[i].body == body) return &g_bleeders[i];
+    if (!add) return nullptr;
+    int k = -1;
+    for (int i = 0; i < g_nbleed && k < 0; i++) if (!g_bleeders[i].body) k = i;   // a slot let go (its body gone)
+    if (k < 0 && g_nbleed < 16) k = g_nbleed++;
+    if (k < 0) {   // full: the oldest finished one
+        k = 0;
+        for (int i = 0; i < 16; i++) if (g_bleeders[i].died_ms && GetTickCount() - g_bleeders[i].died_ms > 1500) { k = i; break; }
+    }
+    g_bleeders[k] = Bleeder{};
+    g_bleeders[k].body = body;
+    return &g_bleeders[k];
+}
+bool blood_wants_bones(uint32_t body)
+{
+    const Bleeder *b = body ? bleeder(body, false) : nullptr;
+    return b && (!b->died_ms || GetTickCount() - b->died_ms < 1500);
+}
+void blood_body_bones(uint32_t frame, uint32_t body, const float (*pal)[4], int nbones)
+{
+    Bleeder *b = bleeder(body, false);
+    if (!b) return;
+    if (b->nb_frame != frame) b->nb_frame = frame, b->nb = 0;
+    for (int k = 0; k < nbones && b->nb < 16; k += 2) {   // every other bone of the draw's palette
+        const float t[3] = {pal[3 * k][3], pal[3 * k + 1][3], pal[3 * k + 2][3]};
+        if (!(fabsf(t[0]) < 3.0f && fabsf(t[1]) < 3.0f && fabsf(t[2]) < 3.0f)) continue;   // a bone within 3 m of the origin
+        if (t[0] == 0.0f && t[1] == 0.0f && t[2] == 0.0f) continue;
+        memcpy(b->bones[b->nb++], t, 12);
+    }
+}
+void blood_frame_end()
+{
+    if (!g_cfg.blood || !g_tex_ok || !g_nbleed) return;
+    uint32_t world = 0;
+    if (!rd(xbe_va(0x002D45D4), &world) || !in_ram(world)) return;
+    const uint32_t now = GetTickCount();
+    for (int i = 0; i < g_nbleed; i++) {
+        Bleeder &b = g_bleeders[i];
+        uint32_t vt = 0, life = 0;
+        if (!b.body) continue;   // an empty slot (see bleeder)
+        if (!rd(b.body, &vt) || vt != 0x0028C1E8 || !rd(b.body + 0x384, &life)) { b.body = 0; continue; }
+        if (!b.died_ms) {
+            if (life) b.died_ms = now ? now : 1;   // the death: 1.5 s of smears from here
+            continue;
+        }
+        if (now - b.died_ms > 1500 || now - b.last_ms < 120 || !b.nb) continue;
+        float M[12];
+        if (!body_matrix(b.body, M)) continue;
+        for (int j = 0; j < b.nb && now - b.last_ms >= 120; j++) {
+            float P[3];
+            for (int q = 0; q < 3; q++) P[q] = b.bones[j][0] * M[q] + b.bones[j][1] * M[3 + q] + b.bones[j][2] * M[6 + q] + M[9 + q];
+            bool near_old = false;
+            for (int s2 = 0; s2 < b.nsm && !near_old; s2++) {
+                const float dx = b.sm[s2][0] - P[0], dy = b.sm[s2][1] - P[1], dz = b.sm[s2][2] - P[2];
+                near_old = dx * dx + dy * dy + dz * dz < 0.3f * 0.3f;
+            }
+            if (near_old) continue;
+            static const float kDirs[5][3] = {{0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+            for (int d = 0; d < 5; d++) {
+                const int r = line_test(P, kDirs[d], 0.25f, world, b.body);   // (from 5 cm on: a surface within 20 cm of the bone)
+                if (r < 0) return;
+                if (!r) continue;
+                const float Nn[3] = {g_ls_out[4], g_ls_out[5], g_ls_out[6]}, S[3] = {g_ls_out[0], g_ls_out[1], g_ls_out[2]};
+                if (!(Nn[0] * kDirs[d][0] + Nn[1] * kDirs[d][1] + Nn[2] * kDirs[d][2] < -0.5f)) continue;   // facing the bone
+                const float half = random_half() * 0.8f;
+                float e[4];
+                if (!measure_cut(S, Nn, half, world, b.body, e, kDirs[d])) continue;
+                for (int k = 0; k < 3; k++) g_rec[k] = S[k], g_rec[4 + k] = Nn[k];
+                g_rec[3] = 1.0f, g_rec[7] = 0.0f;
+                ((uint32_t *)g_rec)[9] = 0, ((uint32_t *)g_rec)[10] = 0;
+                const bool ok = spawn_at_rec(half);
+                b.last_ms = now;
+                if (b.nsm < 8) memcpy(b.sm[b.nsm++], P, 12);
+                else memcpy(b.sm[now % 8], P, 12);
+                if (g_log && g_lines++ < 400)
+                    logf("blood: ragdoll smear by %08x (%.2f s after death) on a %s at %.2f %.2f %.2f: %s", b.body, (now - b.died_ms) / 1000.0f,
+                         Nn[1] > 0.6f ? "floor" : "wall", S[0], S[1], S[2], ok ? "splatter" : "spawn failed");
+                break;
+            }
+        }
+    }
+}
+
 // a bullet from `shooter` hit body `victim` at p, flying along shot_dir (null: from the shooter's eye to p): blood on
 // the wall its line meets within kReach behind the body, else on the floor below that line
 static void bleed(uint32_t victim, uint32_t shooter, const float p[3], const float *shot_dir)
 {
     uint32_t kind = 0, life = 1;
     if (!rd(victim + 0xC4, &kind) || kind != 1) return;           // pawns only: enemies, squad mates (not players, props)
-    if (!rd(victim + 0x384, &life) || life != 0) return;          // already dying / dead
+    // (owner after -216: "some enemies still doesnt get blood splatters" - a hit on a soldier already marked dying was dropped
+    // here: the game applies the damage first, so a soldier killed by his first hit - a head shot, the first round of a burst
+    // - never bled, nor did the rounds into his falling body; squad mates never die and ended up covered. They bleed now.)
+    if (!rd(victim + 0x384, &life)) return;
+    {
+        static int alive, dying, reports;
+        (life ? dying : alive)++;
+        if ((alive + dying) % 25 == 0 && reports++ < 12) logf("blood: body hits so far: %d on live soldiers, %d on soldiers already marked dying", alive, dying);
+    }
     uint32_t vteam = 0, steam = 1;
-    if (rd(victim + 0x39C, &vteam) && rd(shooter + 0x39C, &steam) && vteam == steam) return; // friendly fire: no damage either
+    if (rd(victim + 0x39C, &vteam) && rd(shooter + 0x39C, &steam) && vteam == steam) {   // friendly fire: no damage either
+        if (g_pt_pel) pt_log("on %08x: the shooter's own team - no blood", victim);
+        return;
+    }
+    if (shot_dir) body_blood_add(victim, p, shot_dir);   // blood on the body itself (BODY BLOOD)
+    bleeder(victim, true);   // he bleeds: his ragdoll smears (RAGDOLL SMEARS)
 
     float eye[3];
     for (int k = 0; k < 3; k++)
@@ -644,7 +1561,7 @@ static void test_nearest_soldier(uint32_t shooter)
 
 extern "C" void blood_on_hit() { on_hit(); }
 static void more_holes_on_load();
-extern "C" void blood_after_holes_load() { more_holes_on_load(); patch_holes_texture(); }
+extern "C" void blood_after_holes_load() { g_holes_loads++; more_holes_on_load(); patch_holes_texture(); }
 
 static uint32_t g_hit_resume, g_holes_fn;
 
@@ -850,8 +1767,26 @@ static void install_more_holes()
          kDecalRecords, kDecalMgrBytes);
 }
 
+// FULL DETAIL MODELS (owner after -214: "enemies have LOD model, a low poly enemy model replace a high poly after reaching a
+// distance, we can disable that original game feature"): FUN_001c55a0 picks a model's detail level (+0xC8; the piece masks
+// at model + 0x68 + level * 8, FUN_001ca910 / FUN_001cb380) from its camera distance (+0xC0, stored first) x the zoom
+// ([0x2D12B8] + 0x16A0) against the model's thresholds (model + 0x24 + level * 4). The low levels are other meshes - a
+// far soldier was drawn without his skinned high-detail mesh, so his hits found no surface ("not drawn skinned") and his
+// blood mask showed nowhere. The scaled distance becomes 0 (MULSS -> XORPS): no threshold is ever passed, level 0 always,
+// the distance itself kept. Every LOD model (props too). BLACK_LOD=1 (tests): the game's own levels.
+static void install_full_detail()
+{
+    if (getenv("BLACK_LOD") && atoi(getenv("BLACK_LOD"))) { logf("lod: BLACK_LOD - the game's own detail levels"); return; }
+    static const CodeEdit kMul = {0x001C5651, 4, {0xF3, 0x0F, 0x59, 0xC8}};   // mulss xmm1, xmm0 (distance x zoom)
+    if (!code_matches(kMul)) { logf("lod: the detail level code at 0x%08x does not match; the game's own levels", xbe_va(kMul.addr)); return; }
+    static const uint8_t kZero[4] = {0x0F, 0x57, 0xC9, 0x90};                   // xorps xmm1, xmm1; nop
+    memcpy((void *)(uintptr_t)xbe_va(kMul.addr), kZero, 4);
+    logf("lod: models always at full detail (the game's distance levels off)");
+}
+
 void install_blood_patch()
 {
+    install_full_detail();
     g_test = getenv("BLACK_BLOOD_TEST") ? atoi(getenv("BLACK_BLOOD_TEST")) : 0;
     g_log = getenv("BLACK_BLOOD_LOG") && atoi(getenv("BLACK_BLOOD_LOG")) != 0;
     if (const char *s = getenv("BLACK_BLOOD_RANGE")) g_range = (float)atof(s);

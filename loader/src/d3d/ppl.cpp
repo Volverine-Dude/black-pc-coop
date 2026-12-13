@@ -5255,4 +5255,19 @@ static const char *ppl_ps_epilogue_raw()
            "  }\n";
 }
 
+// body blood (blood.cpp): the camera this file keeps (capture_projection: lit draws, or ppl_capture_camera with LIGHTING off)
+bool ppl_world_to_view(const float X[3], float v[3]) { return world_to_view(X, v); }
+bool ppl_camera_eye(float eye[3])
+{
+    if (!g_vp_ok) return false;
+    memcpy(eye, g_vp_eye, 12);
+    return true;
+}
+bool ppl_inv_proj(float *inv_p00, float *inv_p11)
+{
+    if (!(g_inv_p00 > 0.0f) || !(g_inv_p11 > 0.0f)) return false;
+    *inv_p00 = g_inv_p00, *inv_p11 = g_inv_p11;
+    return true;
+}
+
 } // namespace xd3d

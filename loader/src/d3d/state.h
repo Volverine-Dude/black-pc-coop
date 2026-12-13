@@ -29,6 +29,10 @@ struct VertexShader {
     IDirect3DVertexShader9 *host_vs_ppl; // the same program with the lighting pass's view-space output (d3d/ppl.h)
     bool ppl_failed;
     IDirect3DVertexShader9 *host_vs_sm3; // that variant as vs_3_0, paired with the ps_3_0 light pass (12 lights)
+    IDirect3DVertexShader9 *host_vs_blood; // the plain one plus the view position in TEXCOORD4 (body blood with LIGHTING off)
+    bool blood_failed;
+    IDirect3DVertexShader9 *host_vs_pick; // body blood's pick: the program drawn into the pick's view, out the rest pose point
+    bool pick_failed;
     bool sm3_failed;
 };
 constexpr uint32_t VSH_MAGIC = 0x48535658;
@@ -79,6 +83,8 @@ void texture_forget(const Resource *r);
 // A bigger host copy of one game texture (blood.cpp: the bullet-hole sheet at 4x): w x h A8R8G8B8 (0xAARRGGBB), `levels`
 // mip levels made by halving; the game's own data is then never uploaded for it. nullptr removes it. Both re-create it.
 void texture_set_override(const Resource *r, uint32_t w, uint32_t h, uint32_t levels, const uint32_t *argb);
+extern bool g_blood_want;    // pshader.cpp: this draw wants body blood
+extern int g_blood_ps_mode;  // the bound pixel shader's body blood: 0 none, 1 c23, 2 c200
 uint32_t texture_level_offset(const PixelContainer *pc, uint32_t face, uint32_t level, uint32_t *pitch, uint32_t *w,
                               uint32_t *h);
 void pixel_container_dims(const PixelContainer *pc, uint32_t *w, uint32_t *h, uint32_t *d, uint32_t *levels);

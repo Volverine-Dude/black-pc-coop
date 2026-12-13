@@ -202,8 +202,9 @@ const char *hlsl_out(uint8_t a)
 
 } // namespace
 
-std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_mask, bool ppl_pos, bool sm3)
+std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_mask, bool ppl_pos, bool sm3, bool blood_pos, bool pick)
 {
+    if (ppl_pos || pick) blood_pos = false; // the lighting variant already has the view position in TEXCOORD4
     std::string s;
     s += "float4 c[192] : register(c0);\n"
          "float4 vpScale : register(c192);\n"
@@ -229,7 +230,12 @@ std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_
     // FOG - the fog factor goes in TEXCOORD7.x (the pixel shader takes the up vector and the world light from constants)
     if (!sm3) s += "  float fog : FOG; float pts : PSIZE;\n";
     if (ppl_pos) s += "  float4 t4 : TEXCOORD4; float4 t5 : TEXCOORD5; float4 t6 : TEXCOORD6; float4 t7 : TEXCOORD7;\n"; // view position; light -> pixel, world (d3d/ppl.h)
+    if (blood_pos) s += "  float4 t4 : TEXCOORD4;\n"; // body blood: the view position, w = the rest pose x (the body's side: its mask's half)
     s += "};\n";
+    if (pick) // body blood's pick (draw.cpp blood_pick_draw): 1/P00, 1/P11; the pick's view: origin (w = the mesh's slot + 1), right / up / along
+        s += "float4 pplProj : register(c201); float4 pickO : register(c228); float4 pickR : register(c229); float4 pickU : register(c230); float4 pickF : register(c231);\n";
+    if (blood_pos) // 1/P00, 1/P11 (draw.cpp uploads it)
+        s += "float4 pplProj : register(c201);\n";
     if (ppl_pos) s += "float4 pplProj : register(c201); float4 pplIV[3] : register(c202); float4 pplSL : register(c205); float4 pplMap : register(c206); float4 pplSun : register(c207);\n"; // d3d/ppl.h ppl_upload_vs
     s += ""
          "VSOut main(VSIn I) {\n";
@@ -351,7 +357,15 @@ std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_
              "  o.t6 = float4((o.t5.x + pplSL.x - pplMap.x) * pplMap.z, (o.t5.z + pplSL.z - pplMap.y) * pplMap.z, (o.t5.y + pplSL.y - pplMap.w + 64) / 128, 0);\n"
              "  o.t7 = float4(pplIV[1].xyz, 0);\n"
              "  o.t4.w = pplSun.x; o.t5.w = pplSun.y; o.t6.w = pplSun.z; o.t7.w = pplSun.w;\n"; // the world light (ppl.cpp v12g)
-    if (ppl_pos && sm3) s += "  o.t7 = 0;\n";
+    if (pick) // the view position into the pick's 9 x 9 orthographic view (2 cm a pixel: 18 cm = 2 in clip space; the line
+              // through pixel 4,4's centre - D3D9 puts pixel centres on whole coordinates: -1/9, +1/9), depth 0-2 m along it;
+              // out: the rest pose point
+        s += "  { float3 vp = float3((oPos.xy - vpOffset.xy) / vpScale.xy * w * pplProj.xy, w); float3 e = vp - pickO.xyz;\n"
+             "    o.pos = float4(dot(e, pickR.xyz) / 0.09 - 1.0 / 9, dot(e, pickU.xyz) / 0.09 + 1.0 / 9, dot(e, pickF.xyz) * 0.5, 1);\n"
+             "    o.t0 = float4(v0.xyz, pickO.w); }\n";
+    if (blood_pos) // the view position (w: the rest pose x - which half of the soldier's blood mask, nv2a_psh.cpp)
+        s += "  o.t4 = float4((oPos.xy - vpOffset.xy) / vpScale.xy * w * pplProj.xy, w, v0.x);\n";
+    if (ppl_pos && sm3) s += "  o.t7 = float4(0, v0.xyz);\n"; // x: the fog; yzw: the rest pose position (body blood, nv2a_psh.cpp; the ps_3_0 pass takes the up vector from constants)
     // The NV2A fog unit turns the oFog coordinate into a factor with the table mode; D3D9 ignores oFog
     // under table fog, so compute the factor here (the device runs vertex fog on this path).
     if (writes_fog) {

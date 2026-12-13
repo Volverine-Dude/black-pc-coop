@@ -1,6 +1,7 @@
 // HLE replacements for the Xbox D3D8 device API the game calls. Each function keeps the Xbox-side data
 // the game reads directly (device object fields, render/texture state arrays) up to date and drives the
 // host Direct3D 9 device.
+#include "blood.h"
 #include "d3d/device.h"
 
 #include "d3d/dispatch.h"
@@ -2026,6 +2027,7 @@ uint32_t __stdcall D3DDevice_Swap(uint32_t Flags)
     present_backbuffer();
     D3DDevice_Swap_after_compose();
     capture_frame();
+    blood_frame_end();   // between frames: the ragdolls' blood smears (blood.cpp)
     uint32_t frames = ++g_frame_count;
     memdump_frame(frames);
     {   // test: BLACK_DEBUG_FRAME_KEY=1 - F10 (window in front) describes every draw of the next frame, as --debug-frame

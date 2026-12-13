@@ -161,10 +161,35 @@ std::string final_input(uint32_t b, bool rgb)
 
 } // namespace
 
-std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bool sm3)
+// BODY BLOOD (blood.cpp, owner 20261212 "add splatters on enemies textures too"): the soldier's blood MASK on sampler 3 (one
+// per soldier and mesh, d3d/draw.cpp blood_bake_draw), read at the pixel's texture coordinate (TEXCOORD0) in the half for
+// its side of the body (the rest pose x: < 0 = the right half; the soldiers' textures are mirrored left / right); the pixel
+// takes blood red at its own brightness (bloodC: colour, w its gain - the light and the fog stay the surface's).
+// The rest pose x: TEXCOORD4.w from the plain blood vertex shader (mode 1), TEXCOORD7.y in the ps_3_0 light pass (mode 2).
+static std::string blood_decls(int mode)
+{
+    char b[200];
+    snprintf(b, sizeof b, "float4 bloodC : register(c%d);\nsampler2D bloodS : register(s3);\n", mode == 2 ? kBloodC3 : kBloodC2);
+    return b;
+}
+static std::string blood_code(int mode)
+{
+    // (few literals: under Wine they take the registers after the last declared one, and shader model 2 stops at c31)
+    return std::string("  { // body blood (blood.cpp): the soldier's mask\n") +
+           (mode == 2 ? "    float rx = I.tc7.y;\n" : "    float rx = I.tc4.w;\n") +
+           "    float2 mu = frac(I.tc0.xy);\n"   // (the texture coordinates wrap: the mask holds the mesh's fraction, draw.cpp blood_bake_draw)
+           "    float bm = tex2D(bloodS, float2(mu.x * 0.5 + (rx < 0 ? 0.5 : 0), mu.y)).a;\n"
+           "    float bl = (res.r + res.g + res.b) * 0.333;\n"
+           "    res.rgb = lerp(res.rgb, bloodC.rgb * (bl * bloodC.w + 0.03), bm);\n"
+           "  }\n";
+}
+
+std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bool sm3, int blood)
 {
     std::string s;
     char b[512];
+    if (ppl && !sm3) blood = 0;   // the shader model 2 light pass has no room (c23+ are its lights)
+    if (blood) blood = ppl && sm3 ? 2 : 1;
     const bool extra = ppl && !sm3 && !ppl_ps_bump(d.PSTextureModes); // lighting: 2 more lights in the bump matrices' place
     const int pmode = !ppl ? 0 : sm3 ? (ppl_ultra_shader() ? 3 : 2) : extra ? 1 : 0; // ppl_ps_decls / _epilogue: 0 base, 1 +2 lights, 2 ps_3_0 (+9, fog), 3 ps_3_0 ULTRA
     const std::string epilogue = !ppl ? std::string() : !sm3 && ppl_level() == 1 ? ppl_low_epilogue(g_ppl_low_n, extra) : std::string(ppl_ps_epilogue(pmode));
@@ -177,7 +202,8 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
          "struct PSIn { float4 v0 : COLOR0; float4 v1 : COLOR1; float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1;\n"
          "              float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3;";
     if (ppl) s += std::string(" float4 tc4 : TEXCOORD4; float4 tc5 : TEXCOORD5; float4 tc6 : TEXCOORD6; float4 tc7 : TEXCOORD7;") + (pmode == 3 ? " float2 vpos : VPOS;" : "") + " };\n" + ppl_ps_decls(pmode);
-    else s += " };\n";
+    else s += blood ? " float4 tc4 : TEXCOORD4; };\n" : " };\n";
+    if (blood) s += blood_decls(blood);
     s += "float4 main(PSIn I) : COLOR0 {\n"
          "  float4 v0 = I.v0, v1 = I.v1;\n"
          "  float4 tc[4] = { I.tc0, I.tc1, I.tc2, I.tc3 };\n"
@@ -327,11 +353,11 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
         s += "    float3 A = " + final_input(abcd >> 24, true) + ", B = " + final_input((abcd >> 16) & 0xFF, true) + ", C = " +
              final_input((abcd >> 8) & 0xFF, true) + ", D = " + final_input(abcd & 0xFF, true) + ";\n";
         s += "    float G = " + final_input((efg >> 8) & 0xFF, false) + ";\n";
-        if (ppl) s += std::string("    float4 res = saturate(float4(A * B + (1 - A) * C + D, G));\n") + epilogue + "    return res;\n  }\n";
+        if (ppl || blood) s += std::string("    float4 res = saturate(float4(A * B + (1 - A) * C + D, G));\n") + epilogue + (blood ? blood_code(blood) : std::string()) + "    return res;\n  }\n";
         else s += "    return saturate(float4(A * B + (1 - A) * C + D, G));\n  }\n";
         s.insert(body_at, combiner_consts(s.substr(body_at), 16, 17));
     } else {
-        if (ppl) s += std::string("  float4 res = saturate(r0);\n") + epilogue + "  return res;\n";
+        if (ppl || blood) s += std::string("  float4 res = saturate(r0);\n") + epilogue + (blood ? blood_code(blood) : std::string()) + "  return res;\n";
         else s += "  return saturate(r0);\n";
     }
     s += "}\n";

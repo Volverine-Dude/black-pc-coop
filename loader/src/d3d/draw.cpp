@@ -6,6 +6,8 @@
 #include "d3d/device.h"
 #include "d3d/dispatch.h"
 #include "d3d/host.h"
+#include "d3d/shader_cache.h"
+#include "d3d/nv2a_psh.h"
 #include "d3d/pshader.h"
 #include "d3d/ppl.h"
 #include "d3d/pushbuf.h"
@@ -14,6 +16,7 @@
 #include "fov.h"
 #include "perf.h"
 #include "coop/coop.h"
+#include "blood.h"
 #include <cmath>
 #include <cstdio>
 
@@ -1175,6 +1178,400 @@ static bool skip_by_caller()
     return false;
 }
 
+// BODY BLOOD (blood.cpp; owner 20261212 "add splatters on enemies textures too", "option A"): the hits on bodies are painted
+// by the characters' own pixel shaders (d3d/nv2a_psh.cpp blood_code), any LIGHTING level but LOW's shader model 2 light
+// pass (no free constants). A blood draw: skinned (vertex registers 1 or 4: blend weights / indices), a pixel shader, texture
+// stage 3 unused (the splatter sheet goes on sampler 3), and blood.cpp has hits in view. The pixel shader reads the view
+// position in TEXCOORD4 (the ps_3_0 light pass: it projects the decals itself) or the decals' coordinates (TEXCOORD5-7) from
+// vs_host_shader_blood (plain pixel shaders, any LIGHTING level).
+static bool blood_skinned(const VertexShader *vs)
+{
+    for (uint32_t i = 0; i < vs->num_elements; i++)
+        if (vs->elements[i].reg == 1 || vs->elements[i].reg == 4) return true;
+    return false;
+}
+void draw_indexed_up(uint32_t xprim, uint32_t nidx, const uint16_t *idx, const void *verts, uint32_t stride);
+static bool g_log_blood() { static const bool on = getenv("BLACK_BLOOD_LOG") != nullptr; return on; }
+static int g_blood_mask = -1;                  // this draw's soldier blood mask (blood.cpp blood_mask), -1 none
+static IDirect3DTexture9 *g_mask_tex[96];      // the masks: 512 x 256, the mesh's texture space twice (x >= 0 | x < 0 side)
+// BODY BLOOD's draw side (blood.cpp "BLOOD ON BODIES"). A soldier's skinned draw takes its model -> screen transform in
+// c10-c13 (its bones, relative to it, from c60 on) = the body's +0x70 matrix x the camera. All from the draw's own rows,
+// no captured camera (LIGHTING off catches that from the level's draws - a frame late or not yet: "its seems to flicker"):
+// 1 / P00 and 1 / P11 = |c13| / |c10|, |c13| / |c11| (the rows of a rigid model); the camera's position in model space =
+// where c10, c11 and c13 are all 0.
+static const float (*blood_c())[4] { return g_st.vs_constants; }
+static bool blood_draw_proj(float *ix, float *iy)
+{
+    const float(*C)[4] = blood_c();
+    auto len = [](const float *v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+    const float l0 = len(C[10]), l1 = len(C[11]), l3 = len(C[13]);
+    if (!(l0 > 1e-6f && l1 > 1e-6f && l3 > 1e-6f)) return false;
+    *ix = l3 / l0, *iy = l3 / l1;
+    return true;
+}
+static bool blood_draw_eye(float e[3])
+{
+    if (!g_st.vs_constants) return false;
+    const float(*C)[4] = blood_c();
+    const float *a = C[10], *b = C[11], *c = C[13];
+    const float det = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    if (!(fabsf(det) > 1e-9f)) return false;
+    const float r[3] = {-a[3], -b[3], -c[3]};
+    e[0] = (r[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (r[1] * c[2] - b[2] * r[2]) + a[2] * (r[1] * c[1] - b[1] * r[2])) / det;
+    e[1] = (a[0] * (r[1] * c[2] - b[2] * r[2]) - r[0] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * r[2] - r[1] * c[0])) / det;
+    e[2] = (a[0] * (b[1] * r[2] - r[1] * c[1]) - a[1] * (b[0] * r[2] - r[1] * c[0]) + r[0] * (b[0] * c[1] - b[1] * c[0])) / det;
+    return e[0] == e[0] && e[1] == e[1] && e[2] == e[2] && fabsf(e[0]) < 1e5f;
+}
+// a model space point (or direction) -> this draw's view space (the blood / pick shaders' TEXCOORD4 space)
+static void blood_model_to_view(const float m[3], bool point, float ix, float iy, float v[3])
+{
+    const float(*C)[4] = blood_c();
+    auto row = [&](const float *r) { return m[0] * r[0] + m[1] * r[1] + m[2] * r[2] + (point ? r[3] : 0.0f); };
+    v[0] = row(C[10]) * ix, v[1] = row(C[11]) * iy, v[2] = row(C[13]);
+}
+// The PICK: after a hit, the soldier's skinned draws are drawn again (blood_pick_draw, after each) into a 9 x 9 float target
+// looking down the shot's line; the next frame reads it back (blood_pick_frame) for blood.cpp.
+struct BloodPick { float o[3], r[3], u[3], f[3], ix, iy; int tile; };   // a pick's view this draw: from o along f (r right, u up), its tile
+static BloodPick g_pick[8];
+static int g_npick;
+static bool g_pick_this;                       // this draw goes into the pick too
+static IDirect3DSurface9 *g_pk_rt, *g_pk_ds, *g_pk_sys;
+static IDirect3DPixelShader9 *g_pk_ps;
+static bool g_pk_failed;
+static uint32_t g_pk_frame = 0xFFFFFFFFu;      // the frame the pick target holds
+static int g_pk_draws[8];                      // its draws, per tile
+static uint32_t g_pk_mesh[16];                 // its slots: each mesh's vertex data
+static int g_pk_nmesh;
+static bool blood_pick_resources(IDirect3DDevice9 *d)
+{
+    if (g_pk_ps || g_pk_failed) return !g_pk_failed;
+    static const char *kPickPS = "float4 main(float4 t : TEXCOORD0) : COLOR0 { return t; }\n";
+    std::vector<uint8_t> code;
+    std::string errors;
+    if (FAILED(d->CreateRenderTarget(72, 9, D3DFMT_A32B32G32R32F, D3DMULTISAMPLE_NONE, 0, FALSE, &g_pk_rt, nullptr)) ||   // 8 tiles of 9 x 9
+        FAILED(d->CreateDepthStencilSurface(72, 9, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &g_pk_ds, nullptr)) ||
+        FAILED(d->CreateOffscreenPlainSurface(72, 9, D3DFMT_A32B32G32R32F, D3DPOOL_SYSTEMMEM, &g_pk_sys, nullptr)) ||
+        !compile_cached(kPickPS, "blood_pick_ps", {"ps_2_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_pk_ps))) {
+        g_pk_failed = true;
+        logf("[blood] body blood pick unavailable (render target / shader failed): %s", errors.c_str());
+        return false;
+    }
+    return true;
+}
+// the pick's view for this draw: the shot's line (model space) through the draw's own transform; from 1 m before the hit
+static bool blood_pick_view(BloodPick &k, const float pm[3], const float dm[3])
+{
+    if (!blood_draw_proj(&k.ix, &k.iy)) return false;
+    float pv[3], F[3];
+    blood_model_to_view(pm, true, k.ix, k.iy, pv);
+    blood_model_to_view(dm, false, k.ix, k.iy, F);
+    const float fl = sqrtf(F[0] * F[0] + F[1] * F[1] + F[2] * F[2]);
+    if (!(fl > 1e-4f) || !(pv[2] > 0.3f)) return false;
+    for (int q = 0; q < 3; q++) F[q] /= fl;
+    float R[3] = {F[2], 0.0f, -F[0]};   // (0 1 0) x F: right on the target, up stays up
+    float rl = sqrtf(R[0] * R[0] + R[2] * R[2]);
+    if (!(rl > 1e-3f)) R[0] = 1.0f, R[2] = 0.0f, rl = 1.0f;
+    R[0] /= rl, R[2] /= rl;
+    const float U[3] = {F[1] * R[2] - F[2] * R[1], F[2] * R[0] - F[0] * R[2], F[0] * R[1] - F[1] * R[0]};
+    for (int q = 0; q < 3; q++) k.o[q] = pv[q] - F[q] * 1.0f, k.r[q] = R[q], k.u[q] = U[q], k.f[q] = F[q];
+    return true;
+}
+// at a new frame: last frame's pick read back for blood.cpp
+static void blood_pick_frame(IDirect3DDevice9 *d, uint32_t f)
+{
+    static uint32_t seen = 0xFFFFFFFFu;
+    if (f == seen) return;
+    const bool had = seen != 0xFFFFFFFFu;
+    seen = f;
+    if (!had) return;
+    const int nt = blood_pick_tiles();
+    static float px[9][72][4];
+    bool read = false;
+    int any = 0;
+    for (int t = 0; t < 8; t++) any += g_pk_draws[t];
+    if (any && g_pk_rt) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(d->GetRenderTargetData(g_pk_rt, g_pk_sys)) && SUCCEEDED(g_pk_sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+            for (int y = 0; y < 9; y++) memcpy(px[y], (const uint8_t *)lr.pBits + y * lr.Pitch, sizeof px[y]);
+            g_pk_sys->UnlockRect();
+            read = true;
+        }
+    }
+    for (int t = 0; t < nt && t < 8; t++) {
+        float tile[9][9][4];
+        for (int y = 0; y < 9; y++) memcpy(tile[y], px[y][t * 9], sizeof tile[y]);
+        blood_pick_result(t, read && g_pk_draws[t] > 0, tile, g_pk_mesh, g_pk_nmesh);
+    }
+    memset(g_pk_draws, 0, sizeof g_pk_draws), g_pk_nmesh = 0;
+}
+// this draw again into the pick target (the soldier's: blood_pick_begin matched it): the device's state kept and put back
+static void blood_pick_draw(VertexShader *vs, uint32_t prim, uint32_t nidx, const uint16_t *idx, const void *verts, uint32_t stride)
+{
+    IDirect3DDevice9 *d = host3d::dev();
+    IDirect3DVertexShader9 *pvs = vs_host_shader_pick(vs);
+    if (!pvs || !g_pk_rt) return;
+    const uint32_t mesh = (uint32_t)(uintptr_t)stream_data(0);
+    int slot = 0;
+    while (slot < g_pk_nmesh && g_pk_mesh[slot] != mesh) slot++;
+    if (slot == g_pk_nmesh) {
+        if (g_pk_nmesh >= 16) return;
+        g_pk_mesh[g_pk_nmesh++] = mesh;
+    }
+    IDirect3DSurface9 *rt0 = nullptr, *rt1 = nullptr, *ds = nullptr;
+    IDirect3DVertexShader9 *ovs = nullptr;
+    IDirect3DPixelShader9 *ops = nullptr;
+    D3DVIEWPORT9 vp;
+    d->GetRenderTarget(0, &rt0);
+    if (FAILED(d->GetRenderTarget(1, &rt1))) rt1 = nullptr;
+    d->GetDepthStencilSurface(&ds);
+    d->GetViewport(&vp);
+    d->GetVertexShader(&ovs);
+    d->GetPixelShader(&ops);
+    static const D3DRENDERSTATETYPE kRS[] = {D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_CULLMODE, D3DRS_ALPHABLENDENABLE,
+                                             D3DRS_ALPHATESTENABLE, D3DRS_COLORWRITEENABLE, D3DRS_STENCILENABLE, D3DRS_FOGENABLE,
+                                             D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_FILLMODE};
+    static const DWORD kSet[] = {D3DZB_TRUE, TRUE, D3DCMP_LESSEQUAL, D3DCULL_NONE, FALSE, FALSE, 0xF, FALSE, FALSE, FALSE, FALSE, 0, D3DFILL_SOLID};
+    DWORD keep[sizeof kRS / sizeof kRS[0]];
+    for (size_t k = 0; k < sizeof kRS / sizeof kRS[0]; k++) d->GetRenderState(kRS[k], &keep[k]);
+    float c201[4], cpk[4][4];
+    d->GetVertexShaderConstantF(201, c201, 1);
+    d->GetVertexShaderConstantF(228, &cpk[0][0], 4);
+
+    d->SetRenderTarget(0, g_pk_rt);
+    if (rt1) d->SetRenderTarget(1, nullptr);
+    d->SetDepthStencilSurface(g_pk_ds);
+    const D3DVIEWPORT9 all = {0, 0, 72, 9, 0.0f, 1.0f};
+    d->SetViewport(&all);
+    const uint32_t f = g_frame_count.load();
+    if (g_pk_frame != f) g_pk_frame = f, d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    for (size_t k = 0; k < sizeof kRS / sizeof kRS[0]; k++) d->SetRenderState(kRS[k], kSet[k]);
+    d->SetVertexShader(pvs);
+    d->SetPixelShader(g_pk_ps);
+    for (int i = 0; i < g_npick; i++) {   // each pick in its own 9 x 9 tile
+        const BloodPick &k = g_pick[i];
+        const D3DVIEWPORT9 tv = {(DWORD)(k.tile * 9), 0, 9, 9, 0.0f, 1.0f};
+        d->SetViewport(&tv);
+        const float pr[4] = {k.ix, k.iy, 0, 0};   // the pick shader's view position: this draw's own 1 / P00, 1 / P11
+        d->SetVertexShaderConstantF(201, pr, 1);
+        const float pc[4][4] = {{k.o[0], k.o[1], k.o[2], (float)(slot + 1)}, {k.r[0], k.r[1], k.r[2], 0}, {k.u[0], k.u[1], k.u[2], 0}, {k.f[0], k.f[1], k.f[2], 0}};
+        d->SetVertexShaderConstantF(228, &pc[0][0], 4);
+        draw_indexed_up(prim, nidx, idx, verts, stride);
+        g_pk_draws[k.tile]++;
+    }
+
+    d->SetVertexShaderConstantF(228, &cpk[0][0], 4);
+    d->SetVertexShaderConstantF(201, c201, 1);
+    d->SetVertexShader(ovs);
+    d->SetPixelShader(ops);
+    for (size_t k = 0; k < sizeof kRS / sizeof kRS[0]; k++) d->SetRenderState(kRS[k], keep[k]);
+    d->SetRenderTarget(0, rt0);
+    if (rt1) d->SetRenderTarget(1, rt1);
+    d->SetDepthStencilSurface(ds);
+    d->SetViewport(&vp);
+    if (rt0) rt0->Release();
+    if (rt1) rt1->Release();
+    if (ds) ds->Release();
+    if (ovs) ovs->Release();
+    if (ops) ops->Release();
+}
+
+// THE BAKE (blood.cpp "THE MASKS"): a picked hit painted once into its soldier's mask - the mesh drawn in its texture space
+// (TEXCOORD0 = register 9 -> the mask texel; the left half for rest pose x >= 0, the right half for x < 0: the textures are
+// mirrored), each texel taking the decal at its rest pose point (register 0): the tile's alpha within 0.1 m of the hit's
+// surface, faded where the surface turns from it; MAX blending keeps every hit.
+static bool g_bake_this;                        // this draw bakes hits after it is drawn
+static int g_bake_n, g_bake_slot;
+static bool g_bake_fresh;
+static BloodPoint g_bake_pts[16];
+static float g_bake_U[16];
+static IDirect3DVertexShader9 *g_bk_vs;
+static IDirect3DPixelShader9 *g_bk_ps;
+static bool g_bk_failed;
+static bool blood_bake_resources(IDirect3DDevice9 *d, int slot)
+{
+    if (!g_bk_vs && !g_bk_failed) {
+        static const char *kVS =
+            "float4 bakeSide : register(c0); float4 texScale0 : register(c194);\n"   // (c194: this draw's 1/size for a linear texture - the NV2A's texel coordinates)
+            "struct VI { float4 v0 : TEXCOORD0; float4 v9 : TEXCOORD9; };\n"
+            "struct VO { float4 pos : POSITION; float4 rp : TEXCOORD0; };\n"
+            "VO main(VI i) { VO o; float2 uv = i.v9.xy * texScale0.xy - bakeSide.zw;\n"   // as the pixel shader's TEXCOORD0, less the mesh's whole-unit offset
+            "  o.pos = float4((uv.x * 0.5 + bakeSide.x * 0.5) * 2 - 1 - 1.0 / 512, 1 - uv.y * 2 + 1.0 / 256, 0, 1);\n"
+            "  o.rp = float4(i.v0.xyz, 0); return o; }\n";
+        static const char *kPS =
+            "float4 bP : register(c0); float4 bT : register(c1); float4 bB : register(c2); float4 bN : register(c3); float4 bU : register(c4);\n"
+            "sampler2D sheet : register(s0);\n"
+            "float4 main(float4 rp : TEXCOORD0) : COLOR0 {\n"
+            "  clip(bU.y > 0.5 ? -rp.x - 1e-5 : rp.x);\n"
+            "  float3 e = rp.xyz - bP.xyz; float2 q = float2(dot(e, bT.xyz), dot(e, bB.xyz)) + 0.5; float d = dot(e, bN.xyz);\n"
+            "  float3 fn = normalize(cross(ddx(rp.xyz), ddy(rp.xyz))); float c = dot(fn, bN.xyz);\n"
+            "  float inside = (q.x >= 0 && q.x <= 1 && q.y >= 0 && q.y <= 1) ? 1 : 0;\n"
+            "  float a = tex2D(sheet, float2(bU.x + saturate(q.x) * 0.25, 1 - saturate(q.y) * 0.125)).a;\n"
+            "  a *= inside * saturate((d + 0.1) * 15) * saturate((0.1 - d) * 15) * saturate((c * c - 0.2) * 2.5);\n"
+            "  a = max(a, bU.z);\n"   // (BLACK_BLOOD_MASKDUMP=2: every texel the mesh covers)
+            "  return float4(a, a, a, a); }\n";
+        std::vector<uint8_t> vc, pc;
+        std::string errors;
+        if (!compile_cached(kVS, "blood_bake_vs", {"vs_3_0"}, vc, errors) || FAILED(d->CreateVertexShader((const DWORD *)vc.data(), &g_bk_vs)) ||
+            !compile_cached(kPS, "blood_bake_ps", {"ps_3_0"}, pc, errors) || FAILED(d->CreatePixelShader((const DWORD *)pc.data(), &g_bk_ps))) {
+            g_bk_failed = true;
+            logf("[blood] body blood bake unavailable (shader failed): %s", errors.c_str());
+        }
+    }
+    if (g_bk_failed || slot < 0 || slot >= 96) return false;
+    if (!g_mask_tex[slot] && FAILED(d->CreateTexture(512, 256, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_mask_tex[slot], nullptr))) {
+        g_mask_tex[slot] = nullptr;
+        static int nl;
+        if (nl++ < 3) logf("[blood] body blood mask %d: no render target", slot);
+        return false;
+    }
+    return true;
+}
+static void blood_bake_draw(uint32_t prim, uint32_t nidx, const uint16_t *idx, const void *verts, uint32_t stride)
+{
+    IDirect3DDevice9 *d = host3d::dev();
+    IDirect3DSurface9 *mask = nullptr;
+    if (!g_mask_tex[g_bake_slot] || FAILED(g_mask_tex[g_bake_slot]->GetSurfaceLevel(0, &mask))) return;
+    IDirect3DSurface9 *rt0 = nullptr, *rt1 = nullptr, *ds = nullptr;
+    IDirect3DVertexShader9 *ovs = nullptr;
+    IDirect3DPixelShader9 *ops = nullptr;
+    IDirect3DBaseTexture9 *otex = nullptr;
+    D3DVIEWPORT9 vp;
+    d->GetRenderTarget(0, &rt0);
+    if (FAILED(d->GetRenderTarget(1, &rt1))) rt1 = nullptr;
+    d->GetDepthStencilSurface(&ds);
+    d->GetViewport(&vp);
+    d->GetVertexShader(&ovs);
+    d->GetPixelShader(&ops);
+    d->GetTexture(0, &otex);
+    IDirect3DBaseTexture9 *otex3 = nullptr;   // (the mask may be bound there for this draw's shading: not while it is drawn into)
+    d->GetTexture(3, &otex3);
+    d->SetTexture(3, nullptr);
+    static const D3DRENDERSTATETYPE kRS[] = {D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_CULLMODE, D3DRS_ALPHABLENDENABLE, D3DRS_BLENDOP, D3DRS_SRCBLEND,
+                                             D3DRS_DESTBLEND, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_COLORWRITEENABLE,
+                                             D3DRS_STENCILENABLE, D3DRS_FOGENABLE, D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_CLIPPLANEENABLE,
+                                             D3DRS_FILLMODE};
+    static const DWORD kSet[] = {D3DZB_FALSE, FALSE, D3DCULL_NONE, TRUE, D3DBLENDOP_MAX, D3DBLEND_ONE, D3DBLEND_ONE, FALSE, FALSE, 0xF,
+                                 FALSE, FALSE, FALSE, FALSE, 0, D3DFILL_SOLID};
+    static const D3DSAMPLERSTATETYPE kSS[] = {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
+                                              D3DSAMP_MAXMIPLEVEL, D3DSAMP_SRGBTEXTURE};
+    static const DWORD kSSet[] = {D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_LINEAR, 0, FALSE};
+    const size_t nrs = sizeof kRS / sizeof kRS[0], nss = sizeof kSS / sizeof kSS[0];
+    DWORD keep[sizeof kRS / sizeof kRS[0]], skeep[sizeof kSS / sizeof kSS[0]];
+    for (size_t k = 0; k < nrs; k++) d->GetRenderState(kRS[k], &keep[k]);
+    for (size_t k = 0; k < nss; k++) d->GetSamplerState(0, kSS[k], &skeep[k]);
+    float vc0[4], pc0[5][4];
+    d->GetVertexShaderConstantF(0, vc0, 1);
+    d->GetPixelShaderConstantF(0, &pc0[0][0], 5);
+
+    d->SetRenderTarget(0, mask);
+    if (rt1) d->SetRenderTarget(1, nullptr);
+    d->SetDepthStencilSurface(nullptr);
+    const D3DVIEWPORT9 mv = {0, 0, 512, 256, 0.0f, 1.0f};
+    d->SetViewport(&mv);
+    static const bool probe = getenv("BLACK_BLOOD_MASKDUMP") && getenv("BLACK_BLOOD_MASKDUMP")[0] == '2';
+    if (g_bake_fresh) {
+        const HRESULT hr = d->Clear(0, nullptr, D3DCLEAR_TARGET, probe ? 0x40404040 : 0, 1.0f, 0);   // (MASKDUMP=2: grey, to see the dump works)
+        static int nl;
+        if (probe && nl++ < 4) logf("[blood] mask %d clear: %08lx", g_bake_slot, (unsigned long)hr);
+    }
+    for (size_t k = 0; k < nrs; k++) d->SetRenderState(kRS[k], kSet[k]);
+    IDirect3DBaseTexture9 *sheet = nullptr;
+    if (Resource *r = (Resource *)blood_sheet_resource()) sheet = host_texture(r, nullptr);
+    d->SetTexture(0, sheet);
+    for (size_t k = 0; k < nss; k++) d->SetSamplerState(0, kSS[k], kSSet[k]);
+    d->SetVertexShader(g_bk_vs);
+    d->SetPixelShader(g_bk_ps);
+    static const float cover = getenv("BLACK_BLOOD_MASKDUMP") && getenv("BLACK_BLOOD_MASKDUMP")[0] == '2' ? 1.0f : 0.0f;
+    // the mesh's texture coordinates wrap (the soldiers' run from -1 to 0 in v): the whole units below its smallest ones come
+    // off, so it lands in the mask's 0-1 (the shaders read the fraction - the same place)
+    float uv_off[2] = {0, 0};
+    {
+        const VertexShader *vs = g_st.vertex_shader ? vs_from_handle(g_st.vertex_shader) : nullptr;
+        int e9 = -1;
+        for (uint32_t e = 0; vs && e < vs->num_elements; e++) if (vs->elements[e].reg == 9 && e9 < 0) e9 = (int)e;
+        float ts[4] = {1, 1, 1, 1}, lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        d->GetVertexShaderConstantF(194, ts, 1);
+        for (uint32_t i = 0; e9 >= 0 && i < nidx; i++) {
+            const float *v = (const float *)verts + (size_t)idx[i] * (stride / 4) + e9 * 4;
+            for (int q = 0; q < 2; q++) lo[q] = fminf(lo[q], v[q] * ts[q]), hi[q] = fmaxf(hi[q], v[q] * ts[q]);
+        }
+        if (lo[0] <= hi[0]) uv_off[0] = floorf(lo[0]), uv_off[1] = floorf(lo[1]);
+        static int nl;
+        if (nl++ < 6) logf("[blood] bake: mesh texture coordinates %.3f..%.3f, %.3f..%.3f -> less %.0f, %.0f%s", lo[0], hi[0], lo[1], hi[1], uv_off[0],
+                           uv_off[1], (hi[0] - uv_off[0] > 1.001f || hi[1] - uv_off[1] > 1.001f) ? " (MORE than one unit: wraps over itself)" : "");
+    }
+    for (int i = 0; i < g_bake_n; i++)
+        for (int side = 0; side < 2; side++) {
+            const float sc[4] = {(float)side, 0, uv_off[0], uv_off[1]};
+            const BloodPoint &b = g_bake_pts[i];
+            const float pc[5][4] = {{b.p[0], b.p[1], b.p[2], 0}, {b.t[0], b.t[1], b.t[2], 0}, {b.b[0], b.b[1], b.b[2], 0},
+                                    {b.n[0], b.n[1], b.n[2], 0}, {g_bake_U[i], (float)side, cover, 0}};
+            d->SetVertexShaderConstantF(0, sc, 1);
+            d->SetPixelShaderConstantF(0, &pc[0][0], 5);
+            draw_indexed_up(prim, nidx, idx, verts, stride);
+        }
+
+    d->SetVertexShaderConstantF(0, vc0, 1);
+    d->SetPixelShaderConstantF(0, &pc0[0][0], 5);
+    d->SetVertexShader(ovs);
+    d->SetPixelShader(ops);
+    d->SetTexture(0, otex);
+    d->SetTexture(3, otex3);
+    for (size_t k = 0; k < nss; k++) d->SetSamplerState(0, kSS[k], skeep[k]);
+    for (size_t k = 0; k < nrs; k++) d->SetRenderState(kRS[k], keep[k]);
+    d->SetRenderTarget(0, rt0);
+    if (rt1) d->SetRenderTarget(1, rt1);
+    d->SetDepthStencilSurface(ds);
+    d->SetViewport(&vp);
+    for (IUnknown *u : {(IUnknown *)mask, (IUnknown *)rt0, (IUnknown *)rt1, (IUnknown *)ds, (IUnknown *)ovs, (IUnknown *)ops, (IUnknown *)otex, (IUnknown *)otex3})
+        if (u) u->Release();
+    static int nl;
+    if (nl++ < 20) logf("[blood] baked %d hit(s) into soldier mask %d%s", g_bake_n, g_bake_slot, g_bake_fresh ? " (new)" : "");
+    if (getenv("BLACK_BLOOD_MASKDUMP")) {   // tests: the mask after each of the first 12 bakes, as blood_mask_NN.bmp (alpha as grey)
+        static int nd;
+        IDirect3DSurface9 *sys = nullptr, *m = nullptr;
+        D3DLOCKED_RECT lr;
+        if (nd < 12 && SUCCEEDED(g_mask_tex[g_bake_slot]->GetSurfaceLevel(0, &m)) &&
+            SUCCEEDED(d->CreateOffscreenPlainSurface(512, 256, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, nullptr)) &&
+            SUCCEEDED(d->GetRenderTargetData(m, sys)) && SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+            char fn[64];
+            snprintf(fn, sizeof fn, "blood_mask_%02d.bmp", nd++);
+            if (FILE *f = fopen(fn, "wb")) {
+                const uint32_t w = 512, h = 256, row = w * 3, size = 54 + row * h;
+                uint8_t hd[54] = {'B', 'M'};
+                memcpy(hd + 2, &size, 4);
+                const uint32_t off = 54, ihs = 40, planes_bpp = 1 | (24 << 16);
+                memcpy(hd + 10, &off, 4), memcpy(hd + 14, &ihs, 4), memcpy(hd + 18, &w, 4), memcpy(hd + 22, &h, 4), memcpy(hd + 26, &planes_bpp, 4);
+                fwrite(hd, 1, 54, f);
+                std::vector<uint8_t> line(row);
+                for (int y = (int)h - 1; y >= 0; y--) {
+                    const uint8_t *src = (const uint8_t *)lr.pBits + y * lr.Pitch;
+                    for (uint32_t x = 0; x < w; x++) line[x * 3] = line[x * 3 + 1] = line[x * 3 + 2] = src[x * 4 + 3];
+                    fwrite(line.data(), 1, row, f);
+                }
+                fclose(f);
+            }
+            sys->UnlockRect();
+        }
+        if (sys) sys->Release();
+        if (m) m->Release();
+    }
+}
+static void blood_bind(IDirect3DDevice9 *d, int mode)
+{
+    const float uc[4] = {0.62f, 0.035f, 0.03f, 1.25f};   // the blood colour and its gain with the surface's brightness
+    d->SetPixelShaderConstantF(mode == 2 ? kBloodC3 : kBloodC2, uc, 1);
+    IDirect3DBaseTexture9 *t = g_blood_mask >= 0 ? g_mask_tex[g_blood_mask] : nullptr;
+    if (t != g_tex_sent[3]) d->SetTexture(3, t), g_tex_sent[3] = t;
+    d->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(3, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    d->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(3, D3DSAMP_MAXMIPLEVEL, 0);
+    for (int k = 0; k <= 8; k++) g_ts_valid[3][k] = false;   // the game's own stage 3 values are sent again at its next use
+}
+
 bool begin_draw(DrawCtx &ctx)
 {
     IDirect3DDevice9 *d = host3d::dev();
@@ -1212,14 +1609,68 @@ bool begin_draw(DrawCtx &ctx)
         g_ppl_sm3_want = ppl && ppl_sm3_on() && vs_host_shader_sm3(pvs); // the ps_3_0 light pass needs its vs_3_0 partner
         ppl_probe(pvs);
         ppl_sun_sample(pvs);
-    } else if (g_cfg.coop_role && coop_partner_tag_alpha() > 0.0f) {   // LIGHTING off: the PARTNER tag needs the camera
-        ppl_capture_camera(vs_is_fvf(h) ? nullptr : vs_from_handle(h));
+    } else if ((g_cfg.coop_role && coop_partner_tag_alpha() > 0.0f) || blood_body_any()) {
+        ppl_capture_camera(vs_is_fvf(h) ? nullptr : vs_from_handle(h));   // LIGHTING off: the PARTNER tag / body blood need the camera
+    }
+    g_blood_want = false;
+    g_pick_this = false;
+    g_bake_this = false;
+    g_blood_mask = -1;
+    // body blood: every skinned draw is matched to its soldier, picked and baked into (owner's -213 run: 17 of 20 real hits
+    // never met their soldier while that waited on the shader's own conditions); only the blood shading itself needs them
+    if (!vs_is_fvf(h)) {
+        VertexShader *bvs = vs_from_handle(h);
+        float em[3];
+        if (bvs && blood_skinned(bvs) && blood_draw_eye(em)) {
+            const uint32_t f = g_frame_count.load();
+            blood_pick_frame(d, f);
+            const uint32_t mesh0 = (uint32_t)(uintptr_t)stream_data(0);
+            const uint32_t body = blood_match(f, em, mesh0);
+            if (body && blood_wants_bones(body)) blood_body_bones(f, body, &g_st.vs_constants[60], 30);   // his ragdoll's smears (blood.cpp)
+            int tiles[8];
+            float pm[8][3], dm[8][3];
+            const int np = blood_pick_begin(f, body, tiles, pm, dm);
+            g_npick = 0;
+            for (int i = 0; i < np; i++)
+                if (blood_pick_view(g_pick[g_npick], pm[i], dm[i])) g_pick[g_npick].tile = tiles[i], g_npick++;
+            g_pick_this = g_npick > 0 && vs_host_shader_pick(bvs) && blood_pick_resources(d);
+            const uint32_t mesh = (uint32_t)(uintptr_t)stream_data(0);
+            // its mask: per vertex data AND texture (the pieces of one vertex buffer each have their texture's own layout)
+            const uint32_t mkey = mesh ^ ((uint32_t)(uintptr_t)g_st.textures[0] * 2654435761u);
+            if (body && (g_bake_n = blood_bake_take(body, mesh, g_bake_pts, g_bake_U, 16)) > 0) {   // new hits: into the mask after this draw
+                g_bake_slot = blood_mask(f, body, mkey, true, &g_bake_fresh);
+                g_bake_this = blood_bake_resources(d, g_bake_slot);
+            }
+            const int slot = blood_mask(f, body, mkey, false, nullptr);
+            if (slot >= 0 && g_mask_tex[slot] && ps && ((render_state()[XRS_PSTEXTUREMODES] >> 15) & 0x1F) == 0 &&
+                ((ppl && g_ppl_sm3_want) || (!ppl && vs_host_shader_blood(bvs))))   // the light pass reads it itself; else the blood vertex shader
+                g_blood_want = true, g_blood_mask = slot;
+            static int nl;   // the log: what a soldier's draws are like
+            if (body && nl < 12 && g_log_blood()) {
+                nl++;
+                logf("[blood] soldier %08x draw: mesh %08x, ps %d, texture modes %u, light pass %d sm3 %d -> blood %d", body, mesh, ps ? 1 : 0,
+                     (render_state()[XRS_PSTEXTUREMODES] >> 15) & 0x1F, ppl ? 1 : 0, g_ppl_sm3_want ? 1 : 0, g_blood_want ? 1 : 0);
+            }
+        }
     }
     IDirect3DPixelShader9 *hps = ps ? ps_host_shader() : nullptr;
     set_ps(d, hps);
     if (hps) upload_ps_constants(d);
     else if (ps) apply_pixel_shader_fallback(d);
     if (hps && ppl) ppl_upload(d);
+    const int blood = g_blood_want && hps ? g_blood_ps_mode : 0;
+    if (blood) blood_bind(d, blood);
+    {   // status every 300 frames while there is body blood: draws that wanted it / got it (plain, lit)
+        static uint32_t want, got1, got2, lastf;
+        want += g_blood_want, got1 += blood == 1, got2 += blood == 2;
+        const uint32_t f = g_frame_count.load();
+        if (f / 300 != lastf / 300) {
+            static int lines;
+            if (want && lines++ < 10) logf("[blood] frame %u: %u skinned draws had body blood, %u plain, %u light pass", f, want, got1, got2);
+            want = got1 = got2 = 0;
+            lastf = f;
+        }
+    }
     if (vs_is_fvf(h)) {
         if (h) {
             set_vs(d, nullptr);
@@ -1230,10 +1681,16 @@ bool begin_draw(DrawCtx &ctx)
         }
     } else if (VertexShader *vs = vs_from_handle(h)) {
         // a ps_3_0 light pass takes the vs_3_0 build of the same program (D3D9 does not mix shader models 2 and 3)
-        if (IDirect3DVertexShader9 *hv = (ppl && hps && g_ppl_ps_sm3) ? vs_host_shader_sm3(vs) : vs_host_shader(vs)) {
+        IDirect3DVertexShader9 *hv = (ppl && hps && g_ppl_ps_sm3) ? vs_host_shader_sm3(vs) : vs_host_shader(vs);
+        if (blood == 1) hv = vs_host_shader_blood(vs);   // the plain program + the decals' coordinates (TEXCOORD5-7), any LIGHTING
+        if (hv) {
             set_vs(d, hv);
             upload_vs_constants(d);
             if (ppl_level()) ppl_upload_vs(d);
+            else if (blood) {   // c201 = 1 / P00, 1 / P11 for its view position (the lighting's ppl_upload_vs sends it when on)
+                float pr[4] = {0, 0, 0, 0};
+                if (blood_draw_proj(&pr[0], &pr[1])) d->SetVertexShaderConstantF(201, pr, 1);
+            }
             ctx.path = Path::Prog;
             ctx.vs = vs;
         }
@@ -1428,6 +1885,63 @@ void dump_packed_normal_geometry(const VertexShader *vs, uint32_t prim, uint32_t
     fclose(f);
 }
 
+// BLACK_BLOOD_UVCHECK=1 (tests; owner 20261213 "Check mirroring first", before blood in the enemies' texture space): for
+// each skinned mesh (first 40, once each), whether its left and right halves share texture coordinates. Rest pose
+// positions (register 0): for each axis, the vertices away from the middle (> 3 cm) whose mirror image across that axis
+// has a vertex within 1.5 cm; of those pairs, how many sit on the same texture coordinate (within 0.002) = mirrored mapping
+static void blood_uv_check(const VertexShader *vs, uint32_t count, uint32_t stride)
+{
+    static const bool on = getenv("BLACK_BLOOD_UVCHECK") != nullptr;
+    if (!on || !blood_skinned(vs) || count < 30 || count > 6000) return;
+    static uint64_t seen[40];
+    static int ns;
+    const uint64_t key = ((uint64_t)(uintptr_t)stream_data(0) << 16) ^ count ^ ((uint64_t)(uintptr_t)g_st.textures[0] << 40);
+    for (int i = 0; i < ns; i++) if (seen[i] == key) return;
+    if (ns >= 40) return;
+    seen[ns++] = key;
+    int ep = -1, et = -1;
+    char regs[160] = "";
+    for (uint32_t e = 0; e < vs->num_elements; e++) {
+        char b[16];
+        snprintf(b, sizeof b, " %u:%02x", vs->elements[e].reg, vs->elements[e].xtype);
+        strncat(regs, b, sizeof regs - strlen(regs) - 1);
+        if (vs->elements[e].reg == 0) ep = (int)e;
+        if (vs->elements[e].reg == 9 && et < 0) et = (int)e;
+    }
+    if (ep < 0 || et < 0) { logf("[uvcheck] mesh %u vertices, texture %p: no position / texcoord 0 (regs%s)", count, (void *)g_st.textures[0], regs); return; }
+    const uint32_t sf = stride / 4;
+    const float *v = g_conv.data();
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    for (uint32_t i = 0; i < count; i++)
+        for (int a = 0; a < 3; a++) lo[a] = fminf(lo[a], v[i * sf + ep * 4 + a]), hi[a] = fmaxf(hi[a], v[i * sf + ep * 4 + a]);
+    char out[400];
+    int o = snprintf(out, sizeof out, "[uvcheck] mesh %u vertices, texture %p, size %.2f x %.2f x %.2f (centre %.2f %.2f %.2f):", count,
+                     (void *)g_st.textures[0], hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], (hi[0] + lo[0]) / 2, (hi[1] + lo[1]) / 2, (hi[2] + lo[2]) / 2);
+    for (int a = 0; a < 3; a++) {   // mirror across the plane through 0 on axis a
+        int side = 0, pairs = 0, same = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const float *p = &v[i * sf + ep * 4];
+            if (fabsf(p[a]) < 0.03f) continue;
+            side++;
+            float m[3] = {p[0], p[1], p[2]};
+            m[a] = -m[a];
+            int best = -1;
+            float bd = 0.015f * 0.015f;
+            for (uint32_t j = 0; j < count; j++) {
+                const float *q = &v[j * sf + ep * 4];
+                const float d = (q[0] - m[0]) * (q[0] - m[0]) + (q[1] - m[1]) * (q[1] - m[1]) + (q[2] - m[2]) * (q[2] - m[2]);
+                if (d < bd) bd = d, best = (int)j;
+            }
+            if (best < 0) continue;
+            pairs++;
+            const float *t1 = &v[i * sf + et * 4], *t2 = &v[best * sf + et * 4];
+            if (fabsf(t1[0] - t2[0]) < 0.002f && fabsf(t1[1] - t2[1]) < 0.002f) same++;
+        }
+        o += snprintf(out + o, sizeof out - o, " axis %c: %d off the middle, %d with a mirror twin, %d of those on the same texel;", "xyz"[a], side, pairs, same);
+    }
+    logf("%s (regs%s)", out, regs);
+}
+
 void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t VertexCount, const uint16_t *pIndexData)
 {
     DTRACE("%u, %u, %p", PrimitiveType, VertexCount, pIndexData);
@@ -1440,9 +1954,22 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         index_range(pIndexData, VertexCount, &mn, &mx);
         const uint64_t shadow_key = ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount;
         // LIGHTING LOW only needs the vertices of a piece its shadows have not seen; MED and up read them at every draw
-        if (!ppl_med() && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
+        // (a draw with body blood's pick takes the converted path below: the pick redraws those vertices)
+        if (!ppl_med() && !g_pick_this && !g_bake_this && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
+        if (getenv("BLACK_LOD_PROBE") && blood_skinned(ctx.vs)) {   // tests: skinned vertices and draws per 300 frames (LOD on / off)
+            static uint64_t verts, draws;
+            static uint32_t lastf;
+            static int lines;
+            verts += mx - mn + 1, draws++;
+            const uint32_t f = g_frame_count.load();
+            if (f / 300 != lastf / 300) {
+                if (lines++ < 30) logf("[lod] frame %u: %llu skinned draws, %llu vertices (%.0f a draw)", f, draws, verts, draws ? (double)verts / draws : 0.0);
+                verts = draws = 0, lastf = f;
+            }
+        }
         uint32_t stride = convert_vertices(ctx.vs, mn, mx - mn + 1, nullptr, 0);
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, mx - mn + 1, g_conv.data(), stride / 4); // (the converted vertices: the index count read past them)
+        blood_uv_check(ctx.vs, mx - mn + 1, stride);
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
         if (ppl_level()) ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
@@ -1451,6 +1978,8 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         set_decl(host3d::dev(), decl_for(ctx.vs));
         // indices refer to vertex 0: point the data "mn vertices before" the converted block
         draw_indexed_up(PrimitiveType, VertexCount, pIndexData, (const uint8_t *)g_conv.data() - (size_t)mn * stride, stride);
+        if (g_pick_this) blood_pick_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, (const uint8_t *)g_conv.data() - (size_t)mn * stride, stride);
+        if (g_bake_this) blood_bake_draw(PrimitiveType, VertexCount, pIndexData, (const uint8_t *)g_conv.data() - (size_t)mn * stride, stride), g_bake_this = false;
         return;
     }
     const uint8_t *base = stream_data(0);
