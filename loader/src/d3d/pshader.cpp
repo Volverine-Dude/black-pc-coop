@@ -101,23 +101,39 @@ IDirect3DPixelShader9 *ps_host_shader()
     int blood = 0; // what the compiled shader got
     if (ppl_this_draw() && g_ppl_sm3_want) { // ps_3_0: 12 world lights, fog in the shader (its vs_3_0 partner compiled)
         std::string lit = psh_to_hlsl(def, cube, true, true);
-        if (g_blood_want) { // body blood in the light pass; without it if that does not compile
-            ok = sm3 = compile_cached(psh_to_hlsl(def, cube, true, true, 2), "nv2a_psh", {"ps_3_0"}, code, errors);
+        const std::string lit_blood = g_blood_want ? psh_to_hlsl(def, cube, true, true, 2) : std::string();
+        // BLACK_PPL_SM3_FLAT=0: no unrolled form (the shader model 2 fallback); =2: the unrolled form only (a test of
+        // Wine's path with Microsoft's compiler)
+        static const char *const flat_env = getenv("BLACK_PPL_SM3_FLAT");
+        static const bool flat = !(flat_env && flat_env[0] == '0'), flat_only = flat_env && flat_env[0] == '2';
+        // body blood in the light pass; without it if that does not compile. Once Wine's compiler is known (g_ppl_flat: a
+        // light pass came only in the unrolled form) its looped form is not tried: it never builds there (below)
+        if (g_blood_want && !g_ppl_flat && !flat_only) {
+            ok = sm3 = compile_cached(lit_blood, "nv2a_psh", {"ps_3_0"}, code, errors);
             if (ok) blood = 2;
             else { static int nb3; if (nb3++ < 3) logf("[blood] ps_3_0 light pass with body blood did not compile (without it): %s", errors.c_str()); }
         }
-        if (!ok) ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
+        if (!ok && !flat_only) ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
         // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
         // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell
         // back to shader model 2. The same shader with every loop unrolled (its branches are flattened anyway) compiles,
         // and under DXVK it is the fast one (m5 corridor, ULTRA, RTX 3060: Microsoft's + Windows D3D9 9.2 ms, Microsoft's
         // + DXVK 41.4 ms, unrolled + DXVK 8.8 ms). Its size made DXVK stall for seconds building pipelines (the owner's
         // Linux host): ppl_sm3_flat trims it. Only when the plain compile fails (Microsoft's compiler never takes this);
-        // BLACK_PPL_SM3_FLAT=0: off (the shader model 2 fallback)
-        static const bool flat = !(getenv("BLACK_PPL_SM3_FLAT") && getenv("BLACK_PPL_SM3_FLAT")[0] == '0');
+        // BLACK_PPL_SM3_FLAT (above)
         if (!ok && flat) {
             std::string err2;
-            ok = sm3 = compile_cached(ppl_sm3_flat(lit), "nv2a_psh", {"ps_3_0"}, code, err2);
+            // ... and body blood in that form too: owner (two-PC play, Linux host on Proton, LIGHTING ULTRA): "the enemies
+            // didnt produce blood splatters on their model on the host side when the host was shooting at them". The hits
+            // were baked into the soldier masks, but the only blood light pass was the looped one, which Wine's compiler
+            // refused ("E9015: Register r32 exceeds limits"), so every soldier was drawn with the plain unrolled pass
+            if (g_blood_want) {
+                ok = sm3 = compile_cached(ppl_sm3_flat(lit_blood), "nv2a_psh", {"ps_3_0"}, code, err2);
+                if (ok) blood = 2, g_ppl_flat = true;
+                static int nbf;
+                if (nbf++ < 3) logf("[blood] ps_3_0 light pass with body blood, unrolled form: %s", ok ? "compiled" : err2.c_str());
+            }
+            if (!ok) ok = sm3 = compile_cached(ppl_sm3_flat(lit), "nv2a_psh", {"ps_3_0"}, code, err2);
             if (ok) g_ppl_flat = true;
             static int nff;
             if (nff++ < 3) logf("[ppl] ps_3_0 light pass, unrolled form (%d world lights past the slots): %s", kFlatExtra,
