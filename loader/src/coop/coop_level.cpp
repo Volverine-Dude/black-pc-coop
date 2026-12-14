@@ -1737,6 +1737,8 @@ bool g_donor_tried;
 uint8_t *g_donor_buf;
 uint32_t g_donor_cap;
 bool g_donor_used;   // this level registered the donor (the clone's type record may point into it)
+uint32_t g_donor_pkg;   // the donor's relocated package (buffer +0xC) and the level load it was registered in
+uint32_t g_donor_seq = 0xFFFFFFFF;
 uint32_t coop_char_slot(int i)
 {
     uint32_t cm = *(volatile uint32_t *)(uintptr_t)0x002D12C8;
@@ -1865,7 +1867,33 @@ void coop_squad_donor_step()
             have = 0; tw0 = 0;
         }
     }
-    if (have && tw0 && !force) { logf("coop: squad donor: this level has the squad character (slot 6 = %08x) and type %02x - nothing to load", have, want); return; }
+    // OWN SQUAD TYPE (owner 20261214: "on Tivliz Asylum, Vratska Dockyard and Graznei Bridge the self model doesn't pick the
+    // right model from Veblensk City Street"). A type index is only a slot of the game's fixed type-name table
+    // (FUN_001c4c30, names at 0x288a10); the soldier behind it (record word 0 = resource, word 14 = def) comes from each
+    // level's own package. LevelSelect 4 / 5 / 6 (level folders 04 / 06 / 07) carry their OWN squad type 1e - another
+    // operative than Veblensk's - and the partner took it. Outside the donor level the donor is loaded here too; its
+    // additive registration leaves the level's 1e alone (the level's own allies keep it) and coop_squad_type builds the
+    // partner a private record of the DONOR's 1e (coop_donor_squad_record). Once per level load: a section's prepare
+    // re-runs this step, and the partner's record points into the donor buffer.
+    bool own_squad = false;
+    if (have && tw0 && !force) {
+        uint32_t lvl = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+        int folder = (lvl >= 0x80000000 && lvl < 0x84000000) ? *(volatile char *)(uintptr_t)(lvl + 0x5AEC) : -1;
+        if (donor < 0 || folder < 0 || folder == donor) { logf("coop: squad donor: this level has the squad character (slot 6 = %08x) and type %02x - nothing to load", have, want); return; }
+        if (g_donor_pkg && g_donor_seq == g_load_seq) {
+            g_donor_used = true;
+            logf("coop: squad donor: slot 6 (%08x) and type %02x are here; the donor is already loaded for this level load (package %08x)", have, want, g_donor_pkg);
+            return;
+        }
+        uint32_t own_res = tw0, b0 = (uint32_t)(uintptr_t)g_donor_buf;
+        if (g_donor_buf && own_res >= b0 && own_res < b0 + g_donor_cap) {
+            logf("coop: squad donor: type %02x (resource %08x) is the donor's from an earlier load - loading the donor again", want, own_res);
+        } else {
+            own_squad = true;
+            logf("coop: squad donor: level folder %02d has its OWN squad type %02x (resource %08x) - another soldier than the donor's; loading level_%02d for the partner's record",
+                 folder, want, own_res, donor);
+        }
+    }
     if (have && !tw0) logf("coop: squad donor: slot 6 is here (%08x) but squad type %02x is not - loading it from the donor", have, want);
     if (donor < 0) { logf("coop: squad donor: slot 6 empty, donor off (COOP_SQUAD_DONOR=-1)"); return; }
     wchar_t path[600];
@@ -1923,7 +1951,7 @@ void coop_squad_donor_step()
     dump_dicts("after");
     uint32_t dpkg = *(volatile uint32_t *)(uintptr_t)(b + 0xC);
     logf("coop: squad donor: relocated, package %08x - registering it (additive, the unit path)", dpkg);
-    bool hide = coop_dict_hook_ready();
+    bool hide = !own_squad && coop_dict_hook_ready();   // a level with its own squad keeps its slot-6 character
     if (hide) {
         const volatile uint32_t *st = (const volatile uint32_t *)(uintptr_t)xbe_va(0x00289908);
         g_dict_hide_lo = st[12]; g_dict_hide_hi = st[13]; g_dict_hidden = 0; g_dict_hide_on = 1;
@@ -1934,6 +1962,7 @@ void coop_squad_donor_step()
         logf("coop: squad donor: the squad character's name (%08x %08x) was hidden from %u lookup(s) during the registration", g_dict_hide_lo, g_dict_hide_hi, g_dict_hidden);
     }
     g_donor_used = true;
+    g_donor_pkg = dpkg; g_donor_seq = g_load_seq;
     uint32_t now = *(volatile uint32_t *)(uintptr_t)(sl + 0xC);
     logf("coop: squad donor: slot 6 -> %08x%s (level package still %08x)", now, now ? " - the squad character is loaded" : " - STILL EMPTY",
          *(volatile uint32_t *)(uintptr_t)(lm + 0x8528));
@@ -2031,6 +2060,68 @@ uint32_t coop_pop_brain()
     *(volatile uint32_t *)(uintptr_t)(pool + 0x22CDC) = *(volatile uint32_t *)(uintptr_t)(o + 0x1F00);
     return o;
 }
+// The donor's squad type <idx> as a private type record, built the way FUN_001c4c30 fills a table entry (asm
+// 0x1c4c60-0x1c4cf8): def = lookup(package +0x24, the type's fixed name 0x288a10[idx]); word 0 = lookup(package +0x20,
+// def[0..1]) = the soldier's resource; word 1 = idx; FUN_001bde80 (EDI = record, EAX = resource) fills words 3..13;
+// word 2 = the character slot whose id (0x289908) is def[2..3]; word 14 = def. Lookups: FUN_00017fc0 (thiscall ECX =
+// dictionary, name lo / hi, ret 8). Once per level load; the record lives as long as the donor buffer.
+static uint32_t coop_call_dictfind(uint32_t dict, uint32_t lo, uint32_t hi)
+{
+    uint32_t r = 0;
+    __asm {
+        pushad
+        mov esi, esp
+        mov ecx, dict
+        push hi
+        push lo
+        mov eax, 0x00017FC0
+        call eax
+        mov esp, esi
+        mov r, eax
+        popad
+    }
+    return r;
+}
+static void coop_call_type_fill(uint32_t rec, uint32_t res)
+{
+    __asm {
+        pushad
+        mov esi, esp
+        mov edi, rec
+        mov eax, res
+        mov ecx, 0x001BDE80
+        call ecx
+        mov esp, esi
+        popad
+    }
+}
+uint32_t coop_donor_squad_record(uint32_t idx)
+{
+    static __declspec(align(16)) uint32_t rec[16];
+    static uint32_t built_seq = 0xFFFFFFFF, built_pkg, built_idx;
+    if (!g_donor_pkg || g_donor_seq != g_load_seq || idx >= 0x2C) return 0;
+    if (built_seq == g_load_seq && built_pkg == g_donor_pkg && built_idx == idx) return (uint32_t)(uintptr_t)rec;
+    const volatile uint32_t *names = (const volatile uint32_t *)(uintptr_t)xbe_va(0x00288A10);
+    const volatile uint32_t *ids = (const volatile uint32_t *)(uintptr_t)xbe_va(0x00289908);
+    uint32_t d24 = 0, d20 = 0;
+    coop_safe_copy(&d24, g_donor_pkg + 0x24, 4); coop_safe_copy(&d20, g_donor_pkg + 0x20, 4);
+    if (d24 < 0x80000000 || d24 >= 0x84000000 || d20 < 0x80000000 || d20 >= 0x84000000) { logf("coop: partner type: donor package %08x has no type dictionaries (%08x %08x)", g_donor_pkg, d24, d20); return 0; }
+    uint32_t def = coop_call_dictfind(d24, names[idx * 2], names[idx * 2 + 1]);
+    uint32_t dw[4] = {0};
+    if (def < 0x80000000 || def >= 0x84000000 || !coop_safe_copy(dw, def, 16)) { logf("coop: partner type: the donor has no type %02x (def %08x)", idx, def); return 0; }
+    uint32_t res = coop_call_dictfind(d20, dw[0], dw[1]);
+    if (res < 0x80000000 || res >= 0x84000000) { logf("coop: partner type: donor type %02x's resource %08x %08x not found (%08x)", idx, dw[0], dw[1], res); return 0; }
+    memset(rec, 0, sizeof rec);
+    rec[0] = res; rec[1] = idx;
+    coop_call_type_fill((uint32_t)(uintptr_t)rec, res);
+    uint32_t slot = 0;
+    for (uint32_t k = 0; k < 7; k++) if (ids[k * 2] == dw[2] && ids[k * 2 + 1] == dw[3]) { slot = k; break; }
+    rec[2] = slot; rec[14] = def;
+    built_seq = g_load_seq; built_pkg = g_donor_pkg; built_idx = idx;
+    logf("coop: partner type: the donor's type %02x as a private record %08x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+         idx, (uint32_t)(uintptr_t)rec, rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15]);
+    return (uint32_t)(uintptr_t)rec;
+}
 uint32_t coop_squad_type(uint32_t *idx_out)
 {
     uint32_t mgr = *(volatile uint32_t *)(uintptr_t)0x002D1980;
@@ -2054,6 +2145,16 @@ uint32_t coop_squad_type(uint32_t *idx_out)
         uint32_t sl6 = coop_char_slot(6);
         uint32_t ch6 = (sl6 >= 0x80000000 && sl6 < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(sl6 + 0xC) : 0;
         if (!ch6) { logf("coop: own spawn: squad types (slot 6):%s but the squad character is NOT loaded - the clone uses the common soldier (index %02x)", list, fidx); squad = 0; }
+    }
+    if (squad && (int)sidx == want) {   // the level's own soldier at that index (not the donor's): the donor's record instead
+        uint32_t res = *(volatile uint32_t *)(uintptr_t)squad, b0 = (uint32_t)(uintptr_t)g_donor_buf;
+        bool from_donor = g_donor_buf && res >= b0 && res < b0 + g_donor_cap;
+        uint32_t own = from_donor ? 0 : coop_donor_squad_record(sidx);
+        if (own) {
+            logf("coop: own spawn: squad types (slot 6):%s -> index %02x is this level's own soldier (resource %08x) - the partner takes the donor's (record %08x, resource %08x)",
+                 list, sidx, res, own, *(volatile uint32_t *)(uintptr_t)own);
+            *idx_out = sidx; return own;
+        }
     }
     if (squad) { logf("coop: own spawn: squad types (slot 6):%s -> index %02x (wanted %02x)", list, sidx, want); *idx_out = sidx; return squad; }
     *idx_out = fidx;
