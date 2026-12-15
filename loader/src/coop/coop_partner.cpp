@@ -2533,6 +2533,154 @@ void coop_reload_apply(float (*bent)[16])
         for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) B[i * 4 + j] = tmp[i * 4 + j];
     }
 }
+// PARTNER MUZZLE FLASH ON THE DRAWN GUN (owner 20261214: "the magnum on the self model, the point of origin of the
+// particle effect of the muzzle flare is wrong, it emits far behind the gun barrel"). An NPC's muzzle effect
+// (FUN_001db860 -> FUN_00169960(.., body, 1, 0)) is re-placed every frame by FUN_00176bd0 at the anim instance's frame
+// record of slot 0 ([[body+0x328]+0x30]+0x40, world) times the weapon TYPE's muzzle offset (stats +0x80: magnum
+// 0 0.021 0.215, G36 0 0.043 0.610 = the muzzle in the gun model's frame - the models' bounds end there). That record
+// does NOT ride the hand: mzlog (Naszran, partner on the magnum) = a FIXED model-space frame at -0.13 1.28 0.35 facing
+// +Z (the enemy aim pose's gun place) while the anim hand moved 0.05 -> 0.64 m forward. Our partner's drawn gun rides
+// hand bone 24 after the hold pose, de-blade and aim bend (hand ~0.58 m forward, the barrel on the aim): the magnum's
+// flash sat on the drawn grip, the G36's 0.37 m along its barrel instead of 0.61. Fix: the partner's slot-0 frame is
+// built from the DRAWN gun - origin = the drawn hand (the grip; the gun models' bounds start just behind it), Z = the
+// calibrated barrel axis the aim bend uses (bone 24 r0 + k1 r1 + k2 r2, type 4 +20 deg yaw), Y = up across it - so the
+// game's own per-gun offset (and silencer length, along Z) lands on the drawn muzzle. Hook at 0x176C67 (the record
+// pick). COOP_MZ_FOLLOW=0 = off; COOP_MZ_LOG=1 logs the old / new flash point in the drawn hand's frame.
+__declspec(align(16)) float g_mz_frame[16];
+volatile uint32_t g_mz_body, g_mz_resume, g_mz_tmp;
+volatile uint64_t g_mz_ms;
+static void mz_affine_mul(const float *A, const float *B, float *O)   // row vectors: O = A x B (rows 0-2 axes, row 3 = t)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 3; c++)
+            O[4 * r + c] = A[4 * r] * B[c] + A[4 * r + 1] * B[4 + c] + A[4 * r + 2] * B[8 + c] + (r == 3 ? B[12 + c] : 0.0f);
+    O[3] = O[7] = O[11] = 0.0f; O[15] = 1.0f;
+}
+static bool mz_affine_inv(const float *M, float *O)
+{
+    float a = M[0], b = M[1], c = M[2], d = M[4], e = M[5], f = M[6], g = M[8], h = M[9], i = M[10];
+    float A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C;
+    if (fabsf(det) < 1e-8f) return false;
+    float k = 1.0f / det;
+    O[0] = A * k; O[1] = (c * h - b * i) * k; O[2] = (b * f - c * e) * k;
+    O[4] = B * k; O[5] = (a * i - c * g) * k; O[6] = (c * d - a * f) * k;
+    O[8] = C * k; O[9] = (b * g - a * h) * k; O[10] = (a * e - b * d) * k;
+    for (int x = 0; x < 3; x++) O[12 + x] = -(M[12] * O[x] + M[13] * O[4 + x] + M[14] * O[8 + x]);
+    O[3] = O[7] = O[11] = 0.0f; O[15] = 1.0f;
+    return true;
+}
+void coop_mz_follow(uint32_t body, const volatile float *drawn24)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_MZ_FOLLOW", e, sizeof e) && e[0] == '0'); }
+    if (!on || body < 0x80000000 || body >= 0x84000000) return;
+    uint32_t A = *(volatile uint32_t *)(uintptr_t)(body + 0x328);
+    if (A < 0x80000000 || A >= 0x84000000) return;
+    uint32_t rec = *(volatile uint32_t *)(uintptr_t)(A + 0x30);
+    if (rec < 0x80000000 || rec >= 0x84000000) return;
+    uint32_t W = *(volatile uint32_t *)(uintptr_t)(body + 0x29C);
+    int ty = (W >= 0x80000000 && W < 0x84000000) ? *(volatile int8_t *)(uintptr_t)W : -1;
+    float pose[16], hd[16], F[16];
+    const volatile float *P = (const volatile float *)(uintptr_t)(body + 0x70);   // rows +0x70 / +0x80 / +0x90, feet +0xA0
+    for (int x = 0; x < 16; x++) { pose[x] = P[x]; hd[x] = drawn24[x]; F[x] = *(const volatile float *)(uintptr_t)(rec + 0x40 + 4 * x); }
+    // the barrel in model space: the bend's axis (g_gun_k1 / g_gun_k2) and its face-on yaw correction (+20 for type 4)
+    float b[3] = {hd[0] + g_gun_k1 * hd[4] + g_gun_k2 * hd[8], hd[1] + g_gun_k1 * hd[5] + g_gun_k2 * hd[9], hd[2] + g_gun_k1 * hd[6] + g_gun_k2 * hd[10]};
+    {
+        static float gyo = 1000.0f;
+        if (gyo > 999.0f) { char e[16] = {0}; gyo = GetEnvironmentVariableA("COOP_GUN_YOFS", e, sizeof e) ? (float)atof(e) : -1000.0f; }
+        float yo = gyo > -999.0f ? gyo : (ty == 4 ? 20.0f : 0.0f), a = yo * 0.0174532925f, c = cosf(a), sn = sinf(a);
+        float bx = b[0] * c + b[2] * sn, bz = b[2] * c - b[0] * sn; b[0] = bx; b[2] = bz;
+    }
+    float Z[3], Y[3], X[3], o[3];
+    for (int k = 0; k < 3; k++) {
+        Z[k] = b[0] * pose[k] + b[1] * pose[4 + k] + b[2] * pose[8 + k];
+        o[k] = hd[12] * pose[k] + hd[13] * pose[4 + k] + hd[14] * pose[8 + k] + pose[12 + k];
+    }
+    float zl = sqrtf(Z[0] * Z[0] + Z[1] * Z[1] + Z[2] * Z[2]);
+    if (zl < 1e-4f) return;
+    for (int k = 0; k < 3; k++) Z[k] /= zl;
+    Y[0] = -Z[1] * Z[0]; Y[1] = 1.0f - Z[1] * Z[1]; Y[2] = -Z[1] * Z[2];          // world up, made square to the barrel
+    float yl = sqrtf(Y[0] * Y[0] + Y[1] * Y[1] + Y[2] * Y[2]);
+    if (yl < 1e-4f) return;
+    for (int k = 0; k < 3; k++) Y[k] /= yl;
+    X[0] = Y[1] * Z[2] - Y[2] * Z[1]; X[1] = Y[2] * Z[0] - Y[0] * Z[2]; X[2] = Y[0] * Z[1] - Y[1] * Z[0];
+    float out[16] = {X[0], X[1], X[2], F[3], Y[0], Y[1], Y[2], F[7], Z[0], Z[1], Z[2], F[11], o[0], o[1], o[2], F[15]};   // column 3 as the game keeps it
+    memcpy(g_mz_frame, out, sizeof out);
+    g_mz_body = body; g_mz_ms = GetTickCount64();
+    {   // one line per weapon type + COOP_MZ_LOG=1 every 0.5 s: the old and the new flash point in the drawn hand's frame
+        static int logged[64], lg = -1; static uint64_t lt; static int ln;
+        if (lg < 0) { char e[8] = {0}; lg = GetEnvironmentVariableA("COOP_MZ_LOG", e, sizeof e) && e[0] == '1'; }
+        uint32_t tb = *(volatile uint32_t *)(uintptr_t)0x002D12D0;
+        bool first = ty >= 0 && ty < 64 && !logged[ty];
+        bool periodic = lg && ln < 120 && GetTickCount64() - lt > 500;
+        if ((first || periodic) && ty >= 0 && tb) {
+            uint32_t t0 = *(volatile uint32_t *)(uintptr_t)tb, tab = t0 ? *(volatile uint32_t *)(uintptr_t)(t0 + 4) : 0;
+            uint32_t st = tab ? *(volatile uint32_t *)(uintptr_t)(tab + ty * 0x20 + 8) : 0;
+            if (st >= 0x80000000 && st < 0x84000000) {
+                if (first) logged[ty] = 1;
+                if (periodic) { lt = GetTickCount64(); ln++; }
+                const volatile float *of = (const volatile float *)(uintptr_t)(st + 0x80);
+                float hw[16], ih[16], g0[3], g1[3], q0[3] = {0, 0, 0}, q1[3] = {0, 0, 0};
+                float pz[16]; memcpy(pz, pose, sizeof pz); pz[3] = pz[7] = pz[11] = 0.0f; pz[15] = 1.0f;
+                float hz[16]; memcpy(hz, hd, sizeof hz); hz[3] = hz[7] = hz[11] = 0.0f; hz[15] = 1.0f;
+                mz_affine_mul(hz, pz, hw);
+                for (int k = 0; k < 3; k++) {
+                    g0[k] = of[0] * F[k] + of[1] * F[4 + k] + of[2] * F[8 + k] + F[12 + k];
+                    g1[k] = of[0] * out[k] + of[1] * out[4 + k] + of[2] * out[8 + k] + out[12 + k];
+                }
+                if (mz_affine_inv(hw, ih))
+                    for (int k = 0; k < 3; k++) {
+                        q0[k] = g0[0] * ih[k] + g0[1] * ih[4 + k] + g0[2] * ih[8 + k] + ih[12 + k];
+                        q1[k] = g1[0] * ih[k] + g1[1] * ih[4 + k] + g1[2] * ih[8 + k] + ih[12 + k];
+                    }
+                float dx = g1[0] - g0[0], dy = g1[1] - g0[1], dz = g1[2] - g0[2];
+                logf("coop: muzzle: the partner's flash is on the drawn gun (weapon type %d, offset %.3f %.3f %.3f): moved %.2f m | in the drawn hand's frame (r0 = the barrel): game %.3f %.3f %.3f -> now %.3f %.3f %.3f",
+                     ty, of[0], of[1], of[2], sqrtf(dx * dx + dy * dy + dz * dz), q0[0], q0[1], q0[2], q1[0], q1[1], q1[2]);
+            }
+        }
+    }
+}
+extern "C" uint32_t coop_mz_pick(uint32_t body)
+{
+    if (!body || body != g_mz_body || GetTickCount64() - g_mz_ms >= 250) return 0;
+    static int n; if (n++ < 3) logf("coop: muzzle: the game placed the partner's flash on the drawn gun (#%d)", n);
+    return (uint32_t)(uintptr_t)g_mz_frame;
+}
+// 0x176C67: mov eax, [eax+ecx*4+0x30]; add eax, 0x40 (7 bytes) - EAX = the slot's frame record (world), ECX = the slot,
+// EDI = the emitting body; resumes at 0x176C6E (test ecx, ecx - the flags are set again there).
+__declspec(naked) void coop_thunk_mz()
+{
+    __asm {
+        mov eax, dword ptr [eax + ecx*4 + 0x30]
+        add eax, 0x40
+        test ecx, ecx
+        jnz mz_done
+        pushad
+        push edi
+        call coop_mz_pick
+        add esp, 4
+        mov dword ptr [g_mz_tmp], eax
+        popad
+        cmp dword ptr [g_mz_tmp], 0
+        je mz_done
+        mov eax, dword ptr [g_mz_tmp]
+    mz_done:
+        jmp dword ptr [g_mz_resume]
+    }
+}
+void install_muzzle_follow(void)
+{
+    uint32_t site = xbe_va(0x00176C67);
+    auto *code = (uint8_t *)(uintptr_t)site;
+    static const uint8_t kExpect[7] = {0x8B, 0x44, 0x88, 0x30, 0x83, 0xC0, 0x40};
+    if (memcmp(code, kExpect, 7) != 0) { logf("coop: muzzle follow: 00176c67 bytes mismatch - not installed"); return; }
+    g_mz_resume = site + 7;
+    code[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)coop_thunk_mz - (site + 5));
+    memcpy(code + 1, &rel, 4);
+    code[5] = 0x90; code[6] = 0x90;
+    logf("coop: muzzle follow installed at 00176c67 (the partner's muzzle flash frame follows the drawn gun)");
+}
 bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_yaw )
 {
     if (rb < 0x80000000 || rb >= 0x84000000 || ix < 0x80000000 || ix >= 0x84000000 || nb <= 0 || nb > 64) return false;
@@ -2685,14 +2833,23 @@ bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_
             // owner (20261115): "strafing to the left still doesn't rotate the legs" - the HANDGUN pose's gun points +54 deg
             // off the body: the twist room let the legs turn only 31 deg on a left strafe (the right side reached 90).
             // De-blade it the same way.
-            if (want == kHoldPoseT3 || (handgun && fabsf(57.2957795f * atan2f(want[24][0], want[24][2])) > 25.0f)) {
+            // owner (20261214, Naszran Foundry, G36): "the legs are turned on the side while they should point forward".
+            // The G36 is weapon type 4 there; its native pose holds the barrel +48 deg off the hips (the others within 20),
+            // and the legs stand at aim - that blade. Any pose whose BARREL (the axis the bend measures: the right hand's
+            // r0 + k1 r1 + k2 r2 plus the face-on yaw offset, per weapon type) is more than 25 deg off is de-bladed.
+            const bool axis4 = wtp == 4;   // the same keys as coop_bend_array (k1 -0.263, k2 0.050, +20 deg for type 4)
+            auto barrel_yaw = [axis4](const float *h) {
+                float k1 = axis4 ? -0.263f : 0.0f, k2 = axis4 ? 0.050f : 0.0f;
+                return 57.2957795f * atan2f(h[0] + k1 * h[4] + k2 * h[8], h[2] + k1 * h[6] + k2 * h[10]) + (axis4 ? 20.0f : 0.0f);
+            };
+            if (fabsf(barrel_yaw(want[24])) > 25.0f) {
                 // owner (play 20261114_151810): "strafing to the right rotates the upper body of the clone while it should
                 // stay on his player aim". This native pose is BLADED: its gun points -78 deg off the body (the others
                 // ~-20). The spine twist = (aim vs legs) - blade, capped at 90: a strafe (legs on the move, aim 90 off)
                 // asked up to 168 one way and the upper body stopped short of the aim. Turn the pose's upper body once,
                 // the way the runtime twist does (joints above 1.0 m about the vertical line through the pelvis), so its
                 // gun points straight ahead (0): a full sideways strafe then needs exactly the 90 cap either way.
-                float b0 = 57.2957795f * atan2f(cap[24][0], cap[24][2]);
+                float b0 = barrel_yaw(cap[24]);
                 float d = 0.0f - b0, a = d * 0.0174532925f, c = cosf(a), sn = sinf(a), pz = cap[1][14];
                 const float Y[3] = {0.0f, 1.0f, 0.0f};
                 // DE-BLADE SPREAD (owner two-PC play 20261129 on -105, handgun: "the torso is twisted too much on the right
@@ -2741,9 +2898,9 @@ bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_
                     turn_set(sarm, 10, 14, d * (1.0f - fsp[2]));
                 }
                 logf("coop: hold pose: type %d pose de-bladed %.1f -> %.1f (upper body turned %.1f; spine shares %.2f / %.2f / %.2f, arms + head 1)",
-                     wtp, b0, 57.2957795f * atan2f(cap[24][0], cap[24][2]), d, fsp[0], fsp[1], fsp[2]);
+                     wtp, b0, barrel_yaw(cap[24]), d, fsp[0], fsp[1], fsp[2]);
             }
-            g_hold_blade = 57.2957795f * atan2f(cap[24][0], cap[24][2]); g_hold_ok = 1;
+            g_hold_blade = barrel_yaw(cap[24]); g_hold_ok = 1;
             logf("coop: hold pose = BUILT-IN %s pose for weapon type %d (gun yaw (model) %.1f)", shotgun ? "SHOTGUN (pellets)" : (handgun ? "HANDGUN" : ((wtp == 4 || wtp == 1 || wtp == 3 || wtp == 5 || wtp == 6) ? "native" : "rifle")), wtp, g_hold_blade);
         }
     }
@@ -3350,6 +3507,7 @@ extern "C" void coop_after_bonepass(void)
             const volatile float *Fe = (const volatile float *)(uintptr_t)(g_p10_gdst + 0xA0);
             for (int k = 0; k < 3; k++) g_hand_world[k] = h24[12] * P[k] + h24[13] * P[4 + k] + h24[14] * P[8 + k] + Fe[k];
             g_hand_ok = 1; g_hand_ms = GetTickCount64();
+            coop_mz_follow(g_p10_gdst, h24);
         }
     }
     {   // COOP_GUN_MARK=1: world points for on-screen markers (ground-truth check of the gun axis)
