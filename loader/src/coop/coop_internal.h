@@ -30,6 +30,8 @@ struct g_hmap_t { uint32_t host, local, id, seq; };   // id / seq: the enemy and
 struct g_idhost_t { uint32_t id, host; };
 struct g_sp_led_t { uint32_t obj; uint32_t part; uint32_t cnt; };
 struct g_sp_host_led_t { uint32_t obj; uint32_t part; uint32_t cnt; };
+#define COOP_SPAWN_CTX_MAX 1024   // spawn points per level (enemy ids; was 128 - full late in mission 3, see coop.cpp)
+#define COOP_SP_LED_MAX 512       // spawn-count ledger entries per level (was 160)
 struct LastHit { uint32_t body; float dir[3], pt[3]; uint32_t cause; float bv[3][4]; uint32_t braw[7]; uint64_t ms; };
 struct KillDir { uint32_t id; float dir[3], pt[3]; uint32_t cause; float bv[3][4]; uint32_t braw[7]; };
 struct MeleeMsg { uint32_t host_body; float hv[4], dir[4]; float dmg; };
@@ -123,7 +125,7 @@ extern int g_ctx_wpn_n;
 extern uint32_t g_ctx_wpn_w;
 extern uint32_t g_class_objs[24];
 extern int g_class_objs_n;
-extern g_spawn_ctx_t g_spawn_ctx[128];
+extern g_spawn_ctx_t g_spawn_ctx[COOP_SPAWN_CTX_MAX];
 extern int g_spawn_ctx_n;
 extern g_spawn_pend_t g_spawn_pend[32];
 extern int g_spawn_pend_n;
@@ -132,9 +134,9 @@ extern int g_hmap_n;
 extern uint32_t g_hmap_w;
 extern g_idhost_t g_idhost[48];
 extern uint32_t g_idhost_w;
-extern g_sp_led_t g_sp_led[160];
+extern g_sp_led_t g_sp_led[COOP_SP_LED_MAX];
 extern int g_sp_led_n;
-extern g_sp_host_led_t g_sp_host_led[160];
+extern g_sp_host_led_t g_sp_host_led[COOP_SP_LED_MAX];
 extern int g_sp_host_led_n;
 extern int32_t g_sp_idx_part;
 extern LastHit g_lasthit[32];

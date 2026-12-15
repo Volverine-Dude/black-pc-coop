@@ -467,7 +467,8 @@ extern "C" void coop_log_pawn_def(void)
     if (ctx >= 0x80000000 && ctx < 0x84000000) {   // enemy identity: the ordinal of this spawn at its spawn point
         int k = -1;
         for (int i = 0; i < g_spawn_ctx_n; i++) if (g_spawn_ctx[i].ctx == ctx) k = i;
-        if (k < 0 && g_spawn_ctx_n < 128) { k = g_spawn_ctx_n++; g_spawn_ctx[k].ctx = ctx; g_spawn_ctx[k].count = 0; }
+        if (k < 0 && g_spawn_ctx_n < COOP_SPAWN_CTX_MAX) { k = g_spawn_ctx_n++; g_spawn_ctx[k].ctx = ctx; g_spawn_ctx[k].count = 0; }
+        if (k < 0) { static uint32_t fl; if ((fl++ % 50) == 0) logf("coop: enemy id: WARNING the spawn point table is full (%d) - spawn point %08x gets no counter (its enemies share one id)", g_spawn_ctx_n, ctx); }
         if (k >= 0) {
             g_spawn_ctx[k].count++;
             if (g_spawn_pend_n >= 32) { memmove(g_spawn_pend, g_spawn_pend + 1, 31 * sizeof g_spawn_pend[0]); g_spawn_pend_n = 31; }

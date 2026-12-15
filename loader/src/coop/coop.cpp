@@ -103,7 +103,13 @@ float coop_downed_pitch(void)
 EnId g_enid[48]; int g_enid_n;
  CtxWpn g_ctx_wpn[64]; int g_ctx_wpn_n; uint32_t g_ctx_wpn_w;
 uint32_t g_class_objs[24]; int g_class_objs_n;   // the class (brain) objects seen as spawn owners
-g_spawn_ctx_t g_spawn_ctx[128]; int g_spawn_ctx_n;
+// TABLE SIZES (two-PC play 20261214, mission 3, owner: "a few enemies desync ... duplicates take time to spawn"): the
+// spawn point table held 128 entries for the whole level; mission 3 uses more than 158 spawn points, the host passed 128
+// near its 4th checkpoint (~1870 s). A spawn point with no entry has no counter -> every enemy from it was named #1, so an
+// ENEMY MULTIPLIERS copy got its original's id on both copies: one death killed both bodies on the joiner, and the host
+// kept sending the survivor (its id on the dead list) -> the joiner built it, killed it at once, every 2 s (24 builds).
+// Now 1024 (COOP_SPAWN_CTX_MAX); the ledger 160 -> 512 (159 enemy spawner entries in that play alone). A full table logs.
+g_spawn_ctx_t g_spawn_ctx[COOP_SPAWN_CTX_MAX]; int g_spawn_ctx_n;
 g_spawn_pend_t g_spawn_pend[32]; int g_spawn_pend_n;
 g_hmap_t g_hmap[48]; int g_hmap_n; uint32_t g_hmap_w;   // joiner: host body -> our body
 g_idhost_t g_idhost[48]; uint32_t g_idhost_w;   // joiner: enemy id -> the host's CURRENT body (latest enemy packet)
@@ -115,8 +121,8 @@ g_idhost_t g_idhost[48]; uint32_t g_idhost_w;   // joiner: enemy id -> the host'
 // gate / the catch-up look the host's count up by OUR spawner's object + OUR indexed part. The object
 // addresses are the same on both copies; the part stamp defeats the slot-reuse aliasing. Cleared at
 // every level load / restart (coop_enid_reset).
-g_sp_led_t g_sp_led[160]; int g_sp_led_n;
-g_sp_host_led_t g_sp_host_led[160]; int g_sp_host_led_n;
+g_sp_led_t g_sp_led[COOP_SP_LED_MAX]; int g_sp_led_n;
+g_sp_host_led_t g_sp_host_led[COOP_SP_LED_MAX]; int g_sp_host_led_n;
 int32_t g_sp_idx_part = -9;   // the world part our spawn table was indexed from
 // KILL DIRECTION (play 20261113_191753: "enemies' death animation knockback is not synced to the joiner"):
 // the joiner's forced kill shot flew from the host's clone to the victim -> the ragdoll / death fell away
@@ -663,7 +669,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             }
             if (buf.magic == 0x50534C43 && r >= 12) {             // "CLSP" the host's spawn-count LEDGER
                 uint32_t ln = *(const uint32_t *)(buf.raw + 8);
-                if (g_cfg.coop_role == 2 && ln <= 160 && r >= (int)(12 + ln * 12)) { memcpy(g_sp_host_led, buf.raw + 12, ln * 12); g_sp_host_led_n = (int)ln; }
+                if (g_cfg.coop_role == 2 && ln <= COOP_SP_LED_MAX && r >= (int)(12 + ln * 12)) { memcpy(g_sp_host_led, buf.raw + 12, ln * 12); g_sp_host_led_n = (int)ln; }
                 continue;
             }
             if (buf.magic == 0x47544C43 && r >= 12) {             // "CLTG" the host's trigger activation counts
@@ -1624,7 +1630,7 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
         if (g_cfg.coop_role == 1 && g_sp_sync == 1 && g_sp_led_n) {   // CLSP: the host's spawn-count LEDGER (every 6th frame)
             static uint32_t sf;
             if ((sf++ % 6) == 3) {
-                struct { uint32_t magic, seq, n; struct { uint32_t obj, part, cnt; } e[160]; } sp2;
+                struct { uint32_t magic, seq, n; struct { uint32_t obj, part, cnt; } e[COOP_SP_LED_MAX]; } sp2;
                 sp2.magic = 0x50534C43; sp2.seq = n; sp2.n = (uint32_t)g_sp_led_n;
                 memcpy(sp2.e, g_sp_led, g_sp_led_n * 12);
                 sendto(g_coop_sock, (const char *)&sp2, 12 + g_sp_led_n * 12, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);

@@ -266,6 +266,7 @@ __declspec(naked) void coop_call_spawn()
     }
 }
 bool coop_copy_joiner_ok(uint32_t o);   // the enemy copies (below)
+int coop_copy_catchup_ms(void);
 void coop_copy_mark(uint32_t o);
 void coop_react_tick(void);   // the in-combat waits (below)
 void coop_spawn_force(void)
@@ -289,11 +290,15 @@ void coop_spawn_force(void)
             if (g_sp_host_led[k].obj == g_sp_obj[i] && (int32_t)g_sp_host_led[k].part == g_sp_idx_part) { hcnt = g_sp_host_led[k].cnt; break; }
         if (g_sp_cnt[i] >= hcnt) { behind[i] = 0; continue; }
         if (!behind[i]) behind[i] = now;
-        if (now - behind[i] < 1500 || now - last[i] < 500) continue;
+        if (now - last[i] < 500) continue;
         uint32_t o = g_sp_obj[i], cur = 0;
         if (!o || !coop_safe_copy(&cur, o + 0x24, 4)) continue;
         bool copy = false;
         if (cur && !g_sp_gone[i]) { uint32_t life = 0; if (!coop_safe_copy(&life, cur + 0x384, 4) || life == 0 || life == 1) { if (!coop_copy_joiner_ok(o)) continue; copy = true; } }   // its enemy still lives (unless the host made a copy)
+        // COPY POP-IN (two-PC play 20261214): a copy waited 1.5 s here on top of the host's own wait - every joiner copy came
+        // ~1.6 s after the host's. Our spawner does not fire by itself while its enemy lives, so a copy waits 0.4 s
+        // (COOP_COPY_CATCHUP_MS); a natural spawn keeps 1.5 s (the m1part double spawn below).
+        if (now - behind[i] < (uint64_t)(copy ? coop_copy_catchup_ms() : 1500)) continue;
         if (coop_pool_full()) {
             // gone1 (two-PC play 20261115 #9 OPEN): the catch-up used to give up SILENTLY while the pool was
             // full - the "missing enemies at the teleport" runs left no trace of WHY. Say it (every 10 s).
@@ -336,7 +341,7 @@ void coop_spawn_force(void)
 // x1.5 = a copy every 2nd spawn), Hard x2 (one per spawn), Black Ops x2.5 (one, then two, alternating); Easy none. The copy is the game's own
 // spawn FUN_001b3030 (ESI = spawner) - it does not touch the spawner's spawns-left (+0x2C, only its tick FUN_001b3070
 // counts down), so the mission's own enemies are unchanged; +0x24 then points at the copy. A copy waits until the enemy
-// before it has left the spawn point (1.5 m, at least 1.5 s; given up after 8 s if it stays) and until the entity pool
+// 0.3 s (COPY TIMING below; was: until the enemy before it had left the spawn point, 1.5 m / 1.5 s) and until the entity pool
 // has more than COOP_COPY_RESERVE (3; owner 20261120 "try reserve 3", was 4) free entries (given up after 30 s). Copies are counted like any spawn, so the
 // spawn-count ledger carries them to the joiner: there a spawner behind the host while its enemy still lives spawns its
 // copy the same way (the same spawner -> the same (ctx, ordinal) id). Cleared at part switches and level loads.
@@ -457,9 +462,45 @@ bool coop_copy_reuse_test(void)
     if (t < 0) { char e[8] = {0}; t = GetEnvironmentVariableA("COOP_COPY_REUSE_TEST", e, sizeof e) && e[0] == '1'; if (t) logf("coop: copies: COOP_COPY_REUSE_TEST - the kill test takes the originals of planned copies; each copy is staged as a same-address respawn"); }
     return t == 1 && g_cfg.coop_role == 1;
 }
-// has the enemy before the copy left the spawn point? (or gone / 8 s passed)
+// COPY TIMING (two-PC play 20261214, owner: "enemy duplicates take time to spawn leaving the player with enough time to
+// see them pop out of nowhere"): a copy waited until its original had walked 1.5 m off the spawn point (at least 1.5 s;
+// median 1.52 s, 30 of 141 over 3 s) - by then the original was in sight and the player looking that way. The wait kept
+// two soldiers off one spot; ENEMY SPACING (20261205) now moves them apart every frame. A copy is made 0.3 s after its
+// original (COOP_COPY_DELAY_MS, both roles); a copy still waiting after 1 s (no free pool entry) is made only when its
+// spawn point is out of both players' view (coop_copy_in_view). COOP_COPY_LEAVE=1 = the old walk-off rule.
+static int coop_env_ms(const char *name, int def)
+{
+    char e[16] = {0};
+    return GetEnvironmentVariableA(name, e, sizeof e) ? atoi(e) : def;
+}
+int coop_copy_delay_ms(void) { static int v = -1; if (v < 0) { v = coop_env_ms("COOP_COPY_DELAY_MS", 300); if (v < 0) v = 0; } return v; }
+int coop_copy_catchup_ms(void) { static int v = -1; if (v < 0) { v = coop_env_ms("COOP_COPY_CATCHUP_MS", 400); if (v < 0) v = 0; } return v; }
+static bool coop_copy_leave_rule(void) { static int v = -1; if (v < 0) v = coop_env_ms("COOP_COPY_LEAVE", 0) == 1; return v == 1; }
+// is the copy's spawn point in a player's sight? (the host player and the joiner's clone: within 80 m and 75 deg of the
+// way they look, or within 4 m; walls are not tested - a hidden spot in front of a player waits too)
+static bool coop_copy_in_view(const CopyJob *j)
+{
+    uint32_t me = (g_coop_last_ctrl >= 0x80000000 && g_coop_last_ctrl < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(g_coop_last_ctrl + 0x8C) : 0;
+    const uint32_t who[2] = {me, g_p10_gdst};
+    for (int w = 0; w < 2; w++) {
+        uint32_t b = who[w], vt = 0;
+        if (b < 0x80000000 || b >= 0x84000000 || !coop_safe_copy(&vt, b, 4) || vt != 0x0028C1E8) continue;
+        float p[3], L[3], F[3];
+        if (!coop_safe_copy(p, b + 0xA0, 12) || !coop_safe_copy(L, b + 0xF0, 12) || !coop_safe_copy(F, b + 0x90, 12)) continue;
+        float dx = j->at[0] - p[0], dz = j->at[2] - p[2], d = sqrtf(dx * dx + dz * dz);
+        if (d < 4.0f) return true;
+        if (d > 80.0f) continue;
+        float lx = L[0], lz = L[2], ll = sqrtf(lx * lx + lz * lz);
+        if (!(ll > 0.1f)) { lx = F[0]; lz = F[2]; ll = sqrtf(lx * lx + lz * lz); }
+        if (!(ll > 0.1f)) return true;   // no direction: assume it sees the spot
+        if ((dx * lx + dz * lz) / (d * ll) > 0.2588f) return true;   // cos 75 deg
+    }
+    return false;
+}
+// is the copy ready? (COOP_COPY_LEAVE=1: has the enemy before the copy left the spawn point? or gone / 8 s passed)
 int coop_copy_ready(CopyJob *j, uint64_t now)
 {
+    if (!coop_copy_leave_rule()) return now - j->born >= (uint64_t)coop_copy_delay_ms() ? 1 : 0;
     if (now - j->born < 1500) return 0;
     uint32_t b = j->last_body; float hp = 0.0f; uint32_t life = 2;
     if (b && coop_safe_copy(&hp, b + 0x2F0, 4) && coop_safe_copy(&life, b + 0x384, 4) && hp > 0.0f && life <= 1) {
@@ -488,7 +529,7 @@ void coop_copy_step(void)   // HOST: make the planned copies
         int r = coop_copy_ready(j, now);
         if (r < 0 || now - j->born > 30000) {
             g_copy_dropped += j->pend;
-            logf("coop: copies: spawner %08x - %u planned cop%s dropped (%s)", j->obj, j->pend, j->pend == 1 ? "y" : "ies", r < 0 ? "its enemy stays on the spawn point" : "no free pool entry for 30 s");
+            logf("coop: copies: spawner %08x - %u planned cop%s dropped (%s)", j->obj, j->pend, j->pend == 1 ? "y" : "ies", r < 0 ? "its enemy stays on the spawn point" : "no free pool entry, or its spawn point in view, for 30 s");
             j->pend = 0; continue;
         }
         if (!r) continue;
@@ -506,13 +547,17 @@ void coop_copy_step(void)   // HOST: make the planned copies
             continue;
         }
         if (!coop_spawner_live(j->obj)) continue;
+        if (now - j->born > 1000 && !coop_copy_leave_rule() && coop_copy_in_view(j)) {   // late (the pool waited): not in sight
+            static uint64_t vl; if (now - vl > 5000) { vl = now; logf("coop: copies: spawner %08x - a late copy waits: its spawn point is in a player's view (%.1f s after the original)", j->obj, (now - j->born) * 0.001f); }
+            continue;
+        }
         j->copy_body = 0;
         uint32_t nb = coop_copy_spawn(j->obj);
         j->pend--;
         if (!nb) { g_copy_dropped++; logf("coop: copies: spawner %08x refused the copy", j->obj); continue; }
         j->copy_body = nb;
         g_copy_made++;
-        logf("coop: copies: spawner %08x made the copy %08x (%u made, %u dropped; %d free pool entries before)", j->obj, nb, g_copy_made, g_copy_dropped, fr);
+        logf("coop: copies: spawner %08x made the copy %08x (%u made, %u dropped; %d free pool entries before; %.2f s after the original)", j->obj, nb, g_copy_made, g_copy_dropped, fr, (now - j->born) * 0.001f);
         if (coop_copy_reuse_test()) for (int k = 0; k < g_sp_n; k++) if (g_sp_obj[k] == j->obj) {   // test: stage a same-address respawn
             logf("coop: copies: TEST - spawner #%d %08x staged as if its dead enemy had been %08x (walk: last %08x -> %08x, gone 1)", k, j->obj, nb, g_sp_last[k], nb);
             g_sp_last[k] = nb; g_sp_gone[k] = 1;
@@ -617,7 +662,8 @@ void coop_spawn_track(void)   // both roles: count each spawner's spawns (+0x24 
             {   // the ledger (both roles; only the host's is sent): the counts survive part switches (see the block at the top)
                 int q = -1;
                 for (int k = 0; k < g_sp_led_n; k++) if (g_sp_led[k].obj == o && (int32_t)g_sp_led[k].part == lpart) { q = k; break; }
-                if (q < 0 && g_sp_led_n < 160) { q = g_sp_led_n++; g_sp_led[q].obj = o; g_sp_led[q].part = (uint32_t)lpart; g_sp_led[q].cnt = 0; }
+                if (q < 0 && g_sp_led_n < COOP_SP_LED_MAX) { q = g_sp_led_n++; g_sp_led[q].obj = o; g_sp_led[q].part = (uint32_t)lpart; g_sp_led[q].cnt = 0; }
+                if (q < 0) { static uint32_t fl; if ((fl++ % 50) == 0) logf("coop: spawn sync: WARNING the spawn-count ledger is full (%d) - spawner %08x part %d not counted", g_sp_led_n, o, lpart); }
                 if (q >= 0 && g_sp_led[q].cnt < 255) g_sp_led[q].cnt++;
             }
             if (carry) logf("coop: spawn sync: JOINER spawner #%d %08x made %08x - the spawn owed from part %d", i, o, b, lpart);
@@ -1774,6 +1820,13 @@ uint32_t coop_build_missing(const EnemyRec &r)
         logf("coop: build missing: %s (weapon: %s)", on ? "ON" : "OFF", wpn ? "the host's" : "the common rifle");
     }
     if (!on || g_cfg.coop_role != 2 || !r.id || !(r.hp > 0.0f) || !g_p10_done) return 0;
+    {   // BACKSTOP (two-PC play 20261214): an id on the host's dead list is never built - the build would die in the same
+        // frame (step 1b of the enemy tick) and come back 2 s later. Its cause (two host bodies with one id) is fixed by the
+        // table sizes (coop.cpp); this line says if it ever happens again.
+        bool dead = false;
+        for (int k = 0; k < 64; k++) if (g_dead_ids[k] == r.id) dead = true;
+        if (dead) { static uint32_t dl; if ((dl++ % 50) == 0) logf("coop: build missing: host enemy %08x (id %08x) is alive in the host's list but its id is on the host's dead list - not built (%u so far)", r.body, r.id, dl); return 0; }
+    }
     if (g_bb_seq == g_load_seq) for (int i = 0; i < g_bb_n; i++) if (g_bb[i].done && g_bb[i].id == r.id) return 0;   // hidden: its part is gone here
     struct Miss { uint32_t id; uint64_t first, tried; };
     static Miss ms[32]; static uint32_t mw, seen_seq = 0xFFFFFFFF;
@@ -2151,6 +2204,15 @@ void coop_enid_update(uint32_t pobj)
         }
         static int il;
         if (il++ < 80) logf("coop: enemy id: body %08x = spawn point %08x #%u -> id %08x (%s)", b, cx, ord, e.id, how);
+        {   // ID CHECK (two-PC play 20261214, see TABLE SIZES in coop.cpp): a fallback name or an id another live body
+            // carries is what made copies share their original's id - logged past the 80-line cap above
+            uint32_t other = 0;
+            for (int q = 0; q < g_enid_n && !other; q++) if (q != slot && g_enid[q].live && !g_enid[q].built && g_enid[q].id == e.id) other = g_enid[q].body;
+            static uint32_t dl;
+            if ((other || how[0] == 'f') && dl++ < 200)
+                logf("coop: enemy id: %s - body %08x = spawn point %08x #%u -> id %08x (%s %08x; %d spawn points known)", other ? "DUPLICATE" : "fallback",
+                     b, cx, ord, e.id, other ? "also on live body" : "no other body", other, g_spawn_ctx_n);
+        }
     }
 }
 void coop_enemy_send(uint32_t pobj, uint32_t seq)
