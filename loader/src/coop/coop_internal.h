@@ -219,6 +219,7 @@ extern uint32_t g_peer_area[2];
 extern uint64_t g_peer_area_ms;
 extern uint64_t g_cp_area_sent_ms;
 extern bool g_adv_lag;
+extern uint32_t g_cp_gen;
 extern uint64_t g_part_ms;
 int32_t coop_world_part();
 uint32_t coop_sync_tag(int n);

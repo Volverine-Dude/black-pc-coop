@@ -355,6 +355,7 @@ uint32_t g_peer_area[2];             // the partner's CURRENT AREA id (world+0x5
 uint64_t g_peer_area_ms;             // when it arrived (the adopt after a teleport: fresh < 2 s)
 uint64_t g_cp_area_sent_ms;          // our last area-id CLPA send (the area-change rate limit)
 bool g_adv_lag;                      // our part advanced to one the partner already had: the partner went first
+uint32_t g_cp_gen;                   // bumped by every level prepare that restarts the part bookkeeping (a new level AND a restart)
 uint64_t g_part_ms;                  // when our last section (level part) was set up
 // Two-PC play 20261115 #8 (mission 3, level id 5): the ADVANCE (world part + 1) came 15-22 s before the SECTION start
 // there, and the new part's spawners ran in between - with the tables dropped at the advance both copies spawned on

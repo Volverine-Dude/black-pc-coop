@@ -195,6 +195,15 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
     if (g_watch_host_on) { last_ms = now; return; }   // COOP_WATCH_HOST: the camera is on an enemy - the ride waits
     // the level must be the route's: start only when we stand within 30 m of its first point
     static int started = 0;
+    {   // COOP_ROUTE_RERUN=1 (test, 20261216 restart + part-switch runs): a restart / new level (g_cp_gen) starts the ride over
+        // from the route's first point once we stand there again
+        static int rerun = -1; static uint32_t ride_gen = 0xFFFFFFFF;
+        if (rerun < 0) { char e[8] = {0}; rerun = GetEnvironmentVariableA("COOP_ROUTE_RERUN", e, sizeof e) && e[0] == '1'; }
+        if (rerun && ride_gen != g_cp_gen) {
+            if (ride_gen != 0xFFFFFFFF && started) { started = 0; arrived = 0; dist = 0.0f; logf("coop: route: a restart - the ride starts over (COOP_ROUTE_RERUN)"); }
+            ride_gen = g_cp_gen;
+        }
+    }
     if (!started) {
         float dx = f[0] - pts[0][0], dy = f[1] - pts[0][1], dz = f[2] - pts[0][2];
         if (dx * dx + dy * dy + dz * dz > 900.0f) {

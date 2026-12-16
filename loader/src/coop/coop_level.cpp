@@ -1412,6 +1412,31 @@ void coop_trig_step(uint32_t obj)
             uint32_t c2 = g_p10_gdst;
             if (c2 >= 0x80000000 && c2 < 0x84000000) coop_safe_copy(g_part_by_joiner_at, c2 + 0xA0, 12);
             logf("coop: level part: the switch to the next part was asked for at the JOINER's position (request %u)", *(volatile uint32_t *)(uintptr_t)(world + 0x5AE8));
+            // THE JOINER CROSSED FIRST - MOVE THE HOST NOW (two-PC play 20261216, after a checkpoint restart: "he didnt teleport the
+            // host to a part switch"; local rp1 at 388.55 s reproduced it). The part-switch teleport came only from the joiner's CLPA
+            // (coop_part_step, "the partner is at part N, we had not switched yet"), i.e. only when that packet beat this test of the
+            // joiner's feet. When this test is first, our world advances on its own: the switching-state teleport then waits for no
+            // slot loading, and meanwhile this same test at the joiner's feet makes the ENTER request (request 2, 3.1 s later) - the
+            // host's section starts where it stands and no rule moves it. A request 1 (the ADVANCE) asked for here IS the joiner at
+            // the boundary: the move happens now, before our advance, as it does when the CLPA comes first (same gates: not downed,
+            // 8 s since the last move, more than 3 m from the partner and not already standing on the next part's ground).
+            uint32_t ctrl = g_coop_last_ctrl, po = 0;
+            uint64_t nowm = GetTickCount64();
+            int32_t curp = *(volatile int32_t *)(uintptr_t)(world + 0x5AF0);
+            if (ctrl >= 0x80000000 && ctrl < 0x84000000) coop_safe_copy(&po, ctrl + 0x8C, 4);
+            if (*(volatile uint32_t *)(uintptr_t)(world + 0x5AE8) == 1 && !g_coop_downed && g_coop_host_pawn_ok && nowm - g_cp_moved_ms > 8000 &&
+                po >= 0x80000000 && po < 0x84000000) {
+                const volatile float *f = (const volatile float *)(uintptr_t)(po + 0xA0);
+                float pf[3] = {g_coop_host_pawnmat[12], g_coop_host_pawnmat[13], g_coop_host_pawnmat[14]};
+                float dx = f[0] - pf[0], dy = f[1] - pf[1], dz = f[2] - pf[2];
+                if (dx * dx + dy * dy + dz * dz >= 9.0f && !coop_same_part(po, curp + 1, "joiner's switch")) {
+                    logf("coop: level part: the JOINER reached the switch to part %d (ours %d) first - teleported to the partner", curp + 1, curp);
+                    coop_respawn_at(pf, g_coop_host_yaw, false);
+                    g_cp_moved_ms = nowm;
+                    strncpy(g_coop_info_msg, "GETTING TOO FAR - TELEPORTED TO YOUR PARTNER", sizeof g_coop_info_msg - 1);
+                    g_coop_info_msg_until = nowm + 4000;
+                }
+            }
         }
     } else {
         static uint64_t owed_ms;
@@ -2508,8 +2533,8 @@ void coop_part_step()
                 // stood 200 m back; the teleport waited for the joiner's SECTION, 21 s later - the host fell through the
                 // void meanwhile. Each copy tells the other its world part when it changes ("CLPA"); when ours advances to
                 // a part the partner already reported, the partner went first and we lag (g_adv_lag).
-                static int32_t last_cur = -1; static uint32_t last_seq = 0xFFFFFFFF;
-                if (last_seq != g_load_seq) { last_seq = g_load_seq; last_cur = -1; }
+                static int32_t last_cur = -1; static uint32_t last_seq = 0xFFFFFFFF, last_gen = 0xFFFFFFFF;
+                if (last_seq != g_load_seq || last_gen != g_cp_gen) { last_seq = g_load_seq; last_gen = g_cp_gen; last_cur = -1; }   // a restart too (no load: g_load_seq stays)
                 // the CURRENT AREA id rides with CLPA too (20261116 #28: after a teleport the partner's area id is
                 // adopted - both copies stand in the same spot). Sent on the part change AND when the area changes.
                 static uint32_t last_a0 = 0; static uint32_t last_a1 = 0; static bool area_ok = false;
@@ -2524,9 +2549,17 @@ void coop_part_step()
                     // test (cur0 != last_cur), so CLPA went out only with a valid area id, i.e. never. The part change is
                     // taken first.
                     bool part_changed = cur0 != last_cur;
-                    g_adv_lag = last_cur >= 0 && cur0 > last_cur && g_cp_peer_part >= cur0;
+                    // WHO WENT FIRST (two-PC play 20261216, host 804.8 s after a checkpoint restart, owner: "he didn't teleport the host
+                    // to a part switch"): the host's own test of the part trigger at the JOINER's feet (coop_trig_step, "asked for at
+                    // the JOINER's position") advanced our world 83 ms before the joiner's CLPA arrived - its own copy of the trigger
+                    // had not fired (it advanced only on our CLPA) - so this read "we went first" and no rule moved the host. The
+                    // normal switches only teleported because the CLPA happened to arrive in the same frame. An advance the joiner's
+                    // position asked for IS the joiner going first, whatever the packet order.
+                    bool by_joiner = g_cfg.coop_role == 1 && g_part_by_joiner_ms && now - g_part_by_joiner_ms < 2000;
+                    g_adv_lag = last_cur >= 0 && cur0 > last_cur && (g_cp_peer_part >= cur0 || by_joiner);
+                    if (last_cur >= 0 && cur0 > last_cur) g_part_by_joiner_ms = 0;   // used by this advance
                     if (last_cur >= 0 && cur0 != last_cur) logf("coop: level part: our world advanced to part %d (the partner's: %d) - %s", cur0, g_cp_peer_part,
-                                            g_adv_lag ? "the partner went first" : "we went first");
+                                            !g_adv_lag ? "we went first" : g_cp_peer_part >= cur0 ? "the partner went first" : "the partner went first (asked for at the JOINER's position)");
                     if (area_changed) { last_a0 = cur_a0; last_a1 = cur_a1; g_cp_area_sent_ms = now; }
                     if (cur0 != last_cur) last_cur = cur0;
                     if (g_coop_sock != INVALID_SOCKET && (area_ok || part_changed)) {
@@ -2536,7 +2569,7 @@ void coop_part_step()
                 }
             }
             if (cur0 != g_cp_part) {
-                static int32_t noted = -1;
+                static int32_t noted = -1; static uint32_t noted_gen = 0xFFFFFFFF;
                 static uint64_t switch_ms;   // when this advance was first seen (the ENTER fallback below)
                 static uint32_t switch_moves;   // teleports made during this switching state: repeats need real distance
                 {   static uint64_t tl; if (now - tl > 2000) { tl = now;
@@ -2544,18 +2577,23 @@ void coop_part_step()
                          *(volatile uint32_t *)(uintptr_t)(W0 + 0x5AE0), *(volatile uint32_t *)(uintptr_t)(W0 + 0x5AE8),
                          *(volatile uint32_t *)(uintptr_t)(W0 + 0x49D0), *(volatile int32_t *)(uintptr_t)(W0 + 0x49D8), *(volatile uint8_t *)(uintptr_t)(W0 + 0x4A08),
                          *(volatile uint32_t *)(uintptr_t)(W0 + 0x5250), *(volatile int32_t *)(uintptr_t)(W0 + 0x5258), *(volatile uint8_t *)(uintptr_t)(W0 + 0x5288)); } }
-                if (noted != cur0) {
-                    noted = cur0;
+                // A RESTART replays the same switch (two-PC play 20261216: the host's 2 -> 3 at 752.7 s, then again at 804.8 s after a
+                // checkpoint restart): noted stayed 3 from the first run, so the second one kept switch_ms (and switch_moves) of the
+                // first - the 10-s ENTER fallback below took it as overdue and made the host's own ENTER request 0.23 s after the
+                // advance, 83 ms before the joiner's section arrived, and the "partner a section ahead -> teleport" rule never ran.
+                // A restart prepares the level again (g_cp_gen) without a level load, so noted is per prepare too.
+                if (noted != cur0 || noted_gen != g_cp_gen) {
+                    noted = cur0; noted_gen = g_cp_gen;
                     switch_ms = now;
                     switch_moves = 0;
                     logf("coop: level part: the game switches part %d -> %d here (our section %u) - sync tables dropped until the section starts", g_cp_part, cur0, g_cp_sec);
                 }
                 {
-                    static int32_t dropped_for = -9; static uint32_t dropped_seq = 0xFFFFFFFF;
+                    static int32_t dropped_for = -9; static uint32_t dropped_seq = 0xFFFFFFFF, dropped_gen = 0xFFFFFFFF;
                     bool ld = false;
                     for (int k = 0; k < 2; k++) if (coop_slot_loading(W0, k)) ld = true;
-                    if (dropped_for != cur0 || dropped_seq != g_load_seq || ld) {   // indexed again once the advance has loaded
-                        dropped_for = cur0; dropped_seq = g_load_seq;
+                    if (dropped_for != cur0 || dropped_seq != g_load_seq || dropped_gen != g_cp_gen || ld) {   // indexed again once the advance has loaded
+                        dropped_for = cur0; dropped_seq = g_load_seq; dropped_gen = g_cp_gen;
                         coop_spawn_gap_snapshot();   // teleport window: keep the pre-drop +0x24 baseline (the re-drops while a slot loads keep the first)
                         coop_supp_flush("part switch");
                         g_trig_T = 0; g_trig_n = 0; g_sp_T = 0; g_sp_n = 0; g_part_ms = now; g_trig_gap_arm = true;
@@ -3004,7 +3042,7 @@ extern "C" void coop_level_prepare(uint32_t obj)
         coop_clone_state_reset();
         g_pawncap_n = 0;
         coop_enid_reset();
-        g_cp_sec = 0; g_cp_peer_sec = 0; g_cp_part = -1; g_cp_peer_part = -1; g_adv_lag = false;   // checkpoint section numbers start again
+        g_cp_sec = 0; g_cp_peer_sec = 0; g_cp_part = -1; g_cp_peer_part = -1; g_adv_lag = false; g_cp_gen++; g_part_by_joiner_ms = 0;   // checkpoint section numbers start again (g_cp_gen: coop_part_step's own state too)
         // rc1: the trigger / spawn sync tables stayed indexed (same table pointer 0x2D45D0) -> the joiner's
         // level-start triggers (the intro script) and its first spawns were held as requests to the host,
         // which was still in its intro: the intro message came 15 s late and spawn #3/#4 (the clone's chained
@@ -3052,7 +3090,7 @@ extern "C" void coop_level_prepare(uint32_t obj)
         g_pawncap_n = 0;
         coop_enid_reset();          // enemy identity: spawn-point counters and ids start fresh in every level
         g_gaps_n = 0;               // a fresh level: a pending teleport-window baseline is meaningless
-        g_cp_sec = 0; g_cp_peer_sec = 0; g_cp_part = -1; g_cp_peer_part = -1; g_adv_lag = false;   // checkpoint section numbers start again
+        g_cp_sec = 0; g_cp_peer_sec = 0; g_cp_part = -1; g_cp_peer_part = -1; g_adv_lag = false; g_cp_gen++; g_part_by_joiner_ms = 0;   // checkpoint section numbers start again (g_cp_gen: coop_part_step's own state too)
         // two-PC play 20261117 (owner: "we died, the host restarted, after both restarted the enemies no longer synced for
         // the joiner"): the restart came through THIS branch ("level load #3", not the RESTART one above) and the trigger /
         // spawn tables stayed indexed (the same table pointer 0x2D45D0 after the reload) with the first attempt's counts:
@@ -3626,6 +3664,32 @@ void coop_sync_flush(const char *why)
 // 0x40000000 | type check << 16 | pool << 15 | slot. The joiner takes the same slot of its pool when the class and the type
 // check agree, wherever the piece flew; otherwise the position search as before.
 static uint32_t coop_pk_type_chk(uint32_t pc) { uint32_t ty = 0; coop_safe_copy(&ty, pc + 0x118, 4); return (ty >> 4) & 0x3FFF; }
+// ONLY A LIVE POOL PIECE TAKES THE HOST'S HIT (two-PC play 20261216, joiner AV 0x000E120F: the physics contact pass FUN_000e0aa0
+// wrote [[record +0x30] +0xB4] +0x3D with pool piece 80bb61a0's +0xB4 = 0 - a physics record still bound to a piece that had none).
+// A pool slot (wld +0x5AFC / +0x5B04, stride 0x1E0) is the game's only while ALLOCATED (+0x1D0, FUN_001e4690 sets it, FUN_001d0310
+// clears it when it recycles) and IN THE WORLD (+0x13B, cleared by FUN_001ce270 - which also frees the physics record). The type
+// word +0x118 our slot check compared OUTLIVES both: a slot the joiner had freed (or never used, the pools diverge - each copy
+// breaks its own debris) still matched, and the host's blast (vt+0x2C FUN_001e8d80 -> FUN_001ddf50) bound a NEW physics record
+// to it (+0xB4 == 0 -> FUN_000e0820). The game never releases what it does not own: FUN_001d03e0 / FUN_001ce270 only touch live
+// slots, and the next allocation of that slot (the free path: no release) reset +0xB4 to 0 in FUN_001d9210 - the orphaned record
+// kept pointing at the piece until the contact pass dereferenced it. So a pool piece that is not live here is no piece at all:
+// not a target by its slot, not a search result, not a remembered match.
+static bool coop_pk_pool_slot(uint32_t a)
+{
+    uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, pl[4] = {0, 0, 0, 0};
+    if (wld < 0x80000000 || wld >= 0x84000000 || !coop_safe_copy(pl, wld + 0x5AFC, 16)) return false;
+    for (int j = 0; j < 2; j++) if (pl[2 * j] && pl[2 * j + 1] <= 512 && a >= pl[2 * j] && a < pl[2 * j] + pl[2 * j + 1] * 0x1E0) return true;
+    return false;
+}
+static bool coop_pk_live(uint32_t a)   // a piece the game owns here: any level-part piece, a pool piece only while live
+{
+    uint32_t vt = 0;
+    if (!coop_safe_copy(&vt, a, 4) || vt != 0x0028ECA8) return false;
+    if (!coop_pk_pool_slot(a)) return true;
+    uint8_t alloc = 0, inworld = 0;
+    coop_safe_copy(&alloc, a + 0x1D0, 1); coop_safe_copy(&inworld, a + 0x13B, 1);
+    return alloc && inworld;
+}
 static uint32_t coop_pk_pool_index_of(uint32_t pc)
 {
     static int on = -1; if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_PIECE_POOL_SLOT", e, sizeof e) && e[0] == '0'); if (!on) logf("coop: piece host: pool pieces by POSITION only (COOP_PIECE_POOL_SLOT=0)"); }
@@ -3650,6 +3714,11 @@ static uint32_t coop_pk_pool_by_index(uint32_t pidx)
     uint32_t a = arr + k * 0x1E0;
     if (!coop_safe_copy(&vt, a, 4) || vt != 0x0028ECA8 || coop_pk_type_chk(a) != ((pidx >> 16) & 0x3FFF)) {
         static int nr; if (nr++ < 10) logf("coop: piece host: pool %u slot %u here (%08x) is not the host's piece yet (vt %08x, type check %04x, host's %04x)", j, k, a, vt, coop_pk_type_chk(a), (pidx >> 16) & 0x3FFF);
+        return 0;
+    }
+    if (!coop_pk_live(a)) {   // the same type, but a FREE slot here (see coop_pk_live): no piece to hit
+        uint8_t al = 0, iw = 0; coop_safe_copy(&al, a + 0x1D0, 1); coop_safe_copy(&iw, a + 0x13B, 1);
+        static int nd; if (nd++ < 20) logf("coop: piece host: pool %u slot %u here (%08x) is not live (allocated %u, in the world %u) - not the host's piece, no hit", j, k, a, al, iw);
         return 0;
     }
     static int nf; if (nf++ < 20) logf("coop: piece host: the host's pool %u slot %u -> ours %08x by its slot", j, k, a);
@@ -3819,14 +3888,14 @@ static uint32_t coop_pk_find(const float pos[3])
     {   // the world's two piece pools (+0x5AFC / +0x5B04 = {array, count}, stride 0x1E0; FUN_001d9150)
         uint32_t wld = *(volatile uint32_t *)(uintptr_t)0x2D45D4, pl[4] = {0, 0, 0, 0};
         if (wld >= 0x80000000 && wld < 0x84000000 && coop_safe_copy(pl, wld + 0x5AFC, 16))
-            for (int j = 0; j < 2; j++) for (uint32_t k = 0; pl[2 * j] && k < pl[2 * j + 1] && k < 512; k++) try_piece(pl[2 * j] + k * 0x1E0);
+            for (int j = 0; j < 2; j++) for (uint32_t k = 0; pl[2 * j] && k < pl[2 * j + 1] && k < 512; k++) if (coop_pk_live(pl[2 * j] + k * 0x1E0)) try_piece(pl[2 * j] + k * 0x1E0);
     }
     for (int i = 0; i < g_ph_seen_n; i++) {
         const PieceSeen &s = g_ph_seen[i];
         float dx = s.pos[0] - pos[0], dy = s.pos[1] - pos[1], dz = s.pos[2] - pos[2], d = dx * dx + dy * dy + dz * dz;
         if (d >= bd) continue;
         uint32_t vt = 0; float q[3];
-        if (!coop_safe_copy(&vt, s.addr, 4) || vt != 0x0028ECA8 || !coop_safe_copy(q, s.addr + 0xA0, 12)) continue;   // freed / reused
+        if (!coop_safe_copy(&vt, s.addr, 4) || vt != 0x0028ECA8 || !coop_pk_live(s.addr) || !coop_safe_copy(q, s.addr + 0xA0, 12)) continue;   // freed / reused
         float ex = q[0] - pos[0], ey = q[1] - pos[1], ez = q[2] - pos[2];
         if (ex * ex + ey * ey + ez * ez >= 0.4f * 0.4f) continue;
         bd = d; best = s.addr;
@@ -3883,7 +3952,7 @@ void coop_pk_step(void)
             }
             for (int h = 0; h < 128 && !found; h++) if (hit_map[h].host == m.prop && hit_map[h].ours) {   // matched before: check it still is
                 uint32_t vt = 0; float q[3];
-                if (coop_safe_copy(&vt, hit_map[h].ours, 4) && vt == 0x0028ECA8 && coop_safe_copy(q, hit_map[h].ours + 0xA0, 12) &&
+                if (coop_safe_copy(&vt, hit_map[h].ours, 4) && vt == 0x0028ECA8 && coop_pk_live(hit_map[h].ours) && coop_safe_copy(q, hit_map[h].ours + 0xA0, 12) &&
                     (q[0] - m.pos[0]) * (q[0] - m.pos[0]) + (q[1] - m.pos[1]) * (q[1] - m.pos[1]) + (q[2] - m.pos[2]) * (q[2] - m.pos[2]) < 0.16f) found = hit_map[h].ours;
                 else hit_map[h].host = 0;
             }
@@ -3936,7 +4005,7 @@ void coop_pk_step(void)
             g_prr_fn = *(volatile uint32_t *)(uintptr_t)(0x0028ECA8 + slot); g_prr_ecx = found;
             coop_rng_force_begin(m);   // roll sync: the host's answers to this hit's chance rolls (all its repeats)
             g_ph_replay = 1; g_pr_replay = 1;
-            for (uint32_t r = 0; r < reps; r++) { uint32_t vt = 0; if (!coop_safe_copy(&vt, found, 4) || vt != 0x0028ECA8) break; coop_thunk_prop_replay(); }
+            for (uint32_t r = 0; r < reps; r++) { if (!coop_pk_live(found)) break; coop_thunk_prop_replay(); }   // a repeat may have freed it
             g_pr_replay = 0; g_ph_replay = 0;
             coop_rng_force_end(m, found, true);
             g_ph_stats[2]++;
