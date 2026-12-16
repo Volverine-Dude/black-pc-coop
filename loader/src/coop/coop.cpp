@@ -1523,7 +1523,10 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
         {   // the partner-model clips: our sprint and our reload (the weapon state machine's 4)
             uint32_t Wa = (obj >= 0x80000000 && obj < 0x84000000) ? *(volatile uint32_t *)(uintptr_t)(obj + 0x278 + 0x28) : 0;
             int wst = (Wa >= 0x80000000 && Wa < 0x84000000) ? *(volatile int *)(uintptr_t)(Wa + 0xD8) : 0;
-            pkt.anim = (g_coop_sprinting ? 1u : 0u) | (wst == 4 ? 2u : 0u);
+            // the reload bit: state 4 (a magazine) or 5 / 6 (a shell-by-shell reload: FUN_001bb340 starts it at 5 when the gun's
+            // definition has +199 set, 6 loads a shell each loop until +0x101 is used up, 8 ends it) - owner play on -231: "shotgun
+            // reload animation never trigger" (the shotgun never entered state 4)
+            pkt.anim = (g_coop_sprinting ? 1u : 0u) | ((wst == 4 || wst == 5 || wst == 6) ? 2u : 0u);
             if (Wa >= 0x80000000 && Wa < 0x84000000 && *(volatile uint8_t *)(uintptr_t)(Wa + 0x108)) pkt.anim |= 4u;   // our weapon is SILENCED
             { pkt.anim |= (uint32_t)(coop_fp_bank_index(Wa) & 0xFF) << 16; }   // our gun's bank (its silenced shot on the partner's copy)
             // owner 20261120: "sync the model with the crouch status of each player" - our controller +0x40 = crouching

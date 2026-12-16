@@ -2436,6 +2436,106 @@ void coop_left_hand_under(float (*bent)[16])
              dn, fw, sd, d, a + b, len(g));
     }
 }
+// RIFLE BUTT STRIKE (owner 20261215 on -231: "the shield bash is a bit ridiculous now"; "make the rifle butt one anyway";
+// on the first version: "Thrust stock forward"). Procedural, on top of whatever the partner holds (the hold pose, the aim
+// bend, the handgun grip):
+//  - the upper body (bone 11 and above) LEANS across the aim and TWISTS about bone 11 (wind-up back, strike forward)
+//  - the GUN moves as one piece about the midpoint of the hands (23, 24): it tips barrel-up and BACK so the stock points
+//    forward, and is pulled back on the wind-up, then lifted and thrust forward on the strike
+//  - both arms REACH their hands to the moved grip points (two-bone, like the left hand under the right) and each hand turns
+//    with the gun - whichever hand the game draws the gun on, the gun follows, and the other hand stays on it
+// Keyframes (s): 0 rest, 0.12 wind-up, 0.24 strike, 0.34 held, 0.62 back on aim (smoothstep between).
+// COOP_BUTT="<tip x3> <fwd x3> <up x3> <twist x3> <lean x3>" (wind-up / strike / held: deg, m, m, deg, deg; 15 numbers).
+static const float kButtT[5] = {0.0f, 0.12f, 0.24f, 0.34f, 0.62f};
+static float g_butt[5][5] = {{0.0f, 90.0f, 165.0f, 160.0f, 0.0f},     // gun tip, barrel up and back (deg): 165 = the barrel back over
+                                                                       // the shoulder, the stock forward at head height (bs4)
+                             {0.0f, -0.10f, 0.25f, 0.22f, 0.0f},      // gun forward (m)
+                             {0.0f, 0.10f, 0.28f, 0.25f, 0.0f},       // gun up (m)
+                             {0.0f, 15.0f, -10.0f, -8.0f, 0.0f},      // body twist (deg)
+                             {0.0f, -6.0f, 12.0f, 10.0f, 0.0f}};      // body lean (deg)
+static float butt_key(const float *v, float t)
+{
+    if (t <= 0.0f || t >= kButtT[4]) return 0.0f;
+    int k = 0; while (k < 3 && t > kButtT[k + 1]) k++;
+    float u = (t - kButtT[k]) / (kButtT[k + 1] - kButtT[k]); u = u * u * (3.0f - 2.0f * u);
+    return v[k] + (v[k + 1] - v[k]) * u;
+}
+static void butt_axis(const float *a, float deg, float *R)   // R (3x3, column convention) about the unit axis a
+{
+    float g = deg * 0.0174532925f, c = cosf(g), sn = sinf(g), t = 1.0f - c, x = a[0], y = a[1], z = a[2];
+    const float M[9] = {t * x * x + c, t * x * y - sn * z, t * x * z + sn * y,
+                        t * x * y + sn * z, t * y * y + c, t * y * z - sn * x,
+                        t * x * z - sn * y, t * y * z + sn * x, t * z * z + c};
+    memcpy(R, M, sizeof M);
+}
+// two-bone reach: the upper arm (up) about its joint, then the forearm (lo) about the elbow, so the hand (hd) lands on T;
+// the elbow keeps its bend plane; the hand's own turn is the caller's
+static void butt_reach(float (*bent)[16], int up, int lo, int hd, const float *T0)
+{
+    auto pos = [&](int b, float *o) { o[0] = bent[b][12]; o[1] = bent[b][13]; o[2] = bent[b][14]; };
+    auto len = [](const float *v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+    float S[3], E[3], W[3], T[3] = {T0[0], T0[1], T0[2]}, se[3], ew[3], st[3];
+    pos(up, S); pos(lo, E); pos(hd, W);
+    for (int k = 0; k < 3; k++) { se[k] = E[k] - S[k]; ew[k] = W[k] - E[k]; st[k] = T[k] - S[k]; }
+    float a = len(se), b = len(ew), d = len(st);
+    if (a < 0.05f || b < 0.05f || d < 1e-3f) return;
+    if (d > (a + b) * 0.999f) { for (int k = 0; k < 3; k++) { st[k] *= (a + b) * 0.999f / d; T[k] = S[k] + st[k]; } d = (a + b) * 0.999f; }
+    if (d < fabsf(a - b) + 1e-3f) return;
+    float dir[3] = {st[0] / d, st[1] / d, st[2] / d}, pd = se[0] * dir[0] + se[1] * dir[1] + se[2] * dir[2], pole[3];
+    for (int k = 0; k < 3; k++) pole[k] = se[k] - pd * dir[k];
+    float pl = len(pole); if (pl < 1e-4f) return;
+    for (int k = 0; k < 3; k++) pole[k] /= pl;
+    float al = (a * a - b * b + d * d) / (2.0f * d), h = sqrtf(fmaxf(a * a - al * al, 0.0f)), E2[3];
+    for (int k = 0; k < 3; k++) E2[k] = S[k] + dir[k] * al + pole[k] * h;
+    float u[3] = {se[0] / a, se[1] / a, se[2] / a}, v[3] = {(E2[0] - S[0]) / a, (E2[1] - S[1]) / a, (E2[2] - S[2]) / a}, R1[9];
+    lh_rot_from_to(u, v, R1);
+    lh_turn_bone(bent[up], R1, S); lh_turn_bone(bent[lo], R1, S); lh_turn_bone(bent[hd], R1, S);
+    float E1[3], W1[3], u2[3], v2[3], R2[9]; pos(lo, E1); pos(hd, W1);
+    for (int k = 0; k < 3; k++) { u2[k] = W1[k] - E1[k]; v2[k] = T[k] - E1[k]; }
+    float l2 = len(u2), m2 = len(v2); if (l2 < 1e-4f || m2 < 1e-4f) return;
+    for (int k = 0; k < 3; k++) { u2[k] /= l2; v2[k] /= m2; }
+    lh_rot_from_to(u2, v2, R2);
+    lh_turn_bone(bent[lo], R2, E1); lh_turn_bone(bent[hd], R2, E1);
+}
+void coop_butt_apply(float (*bent)[16], float t)
+{
+    static int init;
+    if (!init) {
+        init = 1; char e[256] = {0};
+        if (GetEnvironmentVariableA("COOP_BUTT", e, sizeof e)) {
+            float v[15]; int n = 0; const char *q = e;
+            while (*q && n < 15) { char *en; float x = strtof(q, &en); if (en == q) break; v[n++] = x; q = en; }
+            if (n == 15) for (int r = 0; r < 5; r++) for (int k = 0; k < 3; k++) g_butt[r][k + 1] = v[r * 3 + k];
+        }
+        logf("coop: butt strike: tip %.0f %.0f %.0f deg, fwd %.2f %.2f %.2f m, up %.2f %.2f %.2f m, twist %.0f %.0f %.0f, lean %.0f %.0f %.0f",
+             g_butt[0][1], g_butt[0][2], g_butt[0][3], g_butt[1][1], g_butt[1][2], g_butt[1][3], g_butt[2][1], g_butt[2][2], g_butt[2][3],
+             g_butt[3][1], g_butt[3][2], g_butt[3][3], g_butt[4][1], g_butt[4][2], g_butt[4][3]);
+    }
+    float tip = butt_key(g_butt[0], t), fw = butt_key(g_butt[1], t), upm = butt_key(g_butt[2], t), tw = butt_key(g_butt[3], t), ln = butt_key(g_butt[4], t);
+    float f[3] = {bent[24][0], 0.0f, bent[24][2]}, fl = sqrtf(f[0] * f[0] + f[2] * f[2]);   // the aim, flat (the gun hand's row 0)
+    if (fl < 1e-4f) return;
+    f[0] /= fl; f[2] /= fl;
+    const float up[3] = {0.0f, 1.0f, 0.0f}, lat[3] = {f[2], 0.0f, -f[0]};   // up x forward
+    // 1. the body: lean + twist of the upper body about bone 11 (the arms and the gun ride along)
+    static const int kUpper[12] = {11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+    float R[9], p11[3] = {bent[11][12], bent[11][13], bent[11][14]};
+    butt_axis(lat, ln, R); for (int b : kUpper) lh_turn_bone(bent[b], R, p11);
+    butt_axis(up, tw, R); for (int b : kUpper) lh_turn_bone(bent[b], R, p11);
+    // 2. the gun as one piece: the hands' frames turned about their midpoint (barrel up and back), moved forward / up
+    float H[2][16];
+    memcpy(H[0], bent[23], 64); memcpy(H[1], bent[24], 64);
+    float piv[3], G[9];
+    for (int k = 0; k < 3; k++) piv[k] = 0.5f * (H[0][12 + k] + H[1][12 + k]);
+    butt_axis(lat, -tip, G);
+    for (int h = 0; h < 2; h++) {
+        lh_turn_bone(H[h], G, piv);
+        for (int k = 0; k < 3; k++) H[h][12 + k] += fw * f[k] + upm * up[k];
+    }
+    // 3. both arms reach their hand to it, then take the hand's turn
+    butt_reach(bent, 19, 21, 23, &H[0][12]);
+    butt_reach(bent, 20, 22, 24, &H[1][12]);
+    for (int h = 0; h < 2; h++) for (int k = 0; k < 12; k++) bent[23 + h][k] = H[h][k];
+}
 void coop_sg_fire_apply(float (*bent)[16])
 {
     if (!coop_sg_env(0) || !g_sg_fire_ms) return;
@@ -2547,7 +2647,14 @@ static const float kMeleeYaw0 = -0.26846f;
 volatile int g_sg_rl_hold;    // the shotgun reload loops while the partner's reload bit holds
 volatile int g_anim_inject;   // COOP_ANIM_INJECT (solo tests) drives the clips: the packet's bits are left alone
 volatile float g_sg_rl_cut;   // clip frames skipped by the loop
-volatile int g_rl_kind;   // 0 = the switch swing (kReloadClip), 1 = the SMG reload (kSmgReload), 2 = the shotgun reload, 3 = the melee
+volatile int g_rl_kind;   // 0 = the switch swing (kReloadClip), 1 = the SMG reload (kSmgReload), 2 = the shotgun reload, 3 = the shield
+                          // bash, 4 = the butt strike (procedural, coop_butt_apply)
+static int coop_melee_kind(void)   // owner 20261215: the butt strike; COOP_MELEE_CLIP=bash = the shielded enemy's bash
+{
+    static int k = -1;
+    if (k < 0) { char e[16] = {0}; k = (GetEnvironmentVariableA("COOP_MELEE_CLIP", e, sizeof e) && !_stricmp(e, "bash")) ? 3 : 4; }
+    return k;
+}
 static bool coop_w_shotgun(uint32_t W)   // more than one pellet a round ([[W+0xF4]+0xC] -> [0])
 {
     uint32_t ctx = 0, st = 0, pel = 1;
@@ -2603,9 +2710,9 @@ void coop_reload_anim_step(void)   // the partner's reload bit -> start
     // shielded enemy's bash, over whatever plays
     bool ml = fresh && (g_coop_peer_anim & 0x01000000u) && !g_coop_peer_downed;
     static bool ml_was; static uint32_t ml_n;
-    if (ml && !ml_was && !(g_rl_kind == 3 && g_rl_start_ms && now - g_rl_start_ms < 500)) {
-        g_rl_start_ms = now; g_rl_kind = 3; ml_n++;
-        if (ml_n <= 20) logf("coop: melee anim: the partner melees (#%u) - their model plays the shielded enemy's bash", ml_n);
+    if (ml && !ml_was && !(g_rl_kind >= 3 && g_rl_start_ms && now - g_rl_start_ms < 500)) {
+        g_rl_start_ms = now; g_rl_kind = coop_melee_kind(); ml_n++;
+        if (ml_n <= 20) logf("coop: melee anim: the partner melees (#%u) - their model plays the %s", ml_n, g_rl_kind == 4 ? "rifle butt strike" : "shielded enemy's bash");
     }
     ml_was = ml;
 }
@@ -2628,7 +2735,7 @@ void coop_reload_apply(float (*bent)[16])
         }
         if (ai) {
             uint64_t now = GetTickCount64(); float ts = (float)(now - base) / 1000.0f;
-            for (int i = 0; i < nm; i++) if (!mf[i] && ts >= mt[i]) { mf[i] = 1; g_rl_start_ms = now; g_rl_kind = 3; logf("coop: anim inject: MELEE at %.1f s", ts); }
+            for (int i = 0; i < nm; i++) if (!mf[i] && ts >= mt[i]) { mf[i] = 1; g_rl_start_ms = now; g_rl_kind = coop_melee_kind(); logf("coop: anim inject: MELEE at %.1f s", ts); }
             if (r0 >= 0.0f && !rf && ts >= r0) {
                 uint32_t W = 0; if (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) coop_safe_copy(&W, g_p10_gdst + 0x278 + 0x28, 4);
                 rf = 1; g_rl_start_ms = now; g_rl_kind = coop_w_shotgun(W) ? 2 : 1; g_sg_rl_cut = 0.0f;
@@ -2640,6 +2747,7 @@ void coop_reload_apply(float (*bent)[16])
     if (!g_rl_start_ms) return;
     extern volatile uint32_t g_coop_peer_downed;
     float t = (float)(GetTickCount64() - g_rl_start_ms) / 1000.0f;
+    if (g_rl_kind == 4) { if (t >= 0.0f && t < kButtT[4] && !g_coop_peer_downed) coop_butt_apply(bent, t); return; }
     const int kind = g_rl_kind;
     const bool smg = kind >= 1;   // the absolute-arms clips: the SMG reload, the shotgun reload, the melee
     // owner (play on -127): the reload "still feels a bit slow, maybe a shorter duration like 2.2s" - the 3.03 s clip plays
@@ -3351,9 +3459,12 @@ bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_
     static int dry = -1;
     if (dry < 0) { char e[8] = {0}; dry = GetEnvironmentVariableA("COOP_BEND_DRY", e, sizeof e) && e[0] == '1'; if (dry) logf("coop: bend: DRY (measure only)"); }
     if (dry) { memcpy(cc->bent, cur, sz); return fresh; }   // bent == what the buffer holds -> next anim write re-saves
+    // handgun pose: the left hand under the right - BEFORE the clips (owner play on -231: "the handgun pose glitch with the
+    // reload and the melee animation ... the right arm is stretched and stays glued to the left hand for every animation":
+    // run after them it pulled the arms back together every frame); the clips now start from it and fade back to it
+    if (maxb == 24 && held) coop_left_hand_under(cc->bent);
     if (maxb == 24) coop_reload_apply(cc->bent);    // the partner reloads: the enemy reload motion on top of the aim
     if (maxb == 24) coop_sg_fire_apply(cc->bent);   // the partner's shotgun: the shotgunner's fire motion on top of the aim
-    if (maxb == 24 && held) coop_left_hand_under(cc->bent);   // handgun pose: the left hand under the right
     if (maxb == 24) {   // log: the final pose's facings (model space, 0 = +Z): hips (3-4), shoulders (19-20), the gun - every 2 s, 60 lines
         static uint64_t fl_ms; static int fl_n;
         uint64_t nowf = GetTickCount64();
