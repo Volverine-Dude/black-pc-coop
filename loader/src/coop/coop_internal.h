@@ -1115,7 +1115,7 @@ void repoint_call(uint32_t site_va, uint32_t target_va, void *stub, volatile uin
 void install_render_gates(void);
 void install_downed_hook(void);
 void install_pellet_hook(void);
-void install_muzzle_follow(void);
+void install_partner_muzzle(void);
 void install_skin_hook(void);
 void spawn_thunk();
 void interp_thunk();
