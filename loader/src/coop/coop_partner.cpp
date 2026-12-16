@@ -2375,64 +2375,75 @@ static void lh_turn_bone(float *B, const float *R, const float *pivot)   // the 
 }
 void coop_left_hand_under(float (*bent)[16])
 {
-    static int on = -1; static float dn = 0.10f, fw = 0.0f, sd = -0.10f;   // side -0.10: owner 20261215 "the left hand goes too much to the right from the right hand"; down 0.07 -> 0.10: owner on -232 "lower the left hand slightly"
+    // owner on -233: "you misinterpreted the right and the left ... the change were made considering a player look at the self
+    // model looking at us" - the owner's "right hand ... in the right position" is the GUN hand (bone 23: the drawn gun rides it),
+    // the hand to put underneath is bone 24 (the one that floated in front of the muzzle). Until -233 bone 23 (and the gun with
+    // it) was moved under 24. Now 23 and the gun stay where the handgun pose holds them; 24's arm (20 -> 22 -> 24) reaches so
+    // that hand sits under 23. Directions from the bend's aim (g_bend_tw), not from a hand bone. COOP_LH_OFS "down fwd side"
+    // (side + = across the aim, model up x aim).
+    // owner 20261215 (as seen facing the partner): down 0.04 ("bring it up closer to the hand"), forward 0.03 (0.08 "the hand
+    // should go a bit forward ... underneath the arm", then "5cm backward"), side 0.13 toward the viewer's right
+    // the support arm's ELBOW (owner, a face-on screenshot with the spot circled: "can we bring the elbows to this level"): the
+    // reach's bend plane is pulled from the pose's own toward straight down by COOP_LH_ELBOW (0 = the pose's plane, 1 = down;
+    // default 0.5 = the circled spot, beside the vest - 1 hung the upper arm straight down)
+    static int on = -1; static float dn = 0.04f, fw = 0.03f, sd = 0.13f, elw = 0.5f;
     if (on < 0) {
         char e[64] = {0};
         on = !(GetEnvironmentVariableA("COOP_LH_UNDER", e, sizeof e) && e[0] == '0');
         if (GetEnvironmentVariableA("COOP_LH_OFS", e, sizeof e)) sscanf(e, "%f %f %f", &dn, &fw, &sd);
+        if (GetEnvironmentVariableA("COOP_LH_ELBOW", e, sizeof e)) elw = (float)atof(e);
     }
     if (!on || !g_lh_handgun) return;
     auto pos = [&](int b, float *o) { o[0] = bent[b][12]; o[1] = bent[b][13]; o[2] = bent[b][14]; };
     auto sub = [](const float *a, const float *b, float *o) { for (int k = 0; k < 3; k++) o[k] = a[k] - b[k]; };
     auto len = [](const float *a) { return sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); };
     float S[3], E[3], W[3], H[3], hand_rows[12];
-    pos(19, S); pos(21, E); pos(23, W); pos(24, H);
-    for (int k = 0; k < 12; k++) hand_rows[k] = bent[23][k];   // the hand keeps its turn: the drawn gun rides bone 23
+    pos(20, S); pos(22, E); pos(24, W); pos(23, H);
+    for (int k = 0; k < 12; k++) hand_rows[k] = bent[24][k];   // the support hand keeps its turn
     float se[3], ew[3]; sub(E, S, se); sub(W, E, ew);
     float a = len(se), b = len(ew);
     if (a < 0.05f || b < 0.05f) return;
-    // the target: under the right hand, square to the barrel
-    float br[3] = {bent[24][0], bent[24][1], bent[24][2]}, bl = len(br);
-    if (bl < 1e-4f) return;
-    for (int k = 0; k < 3; k++) br[k] /= bl;
-    float up[3] = {-br[1] * br[0], 1.0f - br[1] * br[1], -br[1] * br[2]}, ul = len(up);
-    if (ul < 1e-4f) return;
-    for (int k = 0; k < 3; k++) up[k] /= ul;
-    float ac[3] = {up[1] * br[2] - up[2] * br[1], up[2] * br[0] - up[0] * br[2], up[0] * br[1] - up[1] * br[0]};
+    // the target: under the gun hand (23); the aim flat in model space (0 = +Z, + toward +X; 1000 = no aim yet -> +Z)
+    float ay = g_bend_tw < 999.0f ? g_bend_tw * 0.0174532925f : 0.0f;
+    const float fa[3] = {sinf(ay), 0.0f, cosf(ay)}, up[3] = {0.0f, 1.0f, 0.0f}, lat[3] = {fa[2], 0.0f, -fa[0]};
     float T[3];
-    for (int k = 0; k < 3; k++) T[k] = H[k] - dn * up[k] + fw * br[k] + sd * ac[k];
+    for (int k = 0; k < 3; k++) T[k] = H[k] - dn * up[k] + fw * fa[k] + sd * lat[k];
     float st[3]; sub(T, S, st);
     float d = len(st);
     if (d < 1e-3f) return;
     if (d > (a + b) * 0.999f) { for (int k = 0; k < 3; k++) st[k] *= (a + b) * 0.999f / d; d = (a + b) * 0.999f; for (int k = 0; k < 3; k++) T[k] = S[k] + st[k]; }
     if (d < fabsf(a - b) + 1e-3f) return;
     float dir[3] = {st[0] / d, st[1] / d, st[2] / d};
-    // the elbow's bend plane: its current offset from the shoulder-target line
-    float pd = se[0] * dir[0] + se[1] * dir[1] + se[2] * dir[2], pole[3];
+    float pd = se[0] * dir[0] + se[1] * dir[1] + se[2] * dir[2], pole[3];   // the elbow keeps its bend plane
     for (int k = 0; k < 3; k++) pole[k] = se[k] - pd * dir[k];
     float pl = len(pole);
     if (pl < 1e-4f) return;
     for (int k = 0; k < 3; k++) pole[k] /= pl;
+    {   // toward down, square to the shoulder-target line
+        float dd = -dir[1], pdn[3] = {-dd * dir[0], -1.0f - dd * dir[1], -dd * dir[2]}, ql = len(pdn);
+        if (ql > 1e-4f && elw > 0.0f) {
+            for (int k = 0; k < 3; k++) pole[k] = pole[k] * (1.0f - elw) + pdn[k] / ql * elw;
+            float nl = len(pole); if (nl > 1e-4f) for (int k = 0; k < 3; k++) pole[k] /= nl;
+        }
+    }
     float al = (a * a - b * b + d * d) / (2.0f * d), h = sqrtf(fmaxf(a * a - al * al, 0.0f)), E2[3];
     for (int k = 0; k < 3; k++) E2[k] = S[k] + dir[k] * al + pole[k] * h;
-    // the upper arm (19) and everything below it turn about the shoulder: se -> E2 - S
     float u[3] = {se[0] / a, se[1] / a, se[2] / a}, v[3] = {(E2[0] - S[0]) / a, (E2[1] - S[1]) / a, (E2[2] - S[2]) / a}, R1[9];
     lh_rot_from_to(u, v, R1);
-    lh_turn_bone(bent[19], R1, S); lh_turn_bone(bent[21], R1, S); lh_turn_bone(bent[23], R1, S);
-    // the forearm (21) and the hand turn about the elbow: onto the target
-    float E1[3], W1[3]; pos(21, E1); pos(23, W1);
+    lh_turn_bone(bent[20], R1, S); lh_turn_bone(bent[22], R1, S); lh_turn_bone(bent[24], R1, S);
+    float E1[3], W1[3]; pos(22, E1); pos(24, W1);
     float u2[3], v2[3], R2[9]; sub(W1, E1, u2); sub(T, E1, v2);
     float l2 = len(u2), m2 = len(v2);
     if (l2 < 1e-4f || m2 < 1e-4f) return;
     for (int k = 0; k < 3; k++) { u2[k] /= l2; v2[k] /= m2; }
     lh_rot_from_to(u2, v2, R2);
-    lh_turn_bone(bent[21], R2, E1); lh_turn_bone(bent[23], R2, E1);
-    for (int k = 0; k < 12; k++) bent[23][k] = hand_rows[k];
+    lh_turn_bone(bent[22], R2, E1); lh_turn_bone(bent[24], R2, E1);
+    for (int k = 0; k < 12; k++) bent[24][k] = hand_rows[k];
     static uint64_t lt; static int ln;
     if (ln < 20 && GetTickCount64() - lt > 2000) {
         lt = GetTickCount64(); ln++;
-        float W2[3]; pos(23, W2); float g[3]; sub(W2, T, g);
-        logf("coop: left hand: under the right hand (offset down %.2f fwd %.2f side %.2f) - reach %.2f of %.2f m, off the target %.3f m",
+        float W2[3]; pos(24, W2); float g[3]; sub(W2, T, g);
+        logf("coop: support hand: 24 under the gun hand 23 (offset down %.2f fwd %.2f side %.2f) - reach %.2f of %.2f m, off the target %.3f m",
              dn, fw, sd, d, a + b, len(g));
     }
 }
@@ -2445,14 +2456,18 @@ void coop_left_hand_under(float (*bent)[16])
 //  - both arms REACH their hands to the moved grip points (two-bone, like the left hand under the right) and each hand turns
 //    with the gun - whichever hand the game draws the gun on, the gun follows, and the other hand stays on it
 // Keyframes (s): 0 rest, 0.12 wind-up, 0.24 strike, 0.34 held, 0.62 back on aim (smoothstep between).
-// COOP_BUTT="<tip x3> <fwd x3> <up x3> <twist x3> <lean x3>" (wind-up / strike / held: deg, m, m, deg, deg; 15 numbers).
+// COOP_BUTT="<tip x3> <fwd x3> <up x3> <twist x3> <lean x3> [<roll x3>]" (wind-up / strike / held: deg, m, m, deg, deg, deg).
+// ROLL (owner on -233: "the barrel should go on the other side of the head"): the gun turned about the aim axis through the
+// hands' midpoint, so the barrel passes on the chosen side of the head (+ toward model up x aim).
 static const float kButtT[5] = {0.0f, 0.12f, 0.24f, 0.34f, 0.62f};
-static float g_butt[5][5] = {{0.0f, 90.0f, 165.0f, 160.0f, 0.0f},     // gun tip, barrel up and back (deg): 165 = the barrel back over
+static float g_butt[6][5] = {{0.0f, 90.0f, 165.0f, 160.0f, 0.0f},     // gun tip, barrel up and back (deg): 165 = the barrel back over
                                                                        // the shoulder, the stock forward at head height (bs4)
                              {0.0f, -0.10f, 0.25f, 0.22f, 0.0f},      // gun forward (m)
                              {0.0f, 0.10f, 0.28f, 0.25f, 0.0f},       // gun up (m)
-                             {0.0f, 15.0f, -10.0f, -8.0f, 0.0f},      // body twist (deg)
-                             {0.0f, -6.0f, 12.0f, 10.0f, 0.0f}};      // body lean (deg)
+                             {0.0f, -15.0f, 10.0f, 8.0f, 0.0f},       // body twist (deg; flipped with the roll, owner on -233)
+                             {0.0f, -6.0f, 12.0f, 10.0f, 0.0f},       // body lean (deg)
+                             {0.0f, -35.0f, -40.0f, -35.0f, 0.0f}};   // gun roll about the aim (deg): face-on, the barrel rises on the
+                                                                       // viewer's RIGHT (owner chose roll_cmp's bottom row, -35 / -40 / -35)
 static float butt_key(const float *v, float t)
 {
     if (t <= 0.0f || t >= kButtT[4]) return 0.0f;
@@ -2503,15 +2518,16 @@ void coop_butt_apply(float (*bent)[16], float t)
     if (!init) {
         init = 1; char e[256] = {0};
         if (GetEnvironmentVariableA("COOP_BUTT", e, sizeof e)) {
-            float v[15]; int n = 0; const char *q = e;
-            while (*q && n < 15) { char *en; float x = strtof(q, &en); if (en == q) break; v[n++] = x; q = en; }
-            if (n == 15) for (int r = 0; r < 5; r++) for (int k = 0; k < 3; k++) g_butt[r][k + 1] = v[r * 3 + k];
+            float v[18]; int n = 0; const char *q = e;
+            while (*q && n < 18) { char *en; float x = strtof(q, &en); if (en == q) break; v[n++] = x; q = en; }
+            if (n == 15 || n == 18) for (int r = 0; r < n / 3; r++) for (int k = 0; k < 3; k++) g_butt[r][k + 1] = v[r * 3 + k];
         }
-        logf("coop: butt strike: tip %.0f %.0f %.0f deg, fwd %.2f %.2f %.2f m, up %.2f %.2f %.2f m, twist %.0f %.0f %.0f, lean %.0f %.0f %.0f",
+        logf("coop: butt strike: tip %.0f %.0f %.0f deg, fwd %.2f %.2f %.2f m, up %.2f %.2f %.2f m, twist %.0f %.0f %.0f, lean %.0f %.0f %.0f, roll %.0f %.0f %.0f",
              g_butt[0][1], g_butt[0][2], g_butt[0][3], g_butt[1][1], g_butt[1][2], g_butt[1][3], g_butt[2][1], g_butt[2][2], g_butt[2][3],
-             g_butt[3][1], g_butt[3][2], g_butt[3][3], g_butt[4][1], g_butt[4][2], g_butt[4][3]);
+             g_butt[3][1], g_butt[3][2], g_butt[3][3], g_butt[4][1], g_butt[4][2], g_butt[4][3], g_butt[5][1], g_butt[5][2], g_butt[5][3]);
     }
-    float tip = butt_key(g_butt[0], t), fw = butt_key(g_butt[1], t), upm = butt_key(g_butt[2], t), tw = butt_key(g_butt[3], t), ln = butt_key(g_butt[4], t);
+    float tip = butt_key(g_butt[0], t), fw = butt_key(g_butt[1], t), upm = butt_key(g_butt[2], t), tw = butt_key(g_butt[3], t), ln = butt_key(g_butt[4], t),
+          rl = butt_key(g_butt[5], t);
     // the aim, flat, in model space: the bend's own target yaw (g_bend_tw, 0 = model +Z, + toward +X; 1000 = no aim yet ->
     // +Z). Owner play on -232: "the butt swinging is from the side with the barrel of the gun going to the self model left
     // side" - the gun hand's row 0 (v1) is not the barrel in the rifle poses
@@ -2529,8 +2545,10 @@ void coop_butt_apply(float (*bent)[16], float t)
     float piv[3], G[9];
     for (int k = 0; k < 3; k++) piv[k] = 0.5f * (H[0][12 + k] + H[1][12 + k]);
     butt_axis(lat, -tip, G);
+    float Gr[9]; butt_axis(f, rl, Gr);
     for (int h = 0; h < 2; h++) {
         lh_turn_bone(H[h], G, piv);
+        lh_turn_bone(H[h], Gr, piv);
         for (int k = 0; k < 3; k++) H[h][12 + k] += fw * f[k] + upm * up[k];
     }
     // 3. both arms reach their hand to it, then take the hand's turn
