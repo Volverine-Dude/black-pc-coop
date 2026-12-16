@@ -2559,12 +2559,12 @@ void coop_butt_apply(float (*bent)[16], float t)
 // RECOIL (owner on -234: "add a recoil animation for every shot fired for the self model"). Every round the partner's model
 // fires that is not a shotgun's (those have the shotgunner's fire motion) kicks the arms and the gun barrel-up about the
 // upper chest (14) and leans the upper body (11) back a little: up in 0.04 s, back on aim by 0.22 s; each round restarts it.
-// Handguns flip more than long guns. COOP_RECOIL="<handgun deg> <long gun deg> <lean deg>" (default 10 6 2; 7 4 1.5 barely
-// showed in the test frames), 0 = off.
+// Handguns flip more than long guns. COOP_RECOIL="<handgun deg> <long gun deg> <lean deg>" (default 10 2 2; 7 4 1.5 barely
+// showed in the test frames; owner on -235: "too strong for the long gun reduce it to 2"), 0 = off.
 volatile uint64_t g_recoil_ms; volatile int g_recoil_hand; volatile uint32_t g_recoil_n;
 static float coop_recoil_cfg(int i)
 {
-    static int init; static float v[3] = {10.0f, 6.0f, 2.0f};
+    static int init; static float v[3] = {10.0f, 2.0f, 2.0f};
     if (!init) {
         init = 1; char e[64] = {0};
         if (GetEnvironmentVariableA("COOP_RECOIL", e, sizeof e)) { if (sscanf(e, "%f %f %f", &v[0], &v[1], &v[2]) < 3) v[0] = v[1] = v[2] = 0.0f; }
