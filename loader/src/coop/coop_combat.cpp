@@ -512,6 +512,7 @@ extern "C" void coop_on_pellet(void)
             uint32_t st = *(volatile uint32_t *)(uintptr_t)(ctx + 0xC), pel = 1;
             if (st >= 0x80000000 && st < 0x84000000) pel = *(volatile uint32_t *)(uintptr_t)st;
             if ((pel > 1 && pel <= 64) || coop_sg_env(1)) coop_sg_fire_shot(now, pel);
+            else { extern void coop_recoil_shot(uint64_t now, uint32_t W); coop_recoil_shot(now, W); }   // the recoil kick (coop_partner.cpp)
             coop_partner_fp_sound(W, owner, now);   // a gun no enemy here carries: its own firing sound
         }
         while (g_shot_in_r != g_shot_in_w && now - g_shot_in_ms[g_shot_in_r & 63] > 400) { g_shot_in_r++; g_shot_stats[3]++; }  // stale

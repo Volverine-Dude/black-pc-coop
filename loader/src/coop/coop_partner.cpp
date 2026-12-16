@@ -2556,6 +2556,44 @@ void coop_butt_apply(float (*bent)[16], float t)
     butt_reach(bent, 20, 22, 24, &H[1][12]);
     for (int h = 0; h < 2; h++) for (int k = 0; k < 12; k++) bent[23 + h][k] = H[h][k];
 }
+// RECOIL (owner on -234: "add a recoil animation for every shot fired for the self model"). Every round the partner's model
+// fires that is not a shotgun's (those have the shotgunner's fire motion) kicks the arms and the gun barrel-up about the
+// upper chest (14) and leans the upper body (11) back a little: up in 0.04 s, back on aim by 0.22 s; each round restarts it.
+// Handguns flip more than long guns. COOP_RECOIL="<handgun deg> <long gun deg> <lean deg>" (default 10 6 2; 7 4 1.5 barely
+// showed in the test frames), 0 = off.
+volatile uint64_t g_recoil_ms; volatile int g_recoil_hand; volatile uint32_t g_recoil_n;
+static float coop_recoil_cfg(int i)
+{
+    static int init; static float v[3] = {10.0f, 6.0f, 2.0f};
+    if (!init) {
+        init = 1; char e[64] = {0};
+        if (GetEnvironmentVariableA("COOP_RECOIL", e, sizeof e)) { if (sscanf(e, "%f %f %f", &v[0], &v[1], &v[2]) < 3) v[0] = v[1] = v[2] = 0.0f; }
+    }
+    return v[i];
+}
+extern "C" void coop_recoil_shot(uint64_t now, uint32_t W)   // C linkage: declared inside coop_on_pellet (extern "C")
+{
+    if (coop_recoil_cfg(0) == 0.0f && coop_recoil_cfg(1) == 0.0f) return;
+    if (g_recoil_ms && now - g_recoil_ms < 40) return;   // the same round
+    g_recoil_ms = now; g_recoil_hand = g_lh_handgun ? 1 : 0; g_recoil_n++;
+    if (g_recoil_n <= 10) logf("coop: recoil: the partner fired (#%u, %s) - their model kicks", g_recoil_n, g_recoil_hand ? "handgun" : "long gun");
+}
+void coop_recoil_apply(float (*bent)[16])
+{
+    if (!g_recoil_ms) return;
+    float t = (float)(GetTickCount64() - g_recoil_ms) / 1000.0f;
+    if (t < 0.0f || t >= 0.22f) return;
+    float k = t < 0.04f ? t / 0.04f : 1.0f - (t - 0.04f) / 0.18f; k = k * k * (3.0f - 2.0f * k);
+    float pitch = (g_recoil_hand ? coop_recoil_cfg(0) : coop_recoil_cfg(1)) * k, lean = coop_recoil_cfg(2) * k;
+    float ay = g_bend_tw < 999.0f ? g_bend_tw * 0.0174532925f : 0.0f;
+    const float f[3] = {sinf(ay), 0.0f, cosf(ay)}, lat[3] = {f[2], 0.0f, -f[0]};
+    static const int kUpper[12] = {11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
+    static const int kArms[8] = {16, 17, 19, 20, 21, 22, 23, 24};
+    float R[9], p11[3] = {bent[11][12], bent[11][13], bent[11][14]};
+    butt_axis(lat, -lean, R); for (int b : kUpper) lh_turn_bone(bent[b], R, p11);
+    float p14[3] = {bent[14][12], bent[14][13], bent[14][14]};
+    butt_axis(lat, -pitch, R); for (int b : kArms) lh_turn_bone(bent[b], R, p14);
+}
 void coop_sg_fire_apply(float (*bent)[16])
 {
     if (!coop_sg_env(0) || !g_sg_fire_ms) return;
@@ -2743,13 +2781,14 @@ void coop_reload_apply(float (*bent)[16])
 {
     {   // COOP_ANIM_INJECT="m20,m24,r27-30" (solo tests, seconds after the first call here): a melee at each mN, a reload from
         // rA (the reload bit held until rB) - the partner-model clips without a partner's packets
-        static int ai = -1, nm, mf[8], rf; static float mt[8], r0 = -1.0f, r1 = -1.0f; static uint64_t base;
+        static int ai = -1, nm, mf[8], rf, nf, ff[16]; static float mt[8], ft[16], r0 = -1.0f, r1 = -1.0f; static uint64_t base;
         if (ai < 0) {
             char e[96] = {0}; ai = 0;
             if (GetEnvironmentVariableA("COOP_ANIM_INJECT", e, sizeof e) && e[0]) {
                 ai = 1; g_anim_inject = 1; base = GetTickCount64();
                 for (const char *q = e; *q;) {
                     if (*q == 'm' && nm < 8) mt[nm++] = (float)atof(q + 1);
+                    else if (*q == 'f' && nf < 16) ft[nf++] = (float)atof(q + 1);   // a round fired (the recoil kick)
                     else if (*q == 'r') sscanf(q + 1, "%f-%f", &r0, &r1);
                     while (*q && *q != ',') q++; if (*q) q++;
                 }
@@ -2758,6 +2797,7 @@ void coop_reload_apply(float (*bent)[16])
         }
         if (ai) {
             uint64_t now = GetTickCount64(); float ts = (float)(now - base) / 1000.0f;
+            for (int i = 0; i < nf; i++) if (!ff[i] && ts >= ft[i]) { ff[i] = 1; coop_recoil_shot(now, 0); }
             for (int i = 0; i < nm; i++) if (!mf[i] && ts >= mt[i]) { mf[i] = 1; g_rl_start_ms = now; g_rl_kind = coop_melee_kind(); logf("coop: anim inject: MELEE at %.1f s", ts); }
             if (r0 >= 0.0f && !rf && ts >= r0) {
                 uint32_t W = 0; if (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) coop_safe_copy(&W, g_p10_gdst + 0x278 + 0x28, 4);
@@ -3501,6 +3541,7 @@ bool coop_bend_array(uint32_t rb, uint32_t ix, int nb, float p, float aim_model_
     if (maxb == 24 && held) coop_left_hand_under(cc->bent);
     if (maxb == 24) coop_reload_apply(cc->bent);    // the partner reloads: the enemy reload motion on top of the aim
     if (maxb == 24) coop_sg_fire_apply(cc->bent);   // the partner's shotgun: the shotgunner's fire motion on top of the aim
+    if (maxb == 24) coop_recoil_apply(cc->bent);    // every other round: a recoil kick
     if (maxb == 24) {   // log: the final pose's facings (model space, 0 = +Z): hips (3-4), shoulders (19-20), the gun - every 2 s, 60 lines
         static uint64_t fl_ms; static int fl_n;
         uint64_t nowf = GetTickCount64();
@@ -3547,7 +3588,7 @@ volatile float g_conv_pitch; volatile bool g_conv_ok;   // crosshair-point aim (
 float coop_aim_pitch_up(void)
 {
     static float up = -1000.0f;
-    if (up < -999.0f) { char e[16] = {0}; up = GetEnvironmentVariableA("COOP_AIM_PITCH_UP", e, sizeof e) ? (float)atof(e) : 8.0f; }   // -109: 4 "still low"
+    if (up < -999.0f) { char e[16] = {0}; up = GetEnvironmentVariableA("COOP_AIM_PITCH_UP", e, sizeof e) ? (float)atof(e) : 5.0f; }   // -109: 4 "still low" -> 8; owner on -234: "slightly lower the self model aim pitch" -> 5
     return up;
 }
 float coop_bend_pitch(void) { return g_cfg.aim_test_deg != 0.0f ? g_cfg.aim_test_deg : (g_conv_ok ? g_conv_pitch : g_aim_pitch_deg - coop_aim_pitch_up()); }
