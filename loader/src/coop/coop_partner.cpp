@@ -2348,7 +2348,7 @@ void sg_inv(const float *m, float *o)   // rigid inverse (orthonormal rows)
 // underneath the right hand"). The handgun pose (kHoldPosePistol, the soldier's two-handed handgun aim) does not support the
 // gun hand. After the hold pose and the aim bend, a two-bone reach turns the left upper arm (19) and bends the elbow (21) so
 // the left hand (23) sits under the right hand (24): COOP_LH_OFS "down forward side" metres in the right hand's frame (down =
-// model up made square to the barrel, the barrel = bone 24's row 0, side + = toward the partner's LEFT; default 0.07 0 -0.10:
+// model up made square to the barrel, the barrel = bone 24's row 0, side + = toward the partner's LEFT; default 0.10 0 -0.10:
 // face-on lpa..lpf, side 0 left the left hand and the gun it carries ~0.1 m to the viewer's right of the right hand). The
 // elbow keeps its own bend plane.
 // COOP_LH_UNDER=0 = off.
@@ -2375,7 +2375,7 @@ static void lh_turn_bone(float *B, const float *R, const float *pivot)   // the 
 }
 void coop_left_hand_under(float (*bent)[16])
 {
-    static int on = -1; static float dn = 0.07f, fw = 0.0f, sd = -0.10f;   // side -0.10: owner 20261215 "the left hand goes too much to the right from the right hand"
+    static int on = -1; static float dn = 0.10f, fw = 0.0f, sd = -0.10f;   // side -0.10: owner 20261215 "the left hand goes too much to the right from the right hand"; down 0.07 -> 0.10: owner on -232 "lower the left hand slightly"
     if (on < 0) {
         char e[64] = {0};
         on = !(GetEnvironmentVariableA("COOP_LH_UNDER", e, sizeof e) && e[0] == '0');
@@ -2512,9 +2512,11 @@ void coop_butt_apply(float (*bent)[16], float t)
              g_butt[3][1], g_butt[3][2], g_butt[3][3], g_butt[4][1], g_butt[4][2], g_butt[4][3]);
     }
     float tip = butt_key(g_butt[0], t), fw = butt_key(g_butt[1], t), upm = butt_key(g_butt[2], t), tw = butt_key(g_butt[3], t), ln = butt_key(g_butt[4], t);
-    float f[3] = {bent[24][0], 0.0f, bent[24][2]}, fl = sqrtf(f[0] * f[0] + f[2] * f[2]);   // the aim, flat (the gun hand's row 0)
-    if (fl < 1e-4f) return;
-    f[0] /= fl; f[2] /= fl;
+    // the aim, flat, in model space: the bend's own target yaw (g_bend_tw, 0 = model +Z, + toward +X; 1000 = no aim yet ->
+    // +Z). Owner play on -232: "the butt swinging is from the side with the barrel of the gun going to the self model left
+    // side" - the gun hand's row 0 (v1) is not the barrel in the rifle poses
+    float ay = g_bend_tw < 999.0f ? g_bend_tw * 0.0174532925f : 0.0f;
+    float f[3] = {sinf(ay), 0.0f, cosf(ay)};
     const float up[3] = {0.0f, 1.0f, 0.0f}, lat[3] = {f[2], 0.0f, -f[0]};   // up x forward
     // 1. the body: lean + twist of the upper body about bone 11 (the arms and the gun ride along)
     static const int kUpper[12] = {11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
@@ -2623,20 +2625,23 @@ static const float kSmgYaw0 = -0.06636f;
 // ... the shielded enemy perform a melee and the shotgunner have a reload animation"). Recorded on mission 4 (route
 // owner_m4_2022_full; the host held beside shotgunners and shielded enemies: COOP_ROUTE_HOLD, COOP_MELEE_SURVEY /
 // COOP_RELOAD_SURVEY) and generated in the SMG reload's format (scratchpad clip_gen.py):
-//  - kSgReload: a shotgunner (type 1, soldier 801e84a0) loading shells - every ~0.6 s the right hand comes up to the loading
-//    port; frames 0..40 (rest -> rest, two shells) LOOP while the partner's reload bit holds, then 40..80 (two more shells
-//    and the pump) and a fade back to the aim.
+//  - kSgReload: a shotgunner (type 1, soldier 801e7960) reloading, from its refill (the AI refills at the START): the right
+//    hand to the shell pouch (0.1 - 0.65 s), up to the loading port (0.75 - 1.5 s), the pump (1.6 - 2.1 s), back on aim
+//    (2.25 s). Frames 9..45 (pouch -> port) LOOP while the partner's reload bit holds, the last 5 of each cycle blended
+//    toward the loop's start; then the rest plays out (the pump) and fades. Owner play on -232: "its the pumping action that
+//    come first instead of the reloading shell animation" - the first clip (pre-refill frames) was the fire-and-pump rhythm
+//    of a shotgunner shooting, with the 0.6 s after the refill (the pouch) at its end.
 //  - kMelee: the shielded enemy's bash (its clip d51a6896; the shield soldiers carry weapon type 3 there, crouched behind the
 //    shield in d49b58d6): it rises and swings both arms in ~1 s; the partner plays it when its player melees (packet anim
 //    bit 0x01000000).
-static const float kSgReload[81][13][4] = {
+static const float kSgReload[68][13][4] = {
 #include "clone_sgreload.inc"
 };
-static const float kSgReloadClav[81][3][4] = {
+static const float kSgReloadClav[68][3][4] = {
 #include "clone_sgreload_clav.inc"
 };
-static const float kSgReloadYaw0 = 0.15771f;
-static const int kSgLoopEnd = 40;
+static const float kSgReloadYaw0 = 0.12024f;
+static const int kSgLoopA = 9, kSgLoopB = 45, kSgLoopX = 5;   // the shell loop (frames: the hand at the pouch, the gun up -> at the port) and its cross-fade
 static const float kMelee[34][13][4] = {
 #include "clone_melee.inc"
 };
@@ -2756,16 +2761,22 @@ void coop_reload_apply(float (*bent)[16])
     if (rl_sec < 0.0f) { char e[16] = {0}; rl_sec = GetEnvironmentVariableA("COOP_RELOAD_SEC", e, sizeof e) ? (float)atof(e) : 2.2f; if (rl_sec < 0.5f) rl_sec = 0.5f; }
     const float treal = t;
     if (kind == 1) t *= (91.0f / 30.0f) / rl_sec;   // clip time
-    if (kind == 2) {   // the shotgun reload: frames 0..kSgLoopEnd loop while the reload bit holds, then the rest plays out
-        float xx = t * 30.0f, L = (float)kSgLoopEnd;
-        if (g_sg_rl_hold && xx >= L && xx < 12.0f * L) g_sg_rl_cut = floorf(xx / L) * L;
-        t = (xx - g_sg_rl_cut) / 30.0f;
+    float sg_xb = -1.0f, sg_u = 0.0f;   // the shell loop's cross-fade: toward clip frame sg_xb by sg_u
+    if (kind == 2) {   // the shotgun reload: frames A..B loop while the reload bit holds, then the rest plays out
+        const float A = (float)kSgLoopA, B = (float)kSgLoopB, L = B - A, X = (float)kSgLoopX;
+        float xx = t * 30.0f;
+        if (g_sg_rl_hold && xx >= B && xx < A + 12.0f * L) g_sg_rl_cut = floorf((xx - A) / L) * L;
+        float xe = xx - g_sg_rl_cut;
+        if (g_sg_rl_hold && xe >= B - X && xe < B) {   // the cycle's end blends into the loop's start (frame A at the wrap)
+            float u = (xe - (B - X)) / X; sg_u = u * u * (3.0f - 2.0f * u); sg_xb = A;
+        }
+        t = xe / 30.0f;
     }
-    const int last = kind == 1 ? 91 : kind == 2 ? 80 : kind == 3 ? 33 : 43;
+    const int last = kind == 1 ? 91 : kind == 2 ? 67 : kind == 3 ? 33 : 43;
     const float (*clip)[13][4] = kind == 1 ? kSmgReload : kind == 2 ? kSgReload : kind == 3 ? kMelee : kReloadClip;
     const float (*clav)[3][4] = kind == 2 ? kSgReloadClav : kind == 3 ? kMeleeClav : kSmgClav;
     const float yaw0 = kind == 2 ? kSgReloadYaw0 : kind == 3 ? kMeleeYaw0 : kSmgYaw0;
-    const float T = (float)last / 30.0f, fade = kind == 1 ? 0.5f : kind == 2 ? 0.4f : kind == 3 ? 0.3f : 0.15f;   // 3.03 s / 2.67 s / 1.1 s / 1.433 s
+    const float T = (float)last / 30.0f, fade = kind == 1 ? 0.5f : kind == 2 ? 0.4f : kind == 3 ? 0.3f : 0.15f;   // 3.03 s / 2.23 s / 1.1 s / 1.433 s
     if (t < 0.0f || t >= T || g_coop_peer_downed) return;
     float x = t * 30.0f; int k0 = (int)x; if (k0 > last) k0 = last; int k1 = k0 < last ? k0 + 1 : last; float f = x - (float)k0;
     float w = 1.0f; if (t > T - fade) { float u = (t - (T - fade)) / fade; w = 1.0f - u * u * (3.0f - 2.0f * u); }
@@ -2797,11 +2808,18 @@ void coop_reload_apply(float (*bent)[16])
     for (int b = 0; b < 13; b++) {
         float qs[4], q[4];
         sg_q_slerp(clip[k0][b], clip[k1][b], f, qs);
+        int kb0 = 0, kb1 = 0; float fb = 0.0f;
+        if (sg_u > 0.0f) {   // the shell loop's cross-fade
+            float xb = sg_xb < 0.0f ? 0.0f : sg_xb; kb0 = (int)xb; if (kb0 > last) kb0 = last; kb1 = kb0 < last ? kb0 + 1 : last; fb = xb - (float)kb0;
+            float qb[4], qo[4]; sg_q_slerp(clip[kb0][b], clip[kb1][b], fb, qb); sg_q_slerp(qs, qb, sg_u, qo); memcpy(qs, qo, sizeof qo);
+        }
         if (smg && b >= 3) {   // the arms (15..24): the ENEMY's own local rotation T -> the turn from the clone's C: D = T * C^T
             float T[9];
             if (b <= 5) {   // a clavicle: against the pelvis, turned with the chest -> its local target under the (rebuilt) bone 14
                 float qc[4], Qc[9], A[9], Tm[9], P14[9];
-                sg_q_slerp(clav[k0][b - 3], clav[k1][b - 3], f, qc); q2m(qc, Qc);
+                sg_q_slerp(clav[k0][b - 3], clav[k1][b - 3], f, qc);
+                if (sg_u > 0.0f) { float qb[4], qo[4]; sg_q_slerp(clav[kb0][b - 3], clav[kb1][b - 3], fb, qb); sg_q_slerp(qc, qb, sg_u, qo); memcpy(qc, qo, sizeof qo); }
+                q2m(qc, Qc);
                 mm3(Qc, Ycl, A); mm3(A, R1, Tm); rot3(bent[14], P14); mt3(Tm, P14, T);
             } else q2m(qs, T);
             float C[9];

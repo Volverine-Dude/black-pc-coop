@@ -372,12 +372,6 @@ void read_pad(uint32_t port, XGamepad &g)
         memset(&g, 0, sizeof g);
         g.wButtons = start;
     }
-    if (g_cfg.coop_role) {   // the partner model's MELEE (coop.cpp, packet anim bit 0x01000000): our melee action (32) pressed in play
-        static bool mw;
-        bool md = bindings::in_play() && !coop_game_paused() && !g_coop_downed && bindings::action_down(32, g.wButtons, g.bAnalogButtons);
-        if (md && !mw) g_coop_melee_ms = GetTickCount64();
-        mw = md;
-    }
     if (g_coop_downed && coop_game_paused() && !pd_logged) { pd_logged = true; logf("[input] co-op: downed with the pause menu open - the menu keeps its keys"); }
     if (!g_coop_downed) pd_logged = false;
     {   // co-op SPRINT (owner 20261115: "a sprint button bound to L1, only the host can turn it on or off; faster, the
