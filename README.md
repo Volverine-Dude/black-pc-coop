@@ -10,7 +10,7 @@ This is a fork of [black-pc](https://github.com/Spark198rus/black-pc) by **Spark
 
 - **All 8 missions can be finished in two-PC co-op**: every mission has been played through start to finish.
 - Latest release: [**BLACK co-op releases**](../../releases/latest) (the zip holds `port\black.exe`, `port\blackrt.dll`, README-COOP.txt and the license).
-- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4 and 0.9.9-beta have no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
+- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4, 0.9.9-beta and 0.9.9-beta2 have no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
 - Both players must run the same release.
 
 What co-op does:
@@ -20,12 +20,12 @@ What co-op does:
 - Downed instead of dead, with a revive: a downed player has 15 seconds. The partner revives them by standing next to them while a 5-second bar fills; by default it costs the reviver 25% of their health (not possible at 25% or less; the host can turn REVIVE COST off), and the revived player gets up with 75%. After the 15 seconds the downed player is out (shown in a death pose) until the next main objective is completed. Both downed = mission failed, and the host's restart restarts both.
 - Host lobby options:
   - DIFFICULTY: VANILLA = the regular game; CO-OP = players take more damage, enemies attack faster and aim slightly better.
-  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them. Soldiers keep at least 0.6 m apart, so a copy never stands on top of its original.
+  - ENEMY MULTIPLIERS: more enemies in either difficulty - each enemy can come with extra copies from the same spot (x2 on Normal and Hard, x2.5 on Black Ops), while both PCs have room for them. A copy comes out 0.3 s after its original, and soldiers keep at least 0.6 m apart, so a copy never stands on top of its original.
   - SPRINT, SPECIAL WEAPONS (silver / gold weapons on or off) and REVIVE COST.
   - On the CO-OP OPTIONS page: SKIP MOVIES (the host's setting: every movie skips itself for both).
 - Enemies treat both players the same: they go for the player they hear, see or have been hurt by, and keep that target instead of switching back and forth. The joiner is as easy to hit as the host, and on the joiner's screen enemy shots land where the joiner really is, even while moving.
 - Silencers are synced: the joiner's silenced shots stay quiet for the enemies, as the host's do, and each player's silencer shows on the partner's character.
-- The partner's character follows their moves: it walks backward when they backpedal, crouches when they crouch (it keeps the standing walk while crouch-moving) and its legs follow a sideways strafe. It aims where the partner looks, reloads like the enemy soldiers, swings its gun when the partner changes weapons and works the shotgun's pump when they fire it.
+- The partner's character is the same masked operative on every mission. It follows their moves: it walks backward when they backpedal, crouches when they crouch (it keeps the standing walk while crouch-moving) and its legs follow a sideways strafe. It aims where the partner looks, holds handguns with both hands, reloads like the enemy soldiers (a shotgun shell by shell, with the pump at the end), swings its gun when the partner changes weapons, works the shotgun's pump when they fire it, kicks with recoil on each shot of the other guns, and plays a rifle butt strike when they melee.
 - The partner's guns sound at their character, including the player-only ones: the Remington, the sniper rifle, the rocket launcher and the Glock. A silenced gun sounds silenced.
 - The partner's character sprints with the enemy soldiers' run, blending in and out of the aim pose.
 - Squadmates are synced: the host's squad drives the joiner's, so they stand, move and fight the same on both screens and follow the host.
@@ -46,6 +46,8 @@ What co-op does:
   - it also leaves a splatter on his body where it hit. It stays on him, alive or dead, and every pellet of a shotgun blast counts;
   - the hit puff is red;
   - a soldier who bled and dies smears blood where his body slides along a wall or floor.
+
+  On a Linux (Proton / Wine) host with LIGHTING ULTRA, the body splatters now use a shader form Wine's compiler should accept (not yet confirmed on Linux).
 - **MODERN AIM** (CO-OP OPTIONS, OFF / LOW / MED / HIGH, pad only): the look stick turns the view directly, at full speed at once, like a modern console shooter. A full push turns at 104 / 130 / 160 degrees a second, small pushes turn slower for fine aim, and holding the stick to the side speeds the turn up to x1.5.
 - More bullet holes: each map area keeps three times as many, shown out to about 100 m. Far enemies keep their full-detail model.
 
