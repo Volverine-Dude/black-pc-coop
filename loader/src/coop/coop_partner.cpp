@@ -2348,7 +2348,9 @@ void sg_inv(const float *m, float *o)   // rigid inverse (orthonormal rows)
 // underneath the right hand"). The handgun pose (kHoldPosePistol, the soldier's two-handed handgun aim) does not support the
 // gun hand. After the hold pose and the aim bend, a two-bone reach turns the left upper arm (19) and bends the elbow (21) so
 // the left hand (23) sits under the right hand (24): COOP_LH_OFS "down forward side" metres in the right hand's frame (down =
-// model up made square to the barrel, the barrel = bone 24's row 0, side = across). The elbow keeps its own bend plane.
+// model up made square to the barrel, the barrel = bone 24's row 0, side + = toward the partner's LEFT; default 0.07 0 -0.10:
+// face-on lpa..lpf, side 0 left the left hand and the gun it carries ~0.1 m to the viewer's right of the right hand). The
+// elbow keeps its own bend plane.
 // COOP_LH_UNDER=0 = off.
 volatile int g_lh_handgun;
 static void lh_rot_from_to(const float *u, const float *v, float *R)   // R (3x3, column convention: v = R u), unit u / v
@@ -2373,7 +2375,7 @@ static void lh_turn_bone(float *B, const float *R, const float *pivot)   // the 
 }
 void coop_left_hand_under(float (*bent)[16])
 {
-    static int on = -1; static float dn = 0.07f, fw = 0.0f, sd = 0.0f;
+    static int on = -1; static float dn = 0.07f, fw = 0.0f, sd = -0.10f;   // side -0.10: owner 20261215 "the left hand goes too much to the right from the right hand"
     if (on < 0) {
         char e[64] = {0};
         on = !(GetEnvironmentVariableA("COOP_LH_UNDER", e, sizeof e) && e[0] == '0');
@@ -2517,7 +2519,42 @@ static const float kSmgClav[92][3][4] = {
 #include "clone_smgclav.inc"
 };
 static const float kSmgYaw0 = -0.06636f;
-volatile int g_rl_kind;   // 0 = the switch swing (kReloadClip), 1 = the SMG reload (kSmgReload)
+// SHOTGUN RELOAD + MELEE (owner 20261215: "look for a melee animation for the self model as well as shotgun reload animation
+// ... the shielded enemy perform a melee and the shotgunner have a reload animation"). Recorded on mission 4 (route
+// owner_m4_2022_full; the host held beside shotgunners and shielded enemies: COOP_ROUTE_HOLD, COOP_MELEE_SURVEY /
+// COOP_RELOAD_SURVEY) and generated in the SMG reload's format (scratchpad clip_gen.py):
+//  - kSgReload: a shotgunner (type 1, soldier 801e84a0) loading shells - every ~0.6 s the right hand comes up to the loading
+//    port; frames 0..40 (rest -> rest, two shells) LOOP while the partner's reload bit holds, then 40..80 (two more shells
+//    and the pump) and a fade back to the aim.
+//  - kMelee: the shielded enemy's bash (its clip d51a6896; the shield soldiers carry weapon type 3 there, crouched behind the
+//    shield in d49b58d6): it rises and swings both arms in ~1 s; the partner plays it when its player melees (packet anim
+//    bit 0x01000000).
+static const float kSgReload[81][13][4] = {
+#include "clone_sgreload.inc"
+};
+static const float kSgReloadClav[81][3][4] = {
+#include "clone_sgreload_clav.inc"
+};
+static const float kSgReloadYaw0 = 0.15771f;
+static const int kSgLoopEnd = 40;
+static const float kMelee[34][13][4] = {
+#include "clone_melee.inc"
+};
+static const float kMeleeClav[34][3][4] = {
+#include "clone_melee_clav.inc"
+};
+static const float kMeleeYaw0 = -0.26846f;
+volatile int g_sg_rl_hold;    // the shotgun reload loops while the partner's reload bit holds
+volatile int g_anim_inject;   // COOP_ANIM_INJECT (solo tests) drives the clips: the packet's bits are left alone
+volatile float g_sg_rl_cut;   // clip frames skipped by the loop
+volatile int g_rl_kind;   // 0 = the switch swing (kReloadClip), 1 = the SMG reload (kSmgReload), 2 = the shotgun reload, 3 = the melee
+static bool coop_w_shotgun(uint32_t W)   // more than one pellet a round ([[W+0xF4]+0xC] -> [0])
+{
+    uint32_t ctx = 0, st = 0, pel = 1;
+    if (W < 0x80000000 || W >= 0x84000000 || !coop_safe_copy(&ctx, W + 0xF4, 4) || ctx < 0x80000000 || ctx >= 0x84000000) return false;
+    if (!coop_safe_copy(&st, ctx + 0xC, 4) || st < 0x80000000 || st >= 0x84000000 || !coop_safe_copy(&pel, st, 4)) return false;
+    return pel > 1 && pel <= 64;
+}
 static const int kRlBone[13] = {8, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
 static const int kRlParent[13] = {5, 8, 11, 14, 14, 14, 15, 16, 17, 19, 20, 21, 22};
 volatile uint64_t g_rl_start_ms; volatile uint32_t g_rl_n;
@@ -2556,30 +2593,76 @@ void coop_reload_anim_step(void)   // the partner's reload bit -> start
     bool rl = fresh && (g_coop_peer_anim & 2) && !g_coop_peer_downed;
     static bool rl_was;
     if (rl && !rl_was && (!g_rl_start_ms || now - g_rl_start_ms > 600)) {
-        g_rl_start_ms = now; g_rl_n++; g_rl_kind = 1;
-        if (g_rl_n <= 20) logf("coop: reload anim: the partner reloads (#%u) - their model plays the enemy SMG reload", g_rl_n);
+        bool sg = coop_w_shotgun(W);   // owner 20261215: the shotgun gets the shotgunners' shell loading
+        g_rl_start_ms = now; g_rl_n++; g_rl_kind = sg ? 2 : 1; g_sg_rl_cut = 0.0f;
+        if (g_rl_n <= 20) logf("coop: reload anim: the partner reloads (#%u) - their model plays the enemy %s reload", g_rl_n, sg ? "SHOTGUN (shell loading)" : "SMG");
     }
     rl_was = rl;
+    if (!g_anim_inject) g_sg_rl_hold = rl ? 1 : 0;
+    // MELEE (owner 20261215): the partner's melee press (packet anim bit 0x01000000, held 300 ms by the sender) -> the
+    // shielded enemy's bash, over whatever plays
+    bool ml = fresh && (g_coop_peer_anim & 0x01000000u) && !g_coop_peer_downed;
+    static bool ml_was; static uint32_t ml_n;
+    if (ml && !ml_was && !(g_rl_kind == 3 && g_rl_start_ms && now - g_rl_start_ms < 500)) {
+        g_rl_start_ms = now; g_rl_kind = 3; ml_n++;
+        if (ml_n <= 20) logf("coop: melee anim: the partner melees (#%u) - their model plays the shielded enemy's bash", ml_n);
+    }
+    ml_was = ml;
 }
 void coop_reload_apply(float (*bent)[16])
 {
+    {   // COOP_ANIM_INJECT="m20,m24,r27-30" (solo tests, seconds after the first call here): a melee at each mN, a reload from
+        // rA (the reload bit held until rB) - the partner-model clips without a partner's packets
+        static int ai = -1, nm, mf[8], rf; static float mt[8], r0 = -1.0f, r1 = -1.0f; static uint64_t base;
+        if (ai < 0) {
+            char e[96] = {0}; ai = 0;
+            if (GetEnvironmentVariableA("COOP_ANIM_INJECT", e, sizeof e) && e[0]) {
+                ai = 1; g_anim_inject = 1; base = GetTickCount64();
+                for (const char *q = e; *q;) {
+                    if (*q == 'm' && nm < 8) mt[nm++] = (float)atof(q + 1);
+                    else if (*q == 'r') sscanf(q + 1, "%f-%f", &r0, &r1);
+                    while (*q && *q != ',') q++; if (*q) q++;
+                }
+                logf("coop: anim inject: %d melee(s), reload %.1f-%.1f s (after %llu ms)", nm, r0, r1, (unsigned long long)base);
+            }
+        }
+        if (ai) {
+            uint64_t now = GetTickCount64(); float ts = (float)(now - base) / 1000.0f;
+            for (int i = 0; i < nm; i++) if (!mf[i] && ts >= mt[i]) { mf[i] = 1; g_rl_start_ms = now; g_rl_kind = 3; logf("coop: anim inject: MELEE at %.1f s", ts); }
+            if (r0 >= 0.0f && !rf && ts >= r0) {
+                uint32_t W = 0; if (g_p10_gdst >= 0x80000000 && g_p10_gdst < 0x84000000) coop_safe_copy(&W, g_p10_gdst + 0x278 + 0x28, 4);
+                rf = 1; g_rl_start_ms = now; g_rl_kind = coop_w_shotgun(W) ? 2 : 1; g_sg_rl_cut = 0.0f;
+                logf("coop: anim inject: RELOAD (%s) at %.1f s", g_rl_kind == 2 ? "shotgun" : "SMG", ts);
+            }
+            g_sg_rl_hold = (r0 >= 0.0f && ts >= r0 && ts < r1) ? 1 : 0;
+        }
+    }
     if (!g_rl_start_ms) return;
     extern volatile uint32_t g_coop_peer_downed;
     float t = (float)(GetTickCount64() - g_rl_start_ms) / 1000.0f;
-    const bool smg = g_rl_kind == 1;
+    const int kind = g_rl_kind;
+    const bool smg = kind >= 1;   // the absolute-arms clips: the SMG reload, the shotgun reload, the melee
     // owner (play on -127): the reload "still feels a bit slow, maybe a shorter duration like 2.2s" - the 3.03 s clip plays
     // in COOP_RELOAD_SEC (default 2.2) seconds; the ease in stays 0.2 s real time
     static float rl_sec = -1.0f;
     if (rl_sec < 0.0f) { char e[16] = {0}; rl_sec = GetEnvironmentVariableA("COOP_RELOAD_SEC", e, sizeof e) ? (float)atof(e) : 2.2f; if (rl_sec < 0.5f) rl_sec = 0.5f; }
     const float treal = t;
-    if (smg) t *= (91.0f / 30.0f) / rl_sec;   // clip time
-    const int last = smg ? 91 : 43;
-    const float (*clip)[13][4] = smg ? kSmgReload : kReloadClip;
-    const float T = (float)last / 30.0f, fade = smg ? 0.5f : 0.15f;   // 3.03 s / 1.433 s
+    if (kind == 1) t *= (91.0f / 30.0f) / rl_sec;   // clip time
+    if (kind == 2) {   // the shotgun reload: frames 0..kSgLoopEnd loop while the reload bit holds, then the rest plays out
+        float xx = t * 30.0f, L = (float)kSgLoopEnd;
+        if (g_sg_rl_hold && xx >= L && xx < 12.0f * L) g_sg_rl_cut = floorf(xx / L) * L;
+        t = (xx - g_sg_rl_cut) / 30.0f;
+    }
+    const int last = kind == 1 ? 91 : kind == 2 ? 80 : kind == 3 ? 33 : 43;
+    const float (*clip)[13][4] = kind == 1 ? kSmgReload : kind == 2 ? kSgReload : kind == 3 ? kMelee : kReloadClip;
+    const float (*clav)[3][4] = kind == 2 ? kSgReloadClav : kind == 3 ? kMeleeClav : kSmgClav;
+    const float yaw0 = kind == 2 ? kSgReloadYaw0 : kind == 3 ? kMeleeYaw0 : kSmgYaw0;
+    const float T = (float)last / 30.0f, fade = kind == 1 ? 0.5f : kind == 2 ? 0.4f : kind == 3 ? 0.3f : 0.15f;   // 3.03 s / 2.67 s / 1.1 s / 1.433 s
     if (t < 0.0f || t >= T || g_coop_peer_downed) return;
     float x = t * 30.0f; int k0 = (int)x; if (k0 > last) k0 = last; int k1 = k0 < last ? k0 + 1 : last; float f = x - (float)k0;
     float w = 1.0f; if (t > T - fade) { float u = (t - (T - fade)) / fade; w = 1.0f - u * u * (3.0f - 2.0f * u); }
-    float win = 1.0f; if (smg && treal < 0.2f) { float u = treal / 0.2f; win = u * u * (3.0f - 2.0f * u); }   // the SMG reload eases in (absolute arms)
+    const float ein = kind == 3 ? 0.12f : 0.2f;   // the absolute-arm clips ease in (the melee quicker)
+    float win = 1.0f; if (smg && treal < ein) { float u = treal / ein; win = u * u * (3.0f - 2.0f * u); }
     static const float I[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     auto rot3 = [](const float *M, float *o) {   // the rotation rows of a bone matrix, normalized
         for (int j = 0; j < 3; j++) {
@@ -2598,7 +2681,7 @@ void coop_reload_apply(float (*bent)[16])
     float Ycl[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}, R1[9];
     if (smg) {   // the clone's chest yaw against its pelvis, minus the soldier's at t0: the turn the reload follows
         float R14[9], rel[9]; rot3(bent[14], R14); rot3(bent[1], R1); mt3(R14, R1, rel);
-        float dl = atan2f(rel[2], rel[0]) - kSmgYaw0, cd = cosf(dl), sd = sinf(dl);
+        float dl = atan2f(rel[2], rel[0]) - yaw0, cd = cosf(dl), sd = sinf(dl);
         Ycl[0] = cd; Ycl[2] = sd; Ycl[6] = -sd; Ycl[8] = cd;
     }
     float loc[13][16];
@@ -2610,7 +2693,7 @@ void coop_reload_apply(float (*bent)[16])
             float T[9];
             if (b <= 5) {   // a clavicle: against the pelvis, turned with the chest -> its local target under the (rebuilt) bone 14
                 float qc[4], Qc[9], A[9], Tm[9], P14[9];
-                sg_q_slerp(kSmgClav[k0][b - 3], kSmgClav[k1][b - 3], f, qc); q2m(qc, Qc);
+                sg_q_slerp(clav[k0][b - 3], clav[k1][b - 3], f, qc); q2m(qc, Qc);
                 mm3(Qc, Ycl, A); mm3(A, R1, Tm); rot3(bent[14], P14); mt3(Tm, P14, T);
             } else q2m(qs, T);
             float C[9];

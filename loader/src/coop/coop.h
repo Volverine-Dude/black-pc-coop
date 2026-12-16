@@ -52,6 +52,7 @@ bool coop_project_point(const float world[3], float out[2]);
 // that says Partner; while we hold the button it always shows, released it fades out after 3 seconds"): input/xinput.cpp
 // passes the Show objectives action each pad poll, d3d/device.cpp draws the tag over the partner clone's head.
 void coop_partner_tag_input(bool held);
+extern volatile uint64_t g_coop_melee_ms;   // our last melee press (the partner model plays a melee)
 float coop_partner_tag_alpha();                 // 0 = hidden, 1 = full
 bool coop_partner_tag_point(float out[3]);      // the partner clone's head (world); false = no clone / stale partner
 extern volatile float g_coop_clone_pos[3];

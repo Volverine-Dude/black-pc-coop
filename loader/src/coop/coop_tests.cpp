@@ -234,7 +234,37 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
                 }
             }
         }
-        dist += speed * dt;
+        bool hold = false;
+        {   // COOP_ROUTE_HOLD="<types>;<m>;<ms>" (test, 20261215 melee survey: "the melee only occurs when staying very close to
+            // shielded enemies"): the ride stops while an enemy carrying one of those weapon types is within <m> (flat), at most
+            // <ms> per soldier
+            static int hinit; static uint64_t htypes; static float hdist = 2.0f; static int hms = 8000;
+            static uint32_t hbody; static uint64_t hstart;
+            if (!hinit) {
+                hinit = 1; char hv[64] = {0};
+                if (GetEnvironmentVariableA("COOP_ROUTE_HOLD", hv, sizeof hv) && hv[0]) {
+                    const char *q = hv;
+                    while (*q && *q != ';') { int v = atoi(q); if (v >= 0 && v < 64) htypes |= 1ull << v; while (*q && *q != ',' && *q != ';') q++; if (*q == ',') q++; }
+                    if (*q == ';') { q++; hdist = (float)atof(q); while (*q && *q != ';') q++; if (*q == ';') hms = atoi(q + 1); }
+                    logf("coop: route: holds while an enemy of the listed weapon types is within %.1f m (max %d ms each)", hdist, hms);
+                }
+            }
+            if (htypes) {
+                uint32_t sl[16]; uint32_t ns = enemy_slots(sl), nearb = 0;
+                for (uint32_t i = 0; i < ns && !nearb; i++) {
+                    uint32_t b = sl[i], W = 0; uint8_t tm = 0;
+                    if (!b || !coop_safe_copy(&tm, b + 0x39C, 1) || tm != 1 || !coop_safe_copy(&W, b + 0x278 + 0x28, 4)) continue;
+                    int wt = weapon_type(W); float ef[3];
+                    if (wt < 0 || wt >= 64 || !(htypes >> wt & 1) || !coop_safe_copy(ef, b + 0xA0, 12)) continue;
+                    float hx = ef[0] - f[0], hz = ef[2] - f[2];
+                    if (hx * hx + hz * hz < hdist * hdist && fabsf(ef[1] - f[1]) < 2.0f) nearb = b;
+                }
+                if (nearb && nearb != hbody) { hbody = nearb; hstart = now; logf("coop: route: HOLD - enemy %08x is close", nearb); }
+                if (nearb && now - hstart < (uint64_t)hms) hold = true;
+                if (!nearb) hbody = 0;
+            }
+        }
+        if (!hold) dist += speed * dt;
         if (dist >= total) { dist = total; arrived = 1; logf("coop: route: ARRIVED at the end of the route (%.0f m) - %.1f %.1f %.1f", total, f[0], f[1], f[2]); }
     }
     float d = dist - (g_cfg.coop_role == 2 ? 2.5f : 0.0f);     // the joiner trails behind the host
@@ -710,14 +740,34 @@ void coop_reload_survey()
     static int on = -1; static FILE *f; static int saved, nlog;
     if (on < 0) { char e[8] = {0}; on = GetEnvironmentVariableA("COOP_RELOAD_SURVEY", e, sizeof e) && e[0] == '1'; }
     static int smax = -1; if (smax < 0) { char e[8] = {0}; smax = GetEnvironmentVariableA("COOP_RELOAD_SURVEY_MAX", e, sizeof e) ? atoi(e) : 8; }
-    if (!on || !g_cfg.coop_role || saved >= smax) return;
+    // MELEE SURVEY (owner 20261215: "look for a melee animation for the self model ... the shielded enemy perform a melee",
+    // mission 3): an ENEMY soldier (+0x39C == 1) that comes within COOP_MELEE_SURVEY_DIST (2.5 m, flat) of our player gets its last 3.2 s and the
+    // next 1.5 s written to melee_survey.bin - per frame {u32 'MEL1', body, wtype, i32 ms from the approach, u32 its main
+    // clip hash ([blk+0x10])}, 25 x 16 floats; then 5 s before that soldier is taken again; max COOP_MELEE_SURVEY_MAX (8).
+    static int mon = -1, mmax = 8, msaved; static float mdist = 2.5f; static FILE *mf;
+    if (mon < 0) {
+        char e[16] = {0}; mon = GetEnvironmentVariableA("COOP_MELEE_SURVEY", e, sizeof e) && e[0] == '1';
+        if (GetEnvironmentVariableA("COOP_MELEE_SURVEY_MAX", e, sizeof e)) mmax = atoi(e);
+        if (GetEnvironmentVariableA("COOP_MELEE_SURVEY_DIST", e, sizeof e)) mdist = (float)atof(e);
+    }
+    // COOP_RELOAD_SURVEY_TYPES="1,13" = only those weapon types reload-recorded; COOP_MELEE_SURVEY_SKIP="15,4,6" = types the
+    // melee survey ignores (mission 4 test: the rifle soldiers walking past filled it)
+    static uint64_t rl_types = ~0ull, mel_skip = 0; static int tparsed;
+    if (!tparsed) {
+        tparsed = 1; char e[128] = {0};
+        auto parse = [](const char *t) { uint64_t m = 0; for (const char *q = t; *q;) { int v = atoi(q); if (v >= 0 && v < 64) m |= 1ull << v; while (*q && *q != ',') q++; if (*q) q++; } return m; };
+        if (GetEnvironmentVariableA("COOP_RELOAD_SURVEY_TYPES", e, sizeof e)) rl_types = parse(e);
+        if (GetEnvironmentVariableA("COOP_MELEE_SURVEY_SKIP", e, sizeof e)) mel_skip = parse(e);
+    }
+    bool rl_on = on && saved < smax, mel_on = mon && msaved < mmax;
+    if (!(rl_on || mel_on) || !g_cfg.coop_role) return;
     if (!g_rl) { g_rl = (RlRing *)calloc(16, sizeof(RlRing)); if (!g_rl) { on = 0; return; } for (int i = 0; i < 16; i++) g_rl[i].last_clip = -1; }
     uint32_t s[16]; uint32_t ns = enemy_slots(s);
     uint64_t now = GetTickCount64();
     for (uint32_t i = 0; i < 16; i++) {
         RlRing &r = g_rl[i];
         uint32_t b = i < ns ? s[i] : 0;
-        if (r.body != b) { r.body = b; r.last_clip = -1; r.armed = 0; r.head = 0; r.n = 0; r.last_ms = 0; }
+        if (r.body != b) { r.body = b; r.last_clip = -1; r.armed = 0; r.head = 0; r.n = 0; r.last_ms = 0; r.mel_armed = 0; r.mel_cool = 0; }
         if (!b || b == g_p10_gdst || coop_is_self(b)) continue;
         uint32_t W = 0, ctx = 0; int16_t clip = -1;
         if (!coop_safe_copy(&W, b + 0x278 + 0x28, 4) || W < 0x80000000 || W >= 0x84000000) continue;
@@ -725,14 +775,52 @@ void coop_reload_survey()
         // owner on -123: a gun CHANGE also raised the count (the new gun's magazine) - only the same gun's refill is a reload
         bool refill = r.last_clip >= 0 && clip > r.last_clip && W == r.W;
         r.last_clip = clip; r.W = W;
-        if (refill && !r.armed && r.n >= 30) { r.armed = 1; r.refill_ms = now; r.wtype = (uint32_t)weapon_type(W); }
+        int wtn = weapon_type(W);
+        if (rl_on && refill && !r.armed && r.n >= 30 && wtn >= 0 && wtn < 64 && (rl_types >> wtn & 1)) { r.armed = 1; r.refill_ms = now; r.wtype = (uint32_t)wtn; }
+        {   // once per weapon type: who carries it and their attachment slots (+0x258..+0x274) - to tell the shielded enemy
+            static uint64_t seen; uint8_t tm = 0; coop_safe_copy(&tm, b + 0x39C, 1);
+            if (wtn >= 0 && wtn < 64 && !(seen >> wtn & 1)) {
+                seen |= 1ull << wtn; uint32_t at[8] = {0}; coop_safe_copy(at, b + 0x258, sizeof at);
+                uint32_t eh[2] = {0, 0}, ent = 0; if (coop_safe_copy(&ent, W + 0xE8, 4) && ent >= 0x80000000 && ent < 0x84000000) coop_safe_copy(eh, ent, 8);
+                logf("coop: survey: weapon type %d (%08x_%08x) first on soldier %08x team %u | attachments %08x %08x %08x %08x %08x %08x %08x %08x",
+                     wtn, eh[1], eh[0], b, tm, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]);
+            }
+        }
         if (now - r.last_ms < 33) continue;   // 30 a second
         uint32_t blk = coop_anim_blk(b), arr = 0;
         if (!blk || !coop_safe_copy(&arr, blk + 0x50, 4) || arr < 0x80000000 || arr >= 0x84000000) continue;
         if (!coop_safe_copy(r.fr[r.head], arr, sizeof r.fr[0])) continue;
         r.ms[r.head] = (int32_t)(now & 0x7FFFFFFF);
+        r.clip[r.head] = 0; coop_safe_copy(&r.clip[r.head], blk + 0x10, 4);
         r.head = (r.head + 1) % 135; if (r.n < 135) r.n++;
         r.last_ms = now;
+        if (mel_on && g_player_max_obj >= 0x80000000 && g_player_max_obj < 0x84000000) {
+            float pf[3] = {0, 0, 0}, ef[3] = {0, 0, 0};
+            coop_safe_copy(pf, g_player_max_obj + 0xA0, 12); coop_safe_copy(ef, b + 0xA0, 12);
+            float dx = pf[0] - ef[0], dz = pf[2] - ef[2], dd = sqrtf(dx * dx + dz * dz);
+            uint8_t team = 0; coop_safe_copy(&team, b + 0x39C, 1);   // 1 = an enemy (mission 5 test: the squadmates beside us fired it)
+            if (team == 1 && !(wtn >= 0 && wtn < 64 && (mel_skip >> wtn & 1)) && !r.mel_armed && r.n >= 60 && dd < mdist && now >= r.mel_cool && fabsf(pf[1] - ef[1]) < 2.0f) {
+                r.mel_armed = 1; r.mel_ms = now; r.wtype = (uint32_t)weapon_type(W);
+                logf("coop: melee survey: soldier %08x (weapon type %u) within %.1f m of our player - recording", b, r.wtype, dd);
+            }
+            if (r.mel_armed && now - r.mel_ms >= 1500) {
+                if (!mf) mf = fopen("melee_survey.bin", "wb");
+                if (mf) {
+                    uint32_t start = (r.head + 135 - r.n) % 135;
+                    uint32_t nclips = 0, last = 0;
+                    for (uint32_t k = 0; k < r.n; k++) {
+                        uint32_t q = (start + k) % 135;
+                        uint32_t hd[5] = {0x314C454Du, b, r.wtype, (uint32_t)(r.ms[q] - (int32_t)(r.mel_ms & 0x7FFFFFFF)), r.clip[q]};
+                        fwrite(hd, 4, 5, mf); fwrite(r.fr[q], 64, 25, mf);
+                        if (r.clip[q] != last) { nclips++; last = r.clip[q]; }
+                    }
+                    fflush(mf); msaved++;
+                    logf("coop: melee survey: soldier %08x weapon type %u - %u frames saved (#%d), %u clip changes, now %.1f m away",
+                         b, r.wtype, r.n, msaved, nclips, dd);
+                }
+                r.mel_armed = 0; r.mel_cool = now + 5000;
+            }
+        }
         static int post = -1; if (post < 0) { char e[12] = {0}; post = GetEnvironmentVariableA("COOP_RELOAD_SURVEY_POST", e, sizeof e) ? atoi(e) : 600; }
         if (r.armed && now - r.refill_ms >= (uint64_t)post) {   // COOP_RELOAD_SURVEY_POST (0.6 s) after the refill: write the whole ring
             if (!f) f = fopen("reload_survey.bin", "wb");

@@ -63,7 +63,8 @@ struct DropRec { uint32_t item, type, sub, model, stk[6]; };
 struct DropMsg { uint32_t magic, seq, kind, type, sub; float mat[16]; };
 struct g_hm_pend_t { uint32_t enemy; int who; uint64_t ms; };
 struct ArmWin { uint32_t body, wtype, frames; int tag; uint64_t t0; float base[2][3], maxd[2]; int16_t last_clip; uint8_t on, saving; };
-struct RlRing { uint32_t body, W; int16_t last_clip; uint8_t armed; uint32_t head, n; uint64_t last_ms, refill_ms; uint32_t wtype; float fr[135][25][16]; int32_t ms[135]; };
+struct RlRing { uint32_t body, W; int16_t last_clip; uint8_t armed; uint32_t head, n; uint64_t last_ms, refill_ms; uint32_t wtype; float fr[135][25][16]; int32_t ms[135];
+                uint32_t clip[135]; uint8_t mel_armed; uint64_t mel_ms, mel_cool; };   // clip / mel_*: the melee survey
 struct HrTarget { float pos[3]; uint64_t ms; float speed; };
 struct ReactRec { uint32_t body, link, frames, shots; uint64_t t0; FILE *f; };
 struct HbRay { uint32_t shooter; uint64_t ms; float horiz, height; };

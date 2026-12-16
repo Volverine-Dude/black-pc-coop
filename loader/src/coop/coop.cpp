@@ -475,6 +475,7 @@ void coop_thunk_pawncap(); // pilot 12b: FUN_001df440 pawn-def capture
 void coop_thunk_factory(); // pilot 13b: call the pawn factory
 uint32_t g_p10_done = 0;   // 0 = waiting, 1 = cloned + registered
 uint32_t g_p10_tries = 0;
+volatile uint64_t g_coop_melee_ms;   // our last melee press (input/xinput.cpp) -> packet anim bit 0x01000000
 uint32_t g_p10_gdst = 0;   // the registered clone body (the observer reads it)
 // SELF MODEL (owner, play 20261114_005119: "while in spectator mode, the downed player cant see his model
 // crouching"): the local player is first-person only - BLACK has no body for it. A second chained factory
@@ -1528,6 +1529,15 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             // owner 20261120: "sync the model with the crouch status of each player" - our controller +0x40 = crouching
             // (FUN_001CC490 picks the crouch speeds from it; the same byte the AI link uses -> body +0x3A1)
             if (ctrl >= 0x80000000 && ctrl < 0x84000000 && *(volatile uint8_t *)(uintptr_t)(ctrl + 0x40)) pkt.anim |= 8u;
+            {   // owner 20261215: the partner model's MELEE - our melee press (input/xinput.cpp) held 300 ms in bit 0x01000000;
+                // COOP_FAKE_MELEE=<s>,<s>,... (test, seconds since the session start): a press at each
+                uint64_t nowm = GetTickCount64();
+                if (g_coop_melee_ms && nowm - g_coop_melee_ms < 300) pkt.anim |= 0x01000000u;
+                static float fm[8]; static int nfm = -1;
+                if (nfm < 0) { char e[96] = {0}; nfm = 0; if (GetEnvironmentVariableA("COOP_FAKE_MELEE", e, sizeof e)) for (const char *q = e; *q && nfm < 8;) { fm[nfm++] = (float)atof(q); while (*q && *q != ',') q++; if (*q) q++; } }
+                float ts = g_coop_t0 ? (float)(nowm - g_coop_t0) / 1000.0f : -1.0f;
+                for (int i = 0; i < nfm; i++) if (ts >= fm[i] && ts < fm[i] + 0.3f) pkt.anim |= 0x01000000u;
+            }
             {   // COOP_FAKE_CROUCH=<from>-<to> (test, seconds since the session start): send the crouch bit in that window
                 static float fc0 = -2.0f, fc1 = -1.0f;
                 if (fc0 < -1.5f) { char e[32] = {0}; fc0 = -1.0f; if (GetEnvironmentVariableA("COOP_FAKE_CROUCH", e, sizeof e)) sscanf(e, "%f-%f", &fc0, &fc1); }
