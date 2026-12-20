@@ -504,9 +504,21 @@ extern "C" void coop_log_pawn_def(void)
         }
     }
     if (ctx >= 0x80000000 && ctx < 0x84000000) {   // enemy identity: the ordinal of this spawn at its spawn point
+        // PER PART LOAD (owner two-PC play 20261220, mission 4 hot join: unseen shooters and frozen enemies on the joiner all the
+        // way through): the id's ordinal counted EVERY spawn at this ADDRESS since the level load - and a later part reuses its
+        // slot's memory (parts 1 / 3 / 5 / 7 in slot 0). The host, playing from the start, counted part 1's spawns into part 5's
+        // spawn point 81af1ad0 (host id 9070d9d4 = #3); the hot joiner, loaded at checkpoint 2, never had part 1 (#1, id 906ed9d2):
+        // the host's enemy had no puppet here (shots from nowhere) and ours had no host twin (never driven: frozen 40+ s). The
+        // count now starts again when another part holds this address's slot - the same on both copies however they got there.
+        int32_t cpart = coop_ctx_part(ctx);
         int k = -1;
         for (int i = 0; i < g_spawn_ctx_n; i++) if (g_spawn_ctx[i].ctx == ctx) k = i;
-        if (k < 0 && g_spawn_ctx_n < COOP_SPAWN_CTX_MAX) { k = g_spawn_ctx_n++; g_spawn_ctx[k].ctx = ctx; g_spawn_ctx[k].count = 0; }
+        if (k >= 0 && g_spawn_ctx[k].part != cpart) {
+            static uint32_t rl;
+            if (rl++ < 60) logf("coop: enemy id: spawn point %08x now belongs to part %d (was %d, %u spawns) - its count starts again", ctx, cpart, g_spawn_ctx[k].part, g_spawn_ctx[k].count);
+            g_spawn_ctx[k].count = 0; g_spawn_ctx[k].part = cpart;
+        }
+        if (k < 0 && g_spawn_ctx_n < COOP_SPAWN_CTX_MAX) { k = g_spawn_ctx_n++; g_spawn_ctx[k].ctx = ctx; g_spawn_ctx[k].count = 0; g_spawn_ctx[k].part = cpart; }
         if (k < 0) { static uint32_t fl; if ((fl++ % 50) == 0) logf("coop: enemy id: WARNING the spawn point table is full (%d) - spawn point %08x gets no counter (its enemies share one id)", g_spawn_ctx_n, ctx); }
         if (k >= 0) {
             g_spawn_ctx[k].count++;

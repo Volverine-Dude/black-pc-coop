@@ -2208,7 +2208,7 @@ void coop_enid_update(uint32_t pobj)
             }
         if (!ord) {   // no spawn seen for it (alive before the hook, or an unknown ctx): the spawn count so far, at least 1
             how = "fallback";
-            for (int i = 0; i < g_spawn_ctx_n; i++) if (g_spawn_ctx[i].ctx == cx) ord = g_spawn_ctx[i].count;
+            for (int i = 0; i < g_spawn_ctx_n; i++) if (g_spawn_ctx[i].ctx == cx && g_spawn_ctx[i].part == coop_ctx_part(cx)) ord = g_spawn_ctx[i].count;
             if (!ord) ord = 1;
         }
         int slot = -1;

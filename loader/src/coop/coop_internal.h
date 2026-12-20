@@ -24,7 +24,8 @@ struct ShotRay { float o[3], d[3]; };
 struct EnemyRec { uint32_t body; float hp; float feet[3]; float byaw, lyaw, lpitch; uint32_t fire; uint32_t id; uint32_t tgt; float bear; uint32_t sp; uint8_t tidx, tslot, part, havedef; uint32_t team; uint32_t dw[14]; uint32_t afp[4]; };
 struct EnId { uint32_t body, ctx, id; uint8_t live, killing, part, built; uint64_t ms; };
 struct CtxWpn { uint32_t ctx, dw[14], afp[4]; };
-struct g_spawn_ctx_t { uint32_t ctx, count; };
+struct g_spawn_ctx_t { uint32_t ctx, count; int32_t part; };   // part: the level part whose memory held ctx when counted (coop_ctx_part)
+int coop_ctx_part(uint32_t addr);   // coop_level.cpp: the level part held by the part slot whose memory holds addr (-1 = none)
 struct g_spawn_pend_t { uint32_t ctx, ord; uint64_t ms; };   // ms: when spawned (an entry never named = died unnamed)
 struct g_hmap_t { uint32_t host, local, id, seq; };   // id / seq: the enemy and the enemy packet that last named this host body
 struct g_idhost_t { uint32_t id, host; };

@@ -2631,6 +2631,27 @@ void coop_cp_recv(const uint8_t *raw, int len)
 // A part slot (world + 0x49D0 + k * 0x880) is LOADING when its state is not 0x1C (loaded) AND it holds a part. Two-PC
 // play 20261117 (-21): at the level's LAST part the spare slot sits at state 0x37 with part -1 (nothing left to load) -
 // every teleport / enter rule waited for "no slot loading" forever and the host was never pulled (424 s - the end).
+// PART OF AN ADDRESS (owner two-PC play 20261220, mission 4 hot join: "lots of enemy desync for the joiner" - unseen shooters
+// and frozen enemies all the way through). A level part loads into one of the two part slots (odd parts slot 0, even parts
+// slot 1 - the same on both copies) and its objects sit in that slot's memory (+0x0C / +0x10 = its two bases; mission 4: slot 0
+// 82b4e000 / 81a52800, slot 1 81c68000 / 81d7e800), REUSED by every later part of that slot. The slot whose base is the closest
+// below addr holds it; its +8 = the part it holds now.
+int coop_ctx_part(uint32_t addr)
+{
+    uint32_t W = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+    if (W < 0x80000000 || W >= 0x84000000 || addr < 0x80000000 || addr >= 0x84000000) return -1;
+    int best = -1; uint32_t bd = 0xFFFFFFFF;
+    for (int k = 0; k < 2; k++) {
+        uint32_t sl = W + 0x49D0 + k * 0x880;
+        for (int f = 0; f < 2; f++) {
+            uint32_t b = *(volatile uint32_t *)(uintptr_t)(sl + 0x0C + 4 * f);
+            if (b < 0x80000000 || b >= 0x84000000 || b > addr) continue;
+            if (addr - b < bd) { bd = addr - b; best = k; }
+        }
+    }
+    if (best < 0 || bd >= 0x01000000) return -1;   // not in a part slot's memory (the level's own objects)
+    return *(volatile int32_t *)(uintptr_t)(W + 0x49D0 + best * 0x880 + 8);
+}
 bool coop_slot_loading(uint32_t W, int k)
 {
     uint32_t sl = W + 0x49D0 + k * 0x880;
@@ -2654,6 +2675,7 @@ bool coop_slot_loading(uint32_t W, int k)
 static int g_jcu_on, g_jcu_go;           // JOINER: catching up / the host's go (CLHG) came meanwhile
 static uint64_t g_jcu_t0, g_jcu_req_ms, g_jcu_log_ms;
 static float g_jcu_hold[3]; static bool g_jcu_hold_ok;
+static int32_t g_jcu_sec_part = -9;   // the part a section started in while catching up (ENTERED below)
 static int32_t g_hb_part = -1, g_hb_secpart = -1; static uint32_t g_hb_sec; static uint64_t g_hb_ms;   // the host's beacon (CLPN)
 bool coop_jcu_active() { return g_jcu_on != 0; }
 void coop_jcu_begin(const char *why)
@@ -2662,7 +2684,7 @@ void coop_jcu_begin(const char *why)
     if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_HOT_PARTS", e, sizeof e) && e[0] == '0'); }
     if (g_cfg.coop_role != 2) return;
     if (!on) { logf("coop: hot join parts: OFF (COOP_HOT_PARTS=0)"); return; }
-    g_jcu_on = 1; g_jcu_go = 0; g_jcu_t0 = GetTickCount64(); g_jcu_req_ms = 0; g_jcu_log_ms = 0; g_jcu_hold_ok = false;
+    g_jcu_on = 1; g_jcu_go = 0; g_jcu_t0 = GetTickCount64(); g_jcu_req_ms = 0; g_jcu_log_ms = 0; g_jcu_hold_ok = false; g_jcu_sec_part = -9;
     logf("coop: hot join parts: %s - our world follows the host's level parts before we join (host beacon %s)", why,
          g_hb_ms ? "seen" : "not yet");
 }
@@ -2733,6 +2755,37 @@ static void coop_jcu_step(uint32_t W, int32_t cur, bool switching, uint64_t now)
     bool loading = false;
     for (int k = 0; k < 2; k++) if (coop_slot_loading(W, k)) loading = true;
     uint32_t state = *(volatile uint32_t *)(uintptr_t)(W + 0x5AE0), flag = *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8);
+    // ENTERED (owner 20261220, mission 1 hot join at checkpoint 4: "the part switch didn't trigger, level geometry wasn't
+    // loaded"). A checkpoint taken at a part ADVANCE restores the world advanced but not ENTERED: current part 4 (our section
+    // part too - nothing counts as switching), part 5 streamed into the other slot with +0x38 = 0 (its geometry off). The
+    // game's own enter trigger at the part entrance turns it on; the hot joiner is moved next to the host, past that trigger,
+    // and was taken as caught up at once ("section number 0 -> the host's 4"): part 5's ground never came on (the void next to
+    // the host) and no later part switch could run. Our section counts as running only once the next part's slot is on (or
+    // this is the level's last part); until then the ENTER (request 2) is ours to make.
+    int nxs = -1; int32_t nparts = 0;
+    for (int k = 0; k < 2; k++) if (*(volatile int32_t *)(uintptr_t)(W + 0x49D0 + k * 0x880 + 8) == cur + 1) nxs = k;
+    {
+        uint32_t pd = 0; uint8_t cnt = 0;
+        if (coop_safe_copy(&pd, W + 0x5AF4, 4) && pd >= 0x80000000 && pd < 0x84000000 && coop_safe_copy(&cnt, pd + 0x11, 1)) nparts = cnt;
+    }
+    bool last = nparts > 0 && cur >= nparts;   // parts are numbered 1..count (mission 1: 5 parts, parts 1-5)
+    bool entered = last || g_jcu_sec_part == cur || (nxs >= 0 && *(volatile uint8_t *)(uintptr_t)(W + 0x49D0 + nxs * 0x880 + 0x38) != 0);
+    if (!switching && g_cp_part >= g_hb_secpart && !entered) {
+        bool nx_ready = nxs >= 0 && *(volatile uint32_t *)(uintptr_t)(W + 0x49D0 + nxs * 0x880) == 0x1C;
+        if (state != 0x1C || flag != 0 || loading || !nx_ready || now - g_jcu_req_ms < 3000) {
+            if (now - g_jcu_log_ms > 3000) {
+                g_jcu_log_ms = now;
+                logf("coop: hot join parts: our part %d is the host's section part but not ENTERED - part %d %s (state %x, request %u%s)", cur, cur + 1,
+                     nxs < 0 ? "not in a slot yet" : nx_ready ? "loaded, waiting" : "loading", state, flag, loading ? ", a slot loading" : "");
+            }
+            return;
+        }
+        g_cp_forced_enter_ms = now;
+        *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = 2;
+        g_jcu_req_ms = now;
+        logf("coop: hot join parts: our part %d is the host's section part but its next part %d is off (slot %d, +0x38 = 0) - entering (+0x5AE8 = 2)", cur, cur + 1, nxs);
+        return;
+    }
     if (!switching && g_cp_part >= g_hb_secpart) {   // caught up: our section runs in the host's section part
         g_jcu_on = 0;
         logf("coop: hot join parts: CAUGHT UP in %.1f s - our section runs in part %d as the host's; our section number %u -> the host's %u",
@@ -3302,6 +3355,7 @@ void coop_checkpoint_section()
             logf("coop: level part: section %u here - world part %d, request %u (%s)", g_cp_sec + 0, *(volatile int32_t *)(uintptr_t)(W + 0x5AF0), *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8),
                  g_cp_forced_enter_ms && GetTickCount64() - g_cp_forced_enter_ms < 3000 ? "OUR forced enter request" : "the game's own enter trigger");
     }
+    if (coop_jcu_active()) g_jcu_sec_part = g_cp_part;   // ENTERED (coop_jcu_step): a section started in this part
     if (coop_jcu_active()) logf("coop: level part: section %u here - not told to the host (HOT JOIN PART CATCH-UP: we take its number once on its part)", g_cp_sec);
     else coop_cp_send(g_cp_peer_sec >= g_cp_sec ? "the partner is there already" : "first");   // the partner learns our section
 }
