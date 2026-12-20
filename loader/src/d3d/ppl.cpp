@@ -4314,7 +4314,11 @@ void ppl_view_up_and_sun(float up[4], float sun[4])
     float v[3];
     for (int r = 0; r < 3; r++) v[r] = (g_vp_rows[r][0] * g_sun[0] + g_vp_rows[r][1] * g_sun[1] + g_vp_rows[r][2] * g_sun[2]) * s[r];
     float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (n > 1e-6f) sun[0] = v[0] / n, sun[1] = v[1] / n, sun[2] = v[2] / n, sun[3] = g_draw_char || g_draw_foliage ? 0.0f : sun_gain * g_sun_w;
+    // characters / props / guns: no world light of their own (the game's shading has it), but on ULTRA its strength for
+    // its shadow (v15e, build_sm3's u3: a character in a wall's shadow loses the sun's share; BLACK_PPL_SUNCHAR=0: not)
+    static const bool sun_char = env_f("BLACK_PPL_SUNCHAR", 1.0f) > 0.0f;
+    const bool none = g_draw_foliage || (g_draw_char && !(sun_char && ppl_ultra_shader()));
+    if (n > 1e-6f) sun[0] = v[0] / n, sun[1] = v[1] / n, sun[2] = v[2] / n, sun[3] = none ? 0.0f : sun_gain * g_sun_w;
 }
 
 // The lamp map onto sampler 5 (made / refreshed on the first lit draw of a frame)
@@ -4505,6 +4509,31 @@ void ppl_upload(IDirect3DDevice9 *d)
         }
         x[58][0] = (float)ne;
         send_consts(d, true, 70, &x[0][0], 59);
+        // c134 the lamp (view space, reach), c135 its shader light id (the cube wall test) and brightness, c136 its colour:
+        // the strongest reflect-only light at the camera (g_vl is sorted by strength here) - it casts on ULTRA (v15c) and
+        // lights (kLampLight: characters, the bumps' relief) on HIGH and ULTRA. Picked here, not per pixel: a "strongest so
+        // far" carried through the shader's light loops made the m5 corridor 5x slower (41 ms against 7.2 ms; c2fa31a's
+        // "brightest glint" was the same). Only reflect-only lights (HIGH and up) are picked: none on MED (x = -1).
+        float lm[3][4] = {{0, 0, 0, 1.0f}, {-1.0f, 0, 0, 0}, {}};
+        const ViewLight *cast = nullptr;
+        for (int i = 0; i < g_vl_n && i < slots + 29; i++) {
+            const ViewLight &v = g_vl[i];
+            if (!v.spec_only || v.spark) continue;
+            memcpy(lm[0], v.pos, 12), lm[0][3] = v.reach;
+            lm[1][0] = i < slots ? 1.0f + i : 4.0f + (i - slots);
+            lm[1][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain;
+            for (int q = 0; q < 3; q++) lm[2][q] = v.col[q] * gain;
+            cast = &v;
+            break;
+        }
+        static float cast_w[3] = {1e9f, 1e9f, 1e9f};
+        static uint32_t cast_n;
+        if (cast && cast_n < 200 && fabsf(cast->wpos[0] - cast_w[0]) + fabsf(cast->wpos[1] - cast_w[1]) + fabsf(cast->wpos[2] - cast_w[2]) > 0.5f) {
+            memcpy(cast_w, cast->wpos, 12), cast_n++; // a new lamp (the first 200)
+            logf("[ppl] the lamp: at %.1f %.1f %.1f lights%s (reach %.1f m, colour %.2f %.2f %.2f, %.1f m away)", cast->wpos[0], cast->wpos[1], cast->wpos[2],
+                 ppl_ultra_shader() ? " and casts" : "", cast->reach, lm[2][0], lm[2][1], lm[2][2], sqrtf(lm[0][0] * lm[0][0] + lm[0][1] * lm[0][1] + lm[0][2] * lm[0][2]));
+        }
+        send_consts(d, true, 134, &lm[0][0], 3);
         const float fog[4] = {render_state()[XRS_FOGENABLE] ? 1.0f : 0.0f, 0, 0, 0};
         send_consts(d, true, 50, fog, 1);
         float us[2][4] = {};
@@ -4546,29 +4575,7 @@ void ppl_upload(IDirect3DDevice9 *d)
             // (the lamps' on alpha-tested surfaces too: the m5 corridor's grating floor is one - and "foliage" (ppl_sun_sample:
             // every alpha-tested draw but a character's) - and it is where a ceiling lamp puts a person's shadow)
             u[4][0] = soft_ls, u[4][1] = ssdbg, u[4][2] = at ? 0.0f : sunsh, u[4][3] = lampsh;
-            // c134 the lamp that casts (view space, reach), c135 its shader light id (the cube wall test) and brightness: the
-            // strongest reflect-only light at the camera (g_vl is sorted by strength here). Picked here, not per pixel: a
-            // "strongest so far" carried through the shader's light loops made the m5 corridor 5x slower (41 ms against
-            // 7.2 ms; c2fa31a's "brightest glint" was the same)
-            u[5][3] = 1.0f, u[6][0] = -1.0f;
-            const ViewLight *cast = nullptr;
-            for (int i = 0; i < g_vl_n && i < slots + 29; i++) {
-                const ViewLight &v = g_vl[i];
-                if (!v.spec_only || v.spark) continue;
-                memcpy(u[5], v.pos, 12), u[5][3] = v.reach;
-                u[6][0] = i < slots ? 1.0f + i : 4.0f + (i - slots);
-                u[6][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain;
-                cast = &v;
-                break;
-            }
-            static float cast_w[3] = {1e9f, 1e9f, 1e9f};
-            static uint32_t cast_n;
-            if (lampsh > 0 && cast && cast_n < 200 && fabsf(cast->wpos[0] - cast_w[0]) + fabsf(cast->wpos[1] - cast_w[1]) + fabsf(cast->wpos[2] - cast_w[2]) > 0.5f) {
-                memcpy(cast_w, cast->wpos, 12), cast_n++; // a new lamp casts (the first 200)
-                logf("[ppl] lamp shadow: the lamp at %.1f %.1f %.1f casts (reach %.1f m, brightness %.2f, %.1f m away)", cast->wpos[0], cast->wpos[1], cast->wpos[2],
-                     cast->reach, u[6][1], sqrtf(u[5][0] * u[5][0] + u[5][1] * u[5][1] + u[5][2] * u[5][2]));
-            }
-            send_consts(d, true, 129, &u[0][0], 7);
+            send_consts(d, true, 129, &u[0][0], 5); // (c134-c136, the lamp: with the world lights above)
             ppl_stage_bind(d, 15, dt, 3);
         }
     } else if (!ppl_ps_bump(render_state()[XRS_PSTEXTUREMODES])) {
@@ -4753,8 +4760,6 @@ static const char *kUltraDecls =
     "float4 pplPV[3] : register(c129);\n" // the depth's frame: world -> clip x, y, w rows
     "float4 pplSS : register(c132);\n"    // x: screen-space shadows on (this draw), y: ray length (m), z: thickness (m), w: the strongest light's size (m)
     "float4 pplSS2 : register(c133);\n"   // x: the lamps' size (m), y: debug (1 the reprojection, 2 the screen-space shadow), z: the world light's shadow, w: the lamps'
-    "float4 pplLm : register(c134);\n"   // the lamp that casts: view-space position, reach
-    "float4 pplLmI : register(c135);\n"  // x: its shader light id (-1: none), y: its brightness
     "float3 pplDirW(float3 v) { return float3(dot(pplVW[0].xyz, v), dot(pplVW[1].xyz, v), dot(pplVW[2].xyz, v)); }\n"
     "static const float2 kPD[12] = {\n"   // a Poisson disc
     "  float2(-0.326212, -0.405805), float2(-0.840144, -0.073580), float2(-0.695914, 0.457137), float2(-0.203345, 0.620716),\n"
@@ -4863,6 +4868,9 @@ const char *ppl_ps_decls(int mode)
                "float4 pplLsP[10] : register(c56);\n" // the tested lights: world position, reach
                "float4 pplLsI[3] : register(c66);\n" // which shader light each cube is for (-1: none)
                "float4 pplLsDbg : register(c69);\n"  // x > 0: the wall test's debug tint
+               "float4 pplLm : register(c134);\n"    // the lamp (the strongest reflect-only light here): view-space position, reach
+               "float4 pplLmI : register(c135);\n"   // x: its shader light id (-1: none), y: its brightness
+               "float4 pplLmC : register(c136);\n"   // its colour (kLampLight)
                "samplerCUBE pplShadow : register(s4);\n"
                "sampler2D pplMap : register(s5);\n"
                "samplerCUBE pplLS0 : register(s6);\n"
@@ -4907,6 +4915,8 @@ static void glint_tokens(std::string &t)
     };
     put("GLINT_EXP", env_f("BLACK_PPL_GLINT_EXP", 8.0f));
     put("GLINT_K", env_f("BLACK_PPL_GLINT_GAIN", 1.4f)); // (1.1: owner "need to be slightly brighter")
+    put("LAMPCHR_K", env_f("BLACK_PPL_LAMPCHR", 0.5f));        // the lamp's light on characters (kLampLight)
+    put("LAMPRELIEF_K", env_f("BLACK_PPL_LAMPRELIEF", 2.0f));  // its relief on level surfaces
 }
 
 // owner: "make lamps cast shadows too": the lamps, bulbs and halos light nothing of their own (their light is in the
@@ -4921,12 +4931,41 @@ static const char *kLampWeight0 = "      float3 L0 = pplLm.xyz - P; float d0 = d
 static const char *kLampWeight1 = " * (abs(pplTex.z + 1) > 0.5);\n"; // (pplTex.z -1: a character; level 0+, foliage -2)
 static const char *kShadowTrace = "sv = pplSsVis(Pw, kl > ks ? pplToW(pplLm.xyz) : Pw + normalize(pplDirW(Ls)) * 50, jit);";
 
+// Owner: "for the HIGH and ULTRA, can we actually produce a real lighting effect instead of glints ?" The lamps, bulbs
+// and halos are reflect-only lights (glints) because their light is in the level's baked lighting (v12f: adding it lit
+// every wall twice). The lamp (c134-c136: the strongest of them at the camera) now lights, after the light loops:
+// - characters, props and guns (pplTex.z -1: no lightmap, the game lights each with one value for the whole object): its
+//   real light, softly wrapped like every light on them, x BLACK_PPL_LAMPCHR (0.5: that one value already holds some
+//   of the lamp); not foliage (-2: alpha-tested level surfaces, baked);
+// - level surfaces: its direction, not more light - the baked colour x (bumped - flat facing) x BLACK_PPL_LAMPRELIEF (2),
+//   like the world light's relief: the bumps' sides toward the lamp brighter, the far sides darker, the mean the baked
+//   light's; in the lamp's colour (the far sides lose its tint, as they would in the bake).
+// On ULTRA where the lamp's shadow is traced (v15c: kl > ks), what blocks it blocks this light too. Not per light inside
+// the loops: one more register there in every ULTRA shader (29 -> 30, 31 -> 32) made the m5 corridor 50 ms a frame (9.5).
+static const char *kLampLight =
+    "      {\n"
+    "        float3 L1 = pplLm.xyz - P; float d1 = dot(L1, L1);\n"
+    "        float f1 = saturate(1 - d1 / (pplLm.w * pplLm.w)); f1 *= f1 * (pplLmI.x >= 0) * LSVIS(pplLmI.x) * pplTex.w LAMP_SHADOW;\n"
+    "        L1 *= rsqrt(max(d1, 1e-6)); float n1 = dot(N, L1);\n"
+    "        [branch] if (f1 > 0.001) res.rgb = saturate(res.rgb + f1 * pplLmC.rgb * (chr > 0 ? t0.rgb * (saturate(n1 * 0.35 + 0.65) * LAMPCHR_K * (pplTex.z > -1.5))\n"
+    "                                                                           : res.rgb * ((saturate(dot(Nb, L1)) - saturate(n1)) * LAMPRELIEF_K)));\n"
+    "      }\n";
+
 // The ps_3_0 epilogue (mode 2), and its LIGHTING ULTRA variant (mode 3: soft cube shadows, screen-space shadows)
 static std::string build_sm3(bool ultra)
 {
     std::string s = ppl_ps_epilogue_base();
     size_t at = s.find("    {\n      float4 lm = tex2D(pplMap");
     if (at == std::string::npos) return s;
+    { // the lamp's light (kLampLight): in the world light's block, before its relief (on ULTRA after the shadows, u3 below)
+        const char *k = "      float3 Up = normalize(I.tc7.xyz);";
+        const size_t p = s.find(k);
+        std::string t = kLampLight;
+        const size_t q = t.find(" LAMP_SHADOW");
+        t.replace(q, 12, ultra ? " * (kl > ks ? sv : 1)" : "");
+        if (p != std::string::npos) s.insert(p, t);
+        else logf("[ppl] shader model 3 light pass: the lamp's light has no place (check build_sm3)");
+    }
     // world lights 4-32 (no shadow): a real loop that stops at the count in use, each light only where it reaches
     s.insert(at, "    [loop] for (int lk = 0; lk < 29; lk++) {\n"
                  "      if (lk >= pplN.x) break;\n"
@@ -4991,13 +5030,20 @@ static std::string build_sm3(bool ultra)
             // light: nothing of theirs to take away). The world light (the level's dominant light, from the characters'
             // shading: the sun outdoors) now casts too: the ray toward it through the depth; where a character or prop
             // blocks it, a share of the baked light is taken (pplSS2.z, BLACK_PPL_SUNSHADOW) and its relief / highlight off
+            // v15e (owner: "can we apply it to the sun glint too ?" -> "Build both"): characters, props and guns take the
+            // world light's shadow too (a soldier stepping into a wall's or a tree's shadow loses the sun's share of his
+            // light): ppl_view_up_and_sun sends them the sun's strength on ULTRA (BLACK_PPL_SUNCHAR), not foliage (-2). On
+            // them a fixed 0.75 instead of the facing term: their N is each triangle's (no vertex normal in the pixel
+            // shader), and the facing cut the shadow into triangles with hard edges (first build, BLACK_PPL_SSDBG=3 on the
+            // squadmate's legs); now its edges are the trace's. The side turned away from the sun takes it too (its ray runs
+            // into the body: its own shadow). The sun's highlight and sheen stay off them (ppl_ps_epilogue_raw: x (1 - chr))
             const char *u3 = "      float fb = saturate(dot(Nb, Ls)), ff = saturate(dot(N, Ls));\n";
             size_t p3 = s.find(u3);
             if (p3 != std::string::npos)
                 s.insert(p3 + strlen(u3), std::string(kLampWeight0) +
                          "      float kl = saturate(1 - d0 / (pplLm.w * pplLm.w)); kl *= kl;\n"
                          "      kl = pplSS2.w * saturate(2 * kl * saturate(dot(N, L0) * rsqrt(max(d0, 1e-6)) * 4) * pplLmI.y * LSVIS(pplLmI.x))" + kLampWeight1 +
-                         "      float ks = pplSS2.z * saturate(sk * 1.25) * saturate(ff * 3) * (chr == 0 && sk > 0 && ff > 0.02);\n"
+                         "      float ks = pplSS2.z * saturate(sk * 1.25) * (chr > 0 ? 0.75 : saturate(ff * 3) * (ff > 0.02)) * (pplTex.z > -1.5 && sk > 0);\n"
                          "      float sv = 1;\n"
                          "      [branch] if (max(kl, ks) > 0.01) {\n"
                          "        " + kShadowTrace + " ssmin = min(ssmin, sv);\n"
@@ -5237,18 +5283,19 @@ static const char *ppl_ps_epilogue_raw()
            "      float3 Ng = normalize(Up * (nu < 0 ? -1 : 1) + tilt * lerp(1, SUNTILT_K, saturate(sqrt(saturate(1 - ua * ua)) * 6)));\n"
            "      float3 Hs = normalize(Ls + V);\n"
            "      float sh = lerp(pow(saturate(dot(Nw, Hs)), SUNEXP_K), pow(saturate(dot(Ng, Hs)), SUNEXP_K), smoothstep(0.4, 0.8, ua));\n"
-           "      float ssp = sh * gloss * SUNSPEC_K * 1.2 * SUN_ON;\n"
+           "      float ssp = sh * gloss * SUNSPEC_K * 1.2 * SUN_ON * (1 - chr);\n"
            "      float lum = dot(res.rgb, LUM);\n"
            "      res.rgb = saturate(res.rgb * (1 + sk * 2 * (fb - ff)) + sk * ssp * (0.25 + lum) * float3(1, 0.96, 0.88));\n"
            // the sheen of the baked light: the light at this pixel is about the final colour over the texture's own
            // brightness; reflected with Fresnel (more at grazing angles), more where the reflection looks up toward the
-           // lamps and the sky the level was lit by. Level surfaces on MED only (sk: 0 on LOW and on characters).
+           // lamps and the sky the level was lit by. Level surfaces on MED only (sk: 0 on LOW; characters: not here (1 - chr), sk
+           // on them on ULTRA for the sun's shadow, v15e).
            "      float tl = dot(t0.rgb, LUM);\n"
            "      float3 bake = min(res.rgb / max(tl, 0.1), 1.5);\n"
            "      float fr = 0.04 + 0.96 * pow(1 - saturate(dot(Nb, V)), 5);\n"
            "      float3 R = reflect(-V, Nb);\n"
            "      float upw = 0.35 + 0.65 * saturate(dot(R, normalize(I.tc7.xyz)));\n"
-           "      res.rgb = saturate(res.rgb + (sk > 0) * SHEEN_K * gloss * fr * upw * bake);\n"
+           "      res.rgb = saturate(res.rgb + (sk > 0) * (1 - chr) * SHEEN_K * gloss * fr * upw * bake);\n"
            "    }\n"
            // BLACK_PPL_DEBUG=1: lit surfaces tinted magenta (c28.w > 0); =2: only what the shadow cube darkens (c28.w < 0)
            "    res.rgb = lerp(res.rgb, float3(1, 0, 1), pplC[0].w > 0 ? pplC[0].w : -pplC[0].w * 2 * shadowed);\n"
