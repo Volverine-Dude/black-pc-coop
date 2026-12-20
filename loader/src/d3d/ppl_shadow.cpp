@@ -468,6 +468,60 @@ bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
 
 bool ppl_lamp_cube_sealed(int i) { return i >= 0 && i < kLampCubes && g_lc_valid[i] && g_lc_sealed[i]; }
 
+// v15f (owner: "environment shadows like F.E.A.R", "hard shadows"): the lamp's own sharp cube for its hard shadow
+// (kLampLight reads sampler 6), BLACK_PPL_ENVRES a face (1024: R32F 24 MB, a texel 1 cm at 5 m; the pool's 256 drew 4 cm
+// stairs on a pipe's shadow). The same contents as the lamp's pool cube (distance / reach), sharper. Kept while the lamp
+// and the level cache stay the same; at most one render a frame (meanwhile the pool cube serves).
+namespace {
+IDirect3DCubeTexture9 *g_hc;
+IDirect3DSurface9 *g_hc_depth;
+float g_hc_pos[3], g_hc_reach;
+uint32_t g_hc_tris, g_hc_frame;
+bool g_hc_valid, g_hc_failed;
+} // namespace
+
+uint32_t ppl_lamp_hard_res()
+{
+    static const uint32_t r = [] {
+        const char *e = getenv("BLACK_PPL_ENVRES");
+        const int v = e && *e ? atoi(e) : 1024;
+        return (uint32_t)std::min(std::max(v, 0), 2048);
+    }();
+    return r;
+}
+
+bool ppl_lamp_hard_cube(const float wpos[3], float reach)
+{
+    const uint32_t res = ppl_lamp_hard_res();
+    if (res < 64 || g_order.empty() || g_hc_failed || !ensure_targets()) return false;
+    IDirect3DDevice9 *d = host3d::dev();
+    if (!g_hc && FAILED(d->CreateCubeTexture(res, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_hc, nullptr))) {
+        g_hc_failed = true;
+        logf("[ppl] the lamp's sharp cube (%u): no render target - its pool cube serves", res);
+        return false;
+    }
+    if (!g_hc_depth && FAILED(d->CreateDepthStencilSurface(res, res, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &g_hc_depth, nullptr))) {
+        g_hc_failed = true;
+        logf("[ppl] the lamp's sharp cube (%u): no depth surface - its pool cube serves", res);
+        return false;
+    }
+    const float dx = wpos[0] - g_hc_pos[0], dy = wpos[1] - g_hc_pos[1], dz = wpos[2] - g_hc_pos[2];
+    const bool same = g_hc_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_hc_reach;
+    if (same && g_hc_tris == g_used_tris) return true;
+    const uint32_t f = g_frame_count.load();
+    if (g_hc_frame == f) return same;
+    g_hc_frame = f;
+    size_t nruns = 0;
+    const uint32_t tris = render_into(g_hc, g_hc_depth, res, wpos, reach, nruns);
+    g_hc_valid = true;
+    memcpy(g_hc_pos, wpos, 12);
+    g_hc_reach = reach;
+    g_hc_tris = g_used_tris;
+    static uint32_t logged;
+    if (logged++ < 40) logf("[ppl] the lamp's sharp cube (%u): light at %.1f %.1f %.1f reach %.0f m: %u triangles in %zu runs", res, wpos[0], wpos[1], wpos[2], reach, tris, nruns);
+    return true;
+}
+
 // The lighting's samplers 4-15 (the shadow cube, the lamp map, the lamps' cubes): what each was last sent, so a draw
 // that binds the same texture sends nothing. Perf (owner: "optimizations are needed"): the 10 lamp cubes alone were
 // 40 D3D calls a draw (~0.6 ms a frame at ~700 draws). Only the lighting uses these stages (the game's are 0-3; the
@@ -529,6 +583,8 @@ void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i)
     const bool on = i >= 0 && i < kLampCubes && g_lc[i];
     ppl_stage_bind(d, 6 + stage, on ? g_lc[i] : nullptr, 1);
 }
+
+void ppl_lamp_hard_cube_bind(IDirect3DDevice9 *d) { ppl_stage_bind(d, 6, g_hc, 1); }
 
 bool ppl_shadow_has(const float wpos[3])
 {
@@ -677,6 +733,9 @@ void ppl_release_targets()
     }
     if (g_lc_depth) g_lc_depth->Release();
     g_lc_depth = nullptr;
+    if (g_hc) g_hc->Release();
+    if (g_hc_depth) g_hc_depth->Release();
+    g_hc = nullptr, g_hc_depth = nullptr, g_hc_valid = false;
     if (g_lc_sys) g_lc_sys->Release();
     g_lc_sys = nullptr;
     if (g_sd_tex) g_sd_tex->Release();

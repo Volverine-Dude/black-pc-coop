@@ -44,6 +44,9 @@ bool ppl_shadow_has(const float wpos[3]); // the big cube holds this light
 bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe = true); // the lights' cubes (v13z): kept, re-rendered when the level grows; probe: the sealed test
 bool ppl_lamp_cube_sealed(int i); // its light sits inside an object (a surface within 0.8 m in 60 % of directions)
 void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i); // sampler 6 + stage <- pool cube i (-1: none)
+uint32_t ppl_lamp_hard_res();                                    // v15f: the lamp's sharp cube, a face (BLACK_PPL_ENVRES; < 64: none)
+bool ppl_lamp_hard_cube(const float wpos[3], float reach);       // rendered / kept for the lamp; false: not ready (the pool cube serves)
+void ppl_lamp_hard_cube_bind(IDirect3DDevice9 *d);               // sampler 6 <- it
 // ULTRA's screen-space shadows: the scene's depth as view depth in metres, copied before the game clears it (device.cpp
 // D3DDevice_Clear); the lit pixel shader traces each light's ray through it (the last capture, reprojected)
 void ppl_depth_scene(IDirect3DSurface9 *ds);                         // the depth surface this frame's world draws use
