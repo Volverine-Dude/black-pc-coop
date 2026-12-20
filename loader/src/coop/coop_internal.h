@@ -410,6 +410,12 @@ extern int g_trig_n;
 extern uint32_t g_trig_T;
 extern int g_trig_host_n;
 extern int g_trig_n_kept;
+// TRIGGER LIST MAP (coop_level.cpp): the joiner maps the host's trigger indices to its own through the host's objects
+void coop_trig_map_reset(void);
+void coop_trig_hobj_recv(const uint8_t *raw, int len);                 // joiner: "CLTO"
+void coop_trig_host_counts(const uint8_t *cnt, uint32_t tn, uint32_t tag);   // joiner: "CLTG", host order -> ours
+int coop_trig_req_pack(uint16_t *out, uint32_t *tag);                  // joiner: our requests in the host's indices
+void coop_trig_hobj_send(void);                                        // host: "CLTO"
 extern uint32_t g_trig_gap[64];
 extern int g_trig_gap_n;
 extern uint16_t g_gap_owed[64];

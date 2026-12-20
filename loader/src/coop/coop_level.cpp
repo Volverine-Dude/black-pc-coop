@@ -440,7 +440,8 @@ static void coop_path_rec(void)   // host, every frame - also while the trigger 
     uint32_t R = *(volatile uint32_t *)(uintptr_t)0x002D1988, me = 0;
     if (R >= 0x80000000 && R < 0x84000000 && coop_safe_copy(&me, R + 0x22980, 4) && me >= 0x80000000 && me < 0x84000000 && coop_safe_copy(f, me + 0xA0, 12)) coop_path_add(0, f);
     uint32_t c = g_p10_gdst;
-    if (c >= 0x80000000 && c < 0x84000000 && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 400 && coop_safe_copy(f, c + 0xA0, 12)) coop_path_add(1, f);
+    if (c >= 0x80000000 && c < 0x84000000 && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 400 && !coop_peer_spectating() &&   // not the parked spectator
+        coop_safe_copy(f, c + 0xA0, 12)) coop_path_add(1, f);
 }
 void coop_trig_table(void)
 {
@@ -468,6 +469,10 @@ void coop_trig_table(void)
     for (int i = 0; i < g_trig_n; i++) for (int j = 0; j < old_n; j++) if (old_obj[j] && old_obj[j] == g_trig_obj[i]) { g_trig_cnt[i] = old_cnt[j]; kept++; break; }
     g_trig_n_kept = g_trig_n;
     if (g_trig_n) logf("coop: trigger sync: table %08x, %d class A/E triggers indexed (world part %d, %d counts kept)", T, g_trig_n, wp, kept);
+    if (g_trig_n && g_cfg.coop_role == 2) {   // TRIGGER LIST MAP (below): a new list - the host's must come again
+        coop_trig_map_reset();
+        if (g_trig_req_n) { logf("coop: trigger sync: %d request(s) of the old list dropped at the re-index", g_trig_req_n); g_trig_req_n = 0; }
+    }
     if (g_trig_n) {   // the environment triggers (local) and the part-load sweep's candidates (host: NEW objects after a part switch)
         int env = 0; g_sweep_n = 0;
         for (int i = 0; i < g_trig_n; i++) {
@@ -501,6 +506,117 @@ int coop_trig_index(uint32_t o)
 {
     for (int i = 0; i < g_trig_n; i++) if (g_trig_obj[i] == o) return i;
     return -1;
+}
+// TRIGGER LIST MAP (owner two-PC play 20261220, mission 4, hot join after the host's checkpoint 2: "some enemies took time
+// to spawn and some enemy spawners on later parts of the level were triggered too soon"). CLTG (the host's counts) and CLTQ
+// (the joiner's requests) named a trigger by its INDEX in each copy's list (logic lists 0 / 1 / 18 / 19 in memory order),
+// checked only by part + list size. The hot joiner's world was built another way (checkpoint load, the part catch-up) and
+// its part-3 list held the same 61 objects in ANOTHER ORDER: part 4's three new triggers came first (81d7f770 = its #0)
+// where the host had them last - every joiner index was the host's + 3. The joiner's request for its #4 (81afba10, the
+// host's #1) made the host fire ITS #4 (81afc0a0: seven spawners at once, ahead of both players); the host's #0 came back
+// as the joiner's #0 (a part-4 trigger, fired on the joiner as the host walked into part 3's first room) - and the
+// triggers really crossed fired late or never. The trigger objects sit at the SAME ADDRESSES on both copies (the spawn
+// ledger and the TRIGSUM ledger are keyed by them): the HOST now also sends its list's objects ("CLTO", every 0.5 s and
+// at once after each index), and the JOINER maps the host's index <-> its own through them - counts are taken and
+// requests sent only through that map (held while it is not built). Lists whose objects match by position are mapped
+// one to one, as before.
+static uint32_t g_tho_obj[512]; static int g_tho_n = -1; static uint32_t g_tho_tag; static uint32_t g_tho_got;   // the host's list
+static int16_t g_trig_h2j[512], g_trig_j2h[512]; static bool g_trig_map_ok; static uint32_t g_trig_map_T; static int g_trig_map_n;
+void coop_trig_map_reset(void) { g_trig_map_ok = false; g_tho_got = 0; }
+static void coop_trig_map_build(void)
+{
+    if (g_cfg.coop_role != 2 || !g_trig_n || g_tho_n != g_trig_n) return;
+    uint32_t tag = coop_sync_tag(g_trig_n);
+    int chunks = (g_tho_n + 255) / 256;
+    if (g_tho_tag != tag || g_tho_got != (1u << chunks) - 1) return;
+    if (g_trig_map_ok && g_trig_map_T == g_trig_T && g_trig_map_n == g_trig_n) return;
+    for (int i = 0; i < 512; i++) { g_trig_h2j[i] = -1; g_trig_j2h[i] = -1; }
+    int same = 0, moved = 0, missing = 0;
+    for (int h = 0; h < g_tho_n; h++) {
+        int j = g_tho_obj[h] ? coop_trig_index(g_tho_obj[h]) : -1;
+        if (j < 0) { missing++; continue; }
+        g_trig_h2j[h] = (int16_t)j; g_trig_j2h[j] = (int16_t)h;
+        if (j == h) same++; else moved++;
+    }
+    if (same + moved < g_trig_n / 2) {
+        // backstop: the objects are not at the same addresses here (not seen so far) - the old one-to-one rule
+        logf("coop: trigger sync: only %d of the host's %d trigger objects are in our list - mapped BY POSITION (the old rule)", same + moved, g_tho_n);
+        for (int i = 0; i < g_trig_n; i++) { g_trig_h2j[i] = (int16_t)i; g_trig_j2h[i] = (int16_t)i; }
+    } else if (moved || missing) {
+        char b[300]; int bo = 0; b[0] = 0; int shown = 0;
+        for (int h = 0; h < g_tho_n && shown < 6 && bo < 240; h++)
+            if (g_trig_h2j[h] >= 0 && g_trig_h2j[h] != h) { bo += snprintf(b + bo, sizeof b - bo, " host #%d = our #%d (%08x)", h, g_trig_h2j[h], g_tho_obj[h]); shown++; }
+        logf("coop: trigger sync: the host's list is in ANOTHER ORDER - %d same place, %d moved, %d not ours (mapped by object):%s", same, moved, missing, b);
+    } else {
+        static uint32_t ol;
+        if (ol++ < 20) logf("coop: trigger sync: the host's list matches ours (%d triggers, same order)", same);
+    }
+    g_trig_map_ok = true; g_trig_map_T = g_trig_T; g_trig_map_n = g_trig_n;
+}
+// JOINER: "CLTO" {magic, n | tag << 16, first | count << 16, obj[count]}
+void coop_trig_hobj_recv(const uint8_t *raw, int len)
+{
+    if (g_cfg.coop_role != 2 || len < 12) return;
+    uint32_t tn = *(const uint32_t *)(raw + 4), fc = *(const uint32_t *)(raw + 8);
+    uint32_t tag = tn >> 16, n = tn & 0xFFFF, first = fc & 0xFFFF, cnt = fc >> 16;
+    if (n > 512 || first + cnt > n || (first & 255) || len < (int)(12 + cnt * 4)) return;
+    if (tag != g_tho_tag || (int)n != g_tho_n) { g_tho_tag = tag; g_tho_n = (int)n; g_tho_got = 0; g_trig_map_ok = false; }
+    memcpy(g_tho_obj + first, raw + 12, cnt * 4);
+    g_tho_got |= 1u << (first / 256);
+    coop_trig_map_build();
+}
+// JOINER: the host's counts (CLTG), host order -> ours
+void coop_trig_host_counts(const uint8_t *cnt, uint32_t tn, uint32_t tag)
+{
+    if (g_cfg.coop_role != 2 || tag != coop_sync_tag(g_trig_n) || tn > 512) return;
+    coop_trig_map_build();
+    if (!g_trig_map_ok) {
+        static uint64_t wl;
+        if (GetTickCount64() - wl > 5000) { wl = GetTickCount64(); logf("coop: trigger sync: the host's counts wait for its trigger list (CLTO) - not used yet"); }
+        return;
+    }
+    uint16_t m[512]; memset(m, 0, sizeof m);
+    for (uint32_t h = 0; h < tn; h++) { int j = g_trig_h2j[h]; if (j >= 0 && j < g_trig_n) memcpy(&m[j], cnt + 2 * h, 2); }
+    memcpy(g_trig_host_cnt, m, sizeof m);
+    g_trig_host_n = g_trig_n;
+}
+// JOINER: our pending requests in the HOST's indices (CLTQ) - 0 while the map is not built (the requests wait)
+int coop_trig_req_pack(uint16_t *out, uint32_t *tag)
+{
+    coop_trig_map_build();
+    if (!g_trig_map_ok || !g_trig_n) {
+        static uint64_t wl;
+        if (g_trig_req_n && GetTickCount64() - wl > 5000) { wl = GetTickCount64(); logf("coop: trigger sync: %d request(s) wait for the host's trigger list (CLTO)", g_trig_req_n); }
+        return 0;
+    }
+    int k = 0;
+    for (int q = 0; q < g_trig_req_n; q++) {
+        int j = g_trig_req[q], h = (j >= 0 && j < g_trig_n) ? g_trig_j2h[j] : -1;
+        if (h < 0) { static int ul; if (ul++ < 40) logf("coop: trigger sync: our trigger #%d %08x is not in the host's list - request dropped", j, j < g_trig_n ? g_trig_obj[j] : 0); continue; }
+        out[k++] = (uint16_t)h;
+    }
+    *tag = g_tho_tag;
+    g_trig_req_n = 0;
+    return k;
+}
+// HOST: our list's objects (CLTO) - at once (every 6th frame for 2 s) after each index, then every 30th frame
+void coop_trig_hobj_send(void)
+{
+    if (g_cfg.coop_role != 1 || g_trig_sync != 1 || !g_trig_n || g_coop_sock == INVALID_SOCKET) return;
+    static uint32_t seenT, f; static int seenN; static uint64_t idx_ms;
+    uint64_t now = GetTickCount64();
+    if (seenT != g_trig_T || seenN != g_trig_n) { seenT = g_trig_T; seenN = g_trig_n; idx_ms = now; f = 0; }
+    uint32_t every = now - idx_ms < 2000 ? 6 : 30;
+    if ((f++ % every) != 0) return;
+    struct { uint32_t magic, tn, fc, obj[256]; } p;
+    p.magic = 0x4F544C43;   // "CLTO"
+    p.tn = (uint32_t)g_trig_n | (coop_sync_tag(g_trig_n) << 16);
+    for (int first = 0; first < g_trig_n; first += 256) {
+        int c = g_trig_n - first < 256 ? g_trig_n - first : 256;
+        p.fc = (uint32_t)first | ((uint32_t)c << 16);
+        memcpy(p.obj, g_trig_obj + first, c * 4);
+        sendto(g_coop_sock, (const char *)&p, 12 + c * 4, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+    }
 }
 bool coop_trig_synced(uint32_t o)            // class A / E, ANY type (one-shot, area, enter/leave)
 {
@@ -631,6 +747,19 @@ void coop_on_trigger_fire_inner(void)
         return;
     }
     int id = coop_trig_index(o);
+    // HOT JOIN SPECTATOR (owner two-PC play 20261220, mission 4): the spectating joiner's hidden body follows ~2 m off the host
+    // and its own test fired the host's triggers here - each became a request (#9 / #11 / #3 / #4 ...) that the host fired at
+    // the joiner's PARKED clone (100 m under the level, the player row the spawn points copy). A spectator is not in the level:
+    // its own activations are dropped (not run, not requested); the host's own come as replays, as for any trigger.
+    if (g_cfg.coop_role == 2 && g_hot_spect && o != g_trig_replay_this) {
+        uint32_t ty1 = 0, vt1 = 0; coop_safe_copy(&ty1, o + 0x120, 4); coop_safe_copy(&vt1, o, 4);
+        if (!(ty1 == 4 && vt1 == 0x0028EF88) && !coop_trig_env_only(o)) {   // area and environment triggers stay local (below)
+            g_tf_skip = 1;
+            static int hl;
+            if (hl++ < 60) logf("coop: trigger sync: JOINER spectating - its own activation of #%d %08x (type %u) dropped (the host's comes as a replay)", id, o, ty1);
+            return;
+        }
+    }
     if (id < 0) {
         // the JOINER keeps its own gap activations too: they ran locally (no index = no request), so they count as
         // done here - without that the host's count of the same trigger would replay it a second time
@@ -1375,7 +1504,8 @@ void coop_trig_step(uint32_t obj)
         // the joiner's feet through the game's own test (class A one-shots that are still armed)
         uint32_t c = g_p10_gdst;
         static float prev[4]; static int prev_ok;
-        if (c >= 0x80000000 && c < 0x84000000 && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 400) {
+        // not while the joiner spectates (a hot join): its clone is parked under the level - it is not in it
+        if (c >= 0x80000000 && c < 0x84000000 && g_coop_host_ms && GetTickCount64() - g_coop_host_ms < 400 && !coop_peer_spectating()) {
             __declspec(align(16)) static float cur[4];
             coop_safe_copy(cur, c + 0xA0, 12); cur[3] = 1.0f;
             if (prev_ok) {

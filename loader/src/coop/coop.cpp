@@ -680,9 +680,11 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             }
             if (buf.magic == 0x47544C43 && r >= 12) {             // "CLTG" the host's trigger activation counts
                 uint32_t tn = *(const uint32_t *)(buf.raw + 8), tsec = tn >> 16; tn &= 0xFFFF;
-                if (g_cfg.coop_role == 2 && tsec == coop_sync_tag(g_trig_n) && tn <= 512 && r >= (int)(12 + tn * 2)) { memcpy(g_trig_host_cnt, buf.raw + 12, tn * 2); g_trig_host_n = (int)tn; }
+                // TRIGGER LIST MAP (coop_level.cpp): the host's order -> ours, through its objects (CLTO)
+                if (g_cfg.coop_role == 2 && tn <= 512 && r >= (int)(12 + tn * 2)) coop_trig_host_counts(buf.raw + 12, tn, tsec);
                 continue;
             }
+            if (buf.magic == 0x4F544C43 && r >= 12) { coop_trig_hobj_recv(buf.raw, r); continue; }   // "CLTO" the host's trigger list objects
             if (buf.magic == 0x58454C43 && r >= 12) {             // "CLEX" the peer's explosions
                 uint32_t n = *(const uint32_t *)(buf.raw + 8);
                 if (n <= 4 && r >= (int)(12 + n * sizeof(ExMsg)))
@@ -1641,12 +1643,15 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
         }
         if (g_cfg.coop_role == 2 && g_trig_req_n) {          // CLTQ: the joiner's trigger requests (sent 3 times: UDP)
             struct { uint32_t magic, seq, n; uint16_t id[256]; } rq;
-            rq.magic = 0x51544C43; rq.seq = n; rq.n = (uint32_t)g_trig_req_n | (coop_sync_tag(g_trig_n_kept) << 16);
-            memcpy(rq.id, g_trig_req, g_trig_req_n * 2);
-            for (int r3 = 0; r3 < 3; r3++)
-                sendto(g_coop_sock, (const char *)&rq, 12 + g_trig_req_n * 2, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
-            g_trig_req_n = 0;
+            uint32_t qtag = 0;
+            int qn = coop_trig_req_pack(rq.id, &qtag);       // in the HOST's indices (TRIGGER LIST MAP); 0 = they wait
+            if (qn > 0) {
+                rq.magic = 0x51544C43; rq.seq = n; rq.n = (uint32_t)qn | (qtag << 16);
+                for (int r3 = 0; r3 < 3; r3++)
+                    sendto(g_coop_sock, (const char *)&rq, 12 + qn * 2, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+            }
         }
+        coop_trig_hobj_send();                               // CLTO: the host's trigger list objects (the joiner's map)
         if (g_cfg.coop_role == 1 && g_sp_sync == 1 && g_sp_led_n) {   // CLSP: the host's spawn-count LEDGER (every 6th frame)
             static uint32_t sf;
             if ((sf++ % 6) == 3) {
