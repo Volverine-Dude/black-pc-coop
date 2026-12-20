@@ -54,7 +54,23 @@ bool g_targets_failed, g_shaders_failed;
 bool g_cube_valid; // rendered this frame
 uint32_t g_cube_frame;
 float g_cube_wpos[3], g_cube_reach; // the light the cube holds
-uint32_t g_cube_tris;                // the cache size it was made from
+uint32_t g_cube_seq, g_cube_tris;    // the cache changes it was made from (g_change_seq), the cache's size then
+
+// v15g (owner: "it seems to be eating a lot of GPU when played in ULTRA on linux"): the cubes were redrawn whenever the
+// cache grew anywhere, also for pieces far out of their reach (m5's corridor: ~5 % of the lamp cubes' draws, ~10 % of
+// the sharp cube's - most draws are for new lights: gunfire, sparks, the lamps along the way). Now each cube keeps the
+// change number it was drawn at, and is redrawn only when a piece added (or back from expiry: render_into skips those)
+// since then lies within its reach.
+struct Change {
+    uint32_t seq;
+    const Entry *e;
+};
+std::vector<Change> g_changed;          // in order of seq
+uint32_t g_change_seq, g_changed_base;  // a cube drawn before g_changed_base misses changes no longer listed
+// cube draws once a minute in the log - [0] the big cube, [1] the pool, [2] the sharp cubes: for a new light, for new
+// pieces within reach (the big cube: also its 300-frame refresh); kept through a growth of the cache elsewhere (a draw
+// before v15g)
+uint32_t g_draw_new[3], g_draw_stale[3], g_kept[3];
 
 void reset_cache(const char *why)
 {
@@ -62,6 +78,51 @@ void reset_cache(const char *why)
     g_entries.clear();
     g_order.clear();
     g_used_tris = 0;
+    g_changed.clear();
+    g_changed_base = ++g_change_seq; // every cube is stale
+}
+
+void note_change(const Entry *e)
+{
+    if (g_changed.size() >= 16384) {
+        g_changed_base = g_changed[8191].seq + 1;
+        g_changed.erase(g_changed.begin(), g_changed.begin() + 8192);
+    }
+    g_changed.push_back({++g_change_seq, e});
+}
+
+bool box_in_reach(const Entry &e, const float wpos[3], float reach)
+{
+    const float dx = std::fmax(std::fmax(e.lo[0] - wpos[0], 0.0f), wpos[0] - e.hi[0]);
+    const float dy = std::fmax(std::fmax(e.lo[1] - wpos[1], 0.0f), wpos[1] - e.hi[1]);
+    const float dz = std::fmax(std::fmax(e.lo[2] - wpos[2], 0.0f), wpos[2] - e.hi[2]);
+    return dx * dx + dy * dy + dz * dz <= reach * reach;
+}
+
+// A cube drawn at change `seq` for a light at `wpos` / `reach` misses a piece the cache has now. If not, `seq` moves up
+// to now: the next frame looks at the newer changes only.
+// `tris`: the cache's size when last drawn or checked, `kind`: the log's counter.
+bool cube_stale(uint32_t &seq, uint32_t &tris, int kind, const float wpos[3], float reach)
+{
+    if (seq < g_changed_base) return true;
+    for (size_t k = g_changed.size(); k-- > 0 && g_changed[k].seq > seq;)
+        if (box_in_reach(*g_changed[k].e, wpos, reach)) return true;
+    seq = g_change_seq;
+    if (tris != g_used_tris) g_kept[kind]++, tris = g_used_tris;
+    return false;
+}
+
+void log_renders()
+{
+    static uint32_t next;
+    const uint32_t f = g_frame_count.load();
+    if (f < next) return;
+    if (next)
+        logf("[ppl] cube draws in the last minute (new light + new pieces in reach; kept through growth elsewhere): big %u + %u; %u, "
+             "lamps %u + %u; %u, sharp %u + %u; %u",
+             g_draw_new[0], g_draw_stale[0], g_kept[0], g_draw_new[1], g_draw_stale[1], g_kept[1], g_draw_new[2], g_draw_stale[2], g_kept[2]);
+    memset(g_draw_new, 0, sizeof g_draw_new), memset(g_draw_stale, 0, sizeof g_draw_stale), memset(g_kept, 0, sizeof g_kept);
+    next = f + 3600;
 }
 
 bool ensure_vb()
@@ -168,6 +229,7 @@ bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int 
     g_last_capture_frame = f;
     auto it = g_entries.find(key);
     if (it != g_entries.end()) {
+        if (f - it->second.last_seen > kExpireFrames) note_change(&it->second); // back: the cubes drawn meanwhile lack it
         it->second.last_seen = f;
         return true;
     }
@@ -208,6 +270,7 @@ void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, ui
     g_used_tris += ntri;
     auto ins = g_entries.emplace(key, e);
     g_order.push_back(&ins.first->second); // unordered_map nodes keep their addresses on rehash
+    note_change(&ins.first->second);
 }
 
 // Renders the level cache's pieces within `reach` of `wpos` into a distance cube (shared by the strongest light's cube and
@@ -293,20 +356,21 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
 {
     (void)vpos;
     if (g_order.empty() || !ensure_targets()) return false;
-    {
-        float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
-        if (g_cube_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_cube_reach && g_used_tris == g_cube_tris &&
-            g_frame_count.load() - g_cube_frame < 300)
-            return true; // the same light over the same level: the cube still holds
-    }
+    log_renders();
+    const float dx = wpos[0] - g_cube_wpos[0], dy = wpos[1] - g_cube_wpos[1], dz = wpos[2] - g_cube_wpos[2];
+    const bool same = g_cube_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_cube_reach;
+    if (same && !cube_stale(g_cube_seq, g_cube_tris, 0, wpos, reach) && g_frame_count.load() - g_cube_frame < 300)
+        return true; // the same light, nothing new within its reach: the cube still holds
     g_cube_valid = false;
     size_t nruns = 0;
     const uint32_t tris = render_into(g_cube, g_cube_depth, kCube, wpos, reach, nruns);
     const uint32_t f = g_frame_count.load();
+    (same ? g_draw_stale : g_draw_new)[0]++;
     g_cube_valid = true;
     g_cube_frame = f;
     memcpy(g_cube_wpos, wpos, 12);
     g_cube_reach = reach;
+    g_cube_seq = g_change_seq;
     g_cube_tris = g_used_tris;
     static uint32_t logged;
     if (logged++ < 30 || f % 600 == 0)
@@ -318,16 +382,16 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach)
 // ---- The lamps' cubes (v13z) ----
 // owner: "enable the wall check for every light effect but it should only be used to detect which surface the light
 // can reflect on not for deciding if it on or off": the 3 nearest lamp glints get a distance cube each (256^2). A lamp
-// does not move: its cube is rendered once and kept, again only when the level cache has grown since (new pieces
-// streamed in) - at most one cube a frame. The lit shader (shader model 3) tests each pixel against it: a surface
-// behind a wall gets none of that glint; the glint itself stays on.
+// does not move: its cube is rendered once and kept, again only when new pieces within its reach have come into the
+// level cache since (v15g: was any growth of the cache) - at most three cubes a frame. The lit shader (shader model 3)
+// tests each pixel against it: a surface behind a wall gets none of that glint; the glint itself stays on.
 namespace {
 constexpr uint32_t kLampCube = 256;
 constexpr int kLampCubes = 32; // a pool: a light that leaves the nearest 10 and comes back keeps its cube (1.5 MB each; gunfire and sparks too)
 IDirect3DCubeTexture9 *g_lc[kLampCubes];
 IDirect3DSurface9 *g_lc_depth;
 float g_lc_pos[kLampCubes][3], g_lc_reach[kLampCubes];
-uint32_t g_lc_tris[kLampCubes], g_lc_frame, g_lc_drawn;
+uint32_t g_lc_seq[kLampCubes], g_lc_tris[kLampCubes], g_lc_frame, g_lc_drawn;
 bool g_lc_valid[kLampCubes], g_lc_failed, g_lc_sealed[kLampCubes];
 IDirect3DSurface9 *g_lc_sys; // read-back of one face (R32F, system memory)
 }
@@ -401,7 +465,7 @@ bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
     }
     const float dx = wpos[0] - g_lc_pos[i][0], dy = wpos[1] - g_lc_pos[i][1], dz = wpos[2] - g_lc_pos[i][2];
     const bool same = g_lc_valid[i] && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_lc_reach[i];
-    if (same && g_lc_tris[i] == g_used_tris) return true; // the same lamp over the same level: kept
+    if (same && !cube_stale(g_lc_seq[i], g_lc_tris[i], 1, wpos, reach)) return true; // the same lamp, nothing new within its reach: kept
     const uint32_t f = g_frame_count.load();
     // up to 3 cubes a frame (was 1): a new muzzle flash or spark gets its wall test at once (a stale one meanwhile:
     // still this light's)
@@ -410,9 +474,11 @@ bool ppl_lamp_cube(int i, const float wpos[3], float reach, bool probe)
     g_lc_drawn++;
     size_t nruns = 0;
     const uint32_t tris = render_into(g_lc[i], g_lc_depth, kLampCube, wpos, reach, nruns);
+    (same ? g_draw_stale : g_draw_new)[1]++;
     g_lc_valid[i] = true;
     memcpy(g_lc_pos[i], wpos, 12);
     g_lc_reach[i] = reach;
+    g_lc_seq[i] = g_change_seq;
     g_lc_tris[i] = g_used_tris;
     static const bool dbg = getenv("BLACK_PPL_LAMPWALLS") && getenv("BLACK_PPL_LAMPWALLS")[0] == '2';
     static uint32_t logged;
@@ -472,12 +538,17 @@ bool ppl_lamp_cube_sealed(int i) { return i >= 0 && i < kLampCubes && g_lc_valid
 // (kLampLight reads sampler 6), BLACK_PPL_ENVRES a face (1024: R32F 24 MB, a texel 1 cm at 5 m; the pool's 256 drew 4 cm
 // stairs on a pipe's shadow). The same contents as the lamp's pool cube (distance / reach), sharper. Kept while the lamp
 // and the level cache stay the same; at most one render a frame (meanwhile the pool cube serves).
+// v15g: two of them - two lamps of a like strength can take turns as "the lamp" (m5's corridor: -23.9 / -22.3 m), each
+// turn redrawing the one cube; now each keeps its own. They share one depth surface (drawn one at a time).
 namespace {
-IDirect3DCubeTexture9 *g_hc;
+constexpr int kHc = 2;
+IDirect3DCubeTexture9 *g_hc[kHc];
 IDirect3DSurface9 *g_hc_depth;
-float g_hc_pos[3], g_hc_reach;
-uint32_t g_hc_tris, g_hc_frame;
-bool g_hc_valid, g_hc_failed;
+float g_hc_pos[kHc][3], g_hc_reach[kHc];
+uint32_t g_hc_seq[kHc], g_hc_tris[kHc], g_hc_used[kHc], g_hc_frame;
+bool g_hc_valid[kHc], g_hc_failed;
+int g_hc_n = kHc; // 1 if the second one could not be made
+int g_hc_cur; // the one the lamp uses this frame (ppl_lamp_hard_cube_bind)
 } // namespace
 
 uint32_t ppl_lamp_hard_res()
@@ -495,9 +566,23 @@ bool ppl_lamp_hard_cube(const float wpos[3], float reach)
     const uint32_t res = ppl_lamp_hard_res();
     if (res < 64 || g_order.empty() || g_hc_failed || !ensure_targets()) return false;
     IDirect3DDevice9 *d = host3d::dev();
-    if (!g_hc && FAILED(d->CreateCubeTexture(res, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_hc, nullptr))) {
-        g_hc_failed = true;
-        logf("[ppl] the lamp's sharp cube (%u): no render target - its pool cube serves", res);
+    const uint32_t f = g_frame_count.load();
+    // the cube that holds this lamp, else the one used longest ago
+    int h = -1;
+    for (int k = 0; k < g_hc_n && h < 0; k++) {
+        const float dx = wpos[0] - g_hc_pos[k][0], dy = wpos[1] - g_hc_pos[k][1], dz = wpos[2] - g_hc_pos[k][2];
+        if (g_hc_valid[k] && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_hc_reach[k]) h = k;
+    }
+    const bool same = h >= 0;
+    if (!same) {
+        h = 0;
+        for (int k = 1; k < g_hc_n; k++)
+            if (!g_hc_valid[k] || g_hc_used[k] < g_hc_used[h]) h = k;
+    }
+    if (!g_hc[h] && FAILED(d->CreateCubeTexture(res, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_hc[h], nullptr))) {
+        logf("[ppl] the lamp's sharp cube %d (%u): no render target - %s", h, res, h ? "one sharp cube" : "its pool cube serves");
+        if (h == 0) g_hc_failed = true;
+        else g_hc_n = 1; // (the first one serves alone)
         return false;
     }
     if (!g_hc_depth && FAILED(d->CreateDepthStencilSurface(res, res, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &g_hc_depth, nullptr))) {
@@ -505,20 +590,21 @@ bool ppl_lamp_hard_cube(const float wpos[3], float reach)
         logf("[ppl] the lamp's sharp cube (%u): no depth surface - its pool cube serves", res);
         return false;
     }
-    const float dx = wpos[0] - g_hc_pos[0], dy = wpos[1] - g_hc_pos[1], dz = wpos[2] - g_hc_pos[2];
-    const bool same = g_hc_valid && dx * dx + dy * dy + dz * dz < 0.0025f && reach == g_hc_reach;
-    if (same && g_hc_tris == g_used_tris) return true;
-    const uint32_t f = g_frame_count.load();
+    g_hc_used[h] = f;
+    g_hc_cur = h;
+    if (same && !cube_stale(g_hc_seq[h], g_hc_tris[h], 2, wpos, reach)) return true; // nothing new within its reach: kept
     if (g_hc_frame == f) return same;
     g_hc_frame = f;
     size_t nruns = 0;
-    const uint32_t tris = render_into(g_hc, g_hc_depth, res, wpos, reach, nruns);
-    g_hc_valid = true;
-    memcpy(g_hc_pos, wpos, 12);
-    g_hc_reach = reach;
-    g_hc_tris = g_used_tris;
+    const uint32_t tris = render_into(g_hc[h], g_hc_depth, res, wpos, reach, nruns);
+    (same ? g_draw_stale : g_draw_new)[2]++;
+    g_hc_valid[h] = true;
+    memcpy(g_hc_pos[h], wpos, 12);
+    g_hc_reach[h] = reach;
+    g_hc_seq[h] = g_change_seq;
+    g_hc_tris[h] = g_used_tris;
     static uint32_t logged;
-    if (logged++ < 40) logf("[ppl] the lamp's sharp cube (%u): light at %.1f %.1f %.1f reach %.0f m: %u triangles in %zu runs", res, wpos[0], wpos[1], wpos[2], reach, tris, nruns);
+    if (logged++ < 40) logf("[ppl] the lamp's sharp cube %d (%u): light at %.1f %.1f %.1f reach %.0f m: %u triangles in %zu runs", h, res, wpos[0], wpos[1], wpos[2], reach, tris, nruns);
     return true;
 }
 
@@ -584,7 +670,7 @@ void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i)
     ppl_stage_bind(d, 6 + stage, on ? g_lc[i] : nullptr, 1);
 }
 
-void ppl_lamp_hard_cube_bind(IDirect3DDevice9 *d) { ppl_stage_bind(d, 6, g_hc, 1); }
+void ppl_lamp_hard_cube_bind(IDirect3DDevice9 *d) { ppl_stage_bind(d, 6, g_hc[g_hc_cur], 1); }
 
 bool ppl_shadow_has(const float wpos[3])
 {
@@ -733,9 +819,12 @@ void ppl_release_targets()
     }
     if (g_lc_depth) g_lc_depth->Release();
     g_lc_depth = nullptr;
-    if (g_hc) g_hc->Release();
+    for (int k = 0; k < kHc; k++) {
+        if (g_hc[k]) g_hc[k]->Release();
+        g_hc[k] = nullptr, g_hc_valid[k] = false;
+    }
     if (g_hc_depth) g_hc_depth->Release();
-    g_hc = nullptr, g_hc_depth = nullptr, g_hc_valid = false;
+    g_hc_depth = nullptr;
     if (g_lc_sys) g_lc_sys->Release();
     g_lc_sys = nullptr;
     if (g_sd_tex) g_sd_tex->Release();
