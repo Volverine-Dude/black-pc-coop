@@ -1401,6 +1401,103 @@ void coop_retire_step(uint32_t me)
     g_rt_body = pick;
     coop_thunk_despawn();
 }
+// AGGRO STATE PER ENEMY LIFE (owner 20261220: "some enemies still focus heavily on the host on spawn"; "aggro records not
+// being cleared on enemy death must be it since the joiner respawned late and all the enemies were targeting the host
+// before"). The threat record (g_threat), the sight memory and the target track were keyed by BODY ADDRESS only, and the
+// game reuses a dead enemy's body for the next spawn (the pool, FUN_001af880's free list). A new enemy in a reused body
+// inherited the dead one's choice: no FIRST NOTICE, coop_set_enemy_target to the old pick at once - after a stretch with
+// the joiner down every record said HOST, so the next spawns went straight for the host. Now the enemy-id registry, which
+// already ends a life (dead / gone / a new enemy in the slot) and starts one (a new id on a body), clears all three.
+struct AggroTrack { uint32_t body, ent; };
+static AggroTrack g_ag_tr[16]; static int g_ag_ntr;
+struct AggroSight { uint32_t body; uint64_t at; bool j, h; uint64_t jms, hms; };   // jms / hms: last time each player was seen
+static AggroSight g_ag_sight[16];
+void coop_aggro_forget(uint32_t body, const char *why)
+{
+    if (!body) return;
+    for (int i = 0; i < g_threat_n; i++) {
+        if (g_threat[i].enemy != body) continue;
+        Threat &t = g_threat[i];
+        static uint32_t fl;
+        if (t.chosen && fl++ < 120)
+            logf("coop: aggro: enemy %08x %s - its aggro record is cleared (was on the %s, threat host %.0f joiner %.0f)", body, why,
+                 t.chosen == g_p10_gdst ? "JOINER" : "HOST", t.host, t.clone);
+        g_threat[i] = g_threat[--g_threat_n];
+        memset(&g_threat[g_threat_n], 0, sizeof g_threat[0]);
+        break;
+    }
+    for (int k = 0; k < g_ag_ntr; k++) if (g_ag_tr[k].body == body) g_ag_tr[k].ent = 0xFFFFFFFF;
+    for (int k = 0; k < 16; k++) if (g_ag_sight[k].body == body) g_ag_sight[k].body = 0;
+}
+// NODE CLAIM (same report, the game's own spawn-time aggro): FUN_001acec0 / FUN_001ace40 are the update and start of the
+// brain's "go to a node" behaviour (vtable 0x28D400, brain + 0xD20 + 0x160 - what a spawner or script sends an enemy to a
+// position with). Its claim step FUN_001acce0 takes the node, starts the walk (FUN_00195d70) and then, when the enemy has
+// perceived nobody yet (brain +0x280 == -1), files THE player as its threat: FUN_001a7bd0(brain + 0x160, world + 0x30, 1)
+// at 0x1ACE21 - world + 0x30 is the host's player only. The selection (FUN_001ab4a0) then made the host its target before
+// either player was seen or heard. The walk stays; the threat it files is now the co-op choice: the player this enemy's
+// life already chose, else the nearer of the two that are up. Host only (the AI runs there); COOP_NODE_AGGRO=0 = vanilla.
+volatile uint32_t g_nc_ent, g_nc_fn, g_nc_resume;
+static int g_nc_on = -1;
+extern "C" uint32_t __cdecl coop_node_claim_target(uint32_t brain)
+{
+    uint32_t world = *(volatile uint32_t *)(uintptr_t)0x2D45D4, host = world + 0x30;
+    if (g_cfg.coop_role != 1 || g_aggro_off == 1 || !g_nc_on) return host;
+    uint32_t clone = g_p10_gdst;
+    if (clone < 0x80000000 || clone >= 0x84000000 || brain < 0x80000000 || brain >= 0x84000000) return host;
+    uint32_t body = *(volatile uint32_t *)(uintptr_t)(brain + 0x8C);
+    if (body < 0x80000000 || body >= 0x84000000) return host;
+    bool host_up = *(volatile uint32_t *)(uintptr_t)(host + 0x384) == 0, clone_up = *(volatile uint32_t *)(uintptr_t)(clone + 0x384) == 0;
+    const volatile float *eb = (const volatile float *)(uintptr_t)(body + 0xA0), *hb = (const volatile float *)(uintptr_t)(host + 0xA0),
+                         *cb = (const volatile float *)(uintptr_t)(clone + 0xA0);
+    float dh = sqrtf((eb[0] - hb[0]) * (eb[0] - hb[0]) + (eb[1] - hb[1]) * (eb[1] - hb[1]) + (eb[2] - hb[2]) * (eb[2] - hb[2]));
+    float dc = sqrtf((eb[0] - cb[0]) * (eb[0] - cb[0]) + (eb[1] - cb[1]) * (eb[1] - cb[1]) + (eb[2] - cb[2]) * (eb[2] - cb[2]));
+    uint32_t pick; const char *why;
+    Threat *th = coop_threat_get(body, false);
+    if (!clone_up && host_up) { pick = host; why = "the joiner is down"; }
+    else if (!host_up && clone_up) { pick = clone; why = "the host is down"; }
+    else if (th && (th->chosen == host || th->chosen == clone)) { pick = th->chosen; why = "its aggro choice"; }
+    else { pick = dc <= dh ? clone : host; why = "the nearer"; }
+    static uint32_t n[2];
+    uint32_t &c = n[pick == clone];
+    if (c++ < 60 || (c % 50) == 0)
+        logf("coop: aggro: enemy %08x claims a move node with no target yet - the game files the HOST's player as its threat; co-op files the %s (%s; dist host %.1f m, joiner %.1f m; host %u / joiner %u so far)",
+             body, pick == clone ? "JOINER" : "HOST", why, dh, dc, n[0], n[1]);
+    return pick;
+}
+__declspec(naked) void coop_thunk_node_claim()   // at 0x1ACE21: ECX = brain + 0x160, ESI = brain; resumes at 0x1ACE32
+{
+    __asm {
+        pushad
+        push esi
+        call coop_node_claim_target
+        add esp, 4
+        mov dword ptr [g_nc_ent], eax
+        popad
+        push 1
+        push dword ptr [g_nc_ent]
+        call dword ptr [g_nc_fn]
+        jmp dword ptr [g_nc_resume]
+    }
+}
+void install_node_claim(void)
+{
+    char e[8] = {0};
+    g_nc_on = !(GetEnvironmentVariableA("COOP_NODE_AGGRO", e, sizeof e) && e[0] == '0');
+    if (!g_nc_on) { logf("coop: node claim aggro: OFF (COOP_NODE_AGGRO=0) - the game files the host's player"); return; }
+    uint32_t site = xbe_va(0x001ACE21);
+    auto *code = (uint8_t *)(uintptr_t)site;
+    // mov edx, [0x2d45d4]; push 1; add edx, 0x30; push edx; call FUN_001a7bd0 (E8 rel32)
+    static const uint8_t kExpect[13] = {0x8B, 0x15, 0xD4, 0x45, 0x2D, 0x00, 0x6A, 0x01, 0x83, 0xC2, 0x30, 0x52, 0xE8};
+    if (memcmp(code, kExpect, 13) != 0) { logf("coop: node claim aggro: 001ace21 bytes mismatch - not installed"); g_nc_on = 0; return; }
+    int32_t callrel; memcpy(&callrel, code + 13, 4);
+    g_nc_fn = site + 17 + callrel;   // FUN_001a7bd0 (its entry may carry the joiner perception hook - wanted: it lets the clone in)
+    g_nc_resume = site + 17;
+    code[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)coop_thunk_node_claim - (site + 5));
+    memcpy(code + 1, &rel, 4);
+    for (int i = 5; i < 17; i++) code[i] = 0x90;
+    logf("coop: node claim aggro installed at 0x1ACE21 (a move order's threat goes through the co-op choice; call %08x)", g_nc_fn);
+}
 void coop_aggro_log(void)
 {
     if (g_cfg.coop_role != 1) return;
@@ -1409,8 +1506,8 @@ void coop_aggro_log(void)
     if (me < 0x80000000 || me >= 0x84000000) return;
     uint32_t reg = *(volatile uint32_t *)(uintptr_t)0x2D1988;
     if (reg < 0x80000000 || reg >= 0x84000000) return;
-    struct Track { uint32_t body, ent; };
-    static Track tr[16]; static int ntr;
+    typedef AggroTrack Track;
+    AggroTrack *tr = g_ag_tr; int &ntr = g_ag_ntr;
     static uint32_t frames;
     frames++;
     if (frames == 600 || frames == 3000) {   // where are the two players in the AI entity registry?
@@ -1456,8 +1553,8 @@ void coop_aggro_log(void)
         uint32_t W = *(volatile uint32_t *)(uintptr_t)(me + 0x278 + 0x28);
         if (W >= 0x80000000 && W < 0x84000000 && *(volatile int *)(uintptr_t)(W + 0xD8) == 1 && !*(volatile uint8_t *)(uintptr_t)(W + 0x108)) hshot_ms = GetTickCount64();   // a silenced shot is not "heard"
     }
-    struct Sight { uint32_t body; uint64_t at; bool j, h; uint64_t jms, hms; };   // jms / hms: last time each player was seen
-    static Sight sight[16];
+    typedef AggroSight Sight;
+    AggroSight *sight = g_ag_sight;
     for (uint32_t i = 0; i < ns; i++) {
         uint32_t b = s[i];
         if (!is_enemy(b, me)) continue;
@@ -2180,6 +2277,7 @@ void coop_enid_update(uint32_t pobj)
         }
         if (!ok) {
             e.live = 0;
+            coop_aggro_forget(e.body, "ended (dead or gone)");   // AGGRO STATE PER ENEMY LIFE
             if (g_cfg.coop_role == 1) {
                 g_dead_ids[g_dead_w++ & 63] = e.id;     // the host's word: this enemy is gone
                 for (int q = 0; q < 32; q++) if (g_lasthit[q].body == e.body) {
@@ -2218,6 +2316,7 @@ void coop_enid_update(uint32_t pobj)
         EnId &e = g_enid[slot];
         e.body = b; e.ctx = cx; e.id = cx * 2654435761u + ord * 0x10001u + 1u; e.live = 1; e.killing = 0; e.ms = GetTickCount64();
         e.part = (uint8_t)coop_world_part(); e.built = 0;
+        coop_aggro_forget(b, "starts a new life on this body");   // AGGRO STATE PER ENEMY LIFE: nothing from a dead one
         for (int q = 0; q < g_enid_n; q++) {   // build-missing: our own spawner made the real one after all -> park the built stand-in
             EnId &o = g_enid[q];
             if (q == slot || !o.live || !o.built || o.id != e.id) continue;
