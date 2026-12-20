@@ -895,7 +895,7 @@ static bool body_same(uint32_t body, uint8_t &dead)
 static constexpr int kMasks = 96;   // (was 32: per texture now, and the multiplier's copies - soldiers took each other's)
 struct BodyMask { uint32_t body, anim, mesh, used; bool on; uint8_t dead; uint32_t dead_ms; float dead_pos[3]; };   // mesh: the draw's vertex data and texture (blood_mask_key)   // see THE MASKS
 static BodyMask g_masks[kMasks];
-static constexpr float kBodyHalfMin = 0.176f, kBodyHalfMax = 0.294f;   // (owner after -217: "40 % bigger" on the enemies; was 0.126-0.21)  // the decal's half size on the body (m; owner after -209: "40 % bigger", was 0.09-0.15)
+static constexpr float kBodyHalfMin = 0.264f, kBodyHalfMax = 0.441f;   // (owner after -220: "50 % bigger"; was 0.176-0.294) (owner after -217: "40 % bigger" on the enemies; was 0.126-0.21)  // the decal's half size on the body (m; owner after -209: "40 % bigger", was 0.09-0.15)
 
 // the body's world matrix (+0x70: 3 axis rows, the origin at +0xA0 - the same space the soldier's draws take, c10-c13)
 static bool body_matrix(uint32_t body, float M[12])
