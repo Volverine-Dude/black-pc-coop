@@ -683,13 +683,27 @@ HANDLE g_vblank_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr); // wakes pa
 // slow frames in the performance recordings. When DwmFlush returns early (nothing presented yet, window
 // minimised) the tick falls back to the timer. Other refresh rates, --background and --timer-vblank use the
 // timer only.
+// owner 20261220 ("120/240 Hz fix"): a display at a multiple of 60 Hz (120, 180, 240) ticks on every 2nd / 3rd / 4th of
+// its refreshes (was the timer: 59.94 Hz against the display's 60 Hz steps - a frame shown a refresh late now and then).
+// 144 Hz and other rates keep the timer (60 fps does not divide them). Under Wine DwmFlush sleeps to the next 1/refresh
+// step of the performance counter (no real vblank there): the same 60.000 Hz either way. BLACK_VBLANK_EVERY=<n> (tests)
+// forces the multiple: 2 on a 60 Hz display ticks at 30 Hz, to see that every DwmFlush in a tick waits for its own
+// refresh.
 using DwmFlushFn = HRESULT(WINAPI *)();
-DwmFlushFn display_sync()
+DwmFlushFn display_sync(int *every)
 {
+    *every = 1;
     if (g_cfg.timer_vblank || (g_cfg.background && !g_cfg.display_vblank)) return nullptr;
     DEVMODEW dm = {};
     dm.dmSize = sizeof dm;
-    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) || dm.dmDisplayFrequency < 59 || dm.dmDisplayFrequency > 61) return nullptr;
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) return nullptr;
+    const int hz = (int)dm.dmDisplayFrequency, k = (hz + 30) / 60;
+    if (k < 1 || k > 4 || hz < 60 * k - 1 || hz > 60 * k + 1) {
+        logf("[d3d] vblank: the display refreshes at %d Hz (not a multiple of 60) - the timer", hz);
+        return nullptr;
+    }
+    *every = k;
+    if (const char *e = getenv("BLACK_VBLANK_EVERY")) *every = std::max(1, std::min(atoi(e), 8));
     HMODULE m = LoadLibraryW(L"dwmapi.dll");
     return m ? (DwmFlushFn)GetProcAddress(m, "DwmFlush") : nullptr;
 }
@@ -703,15 +717,20 @@ void __stdcall vblank_thread(void *)
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&last);
     const int64_t period = f.QuadPart * 1001 / 60000; // 59.94 Hz
-    DwmFlushFn flush = display_sync();
-    logf("[d3d] vblank: %s", flush ? "follows the display (DwmFlush at ~60 Hz)" : "59.94 Hz timer");
+    int every = 1;
+    DwmFlushFn flush = display_sync(&every);
+    if (flush) logf("[d3d] vblank: follows the display (DwmFlush at ~60 Hz%s)", every == 1 ? "" : every == 2 ? ", every 2nd refresh" : every == 3 ? ", every 3rd refresh" : ", every 4th refresh or more");
+    else logf("[d3d] vblank: 59.94 Hz timer");
     uint32_t from_display = 0;
     LARGE_INTEGER minute = last;
     for (;;) {
         bool synced = false;
-        if (flush && SUCCEEDED(flush())) {
+        if (flush) {
+            bool ok = true;
+            for (int i = 0; i < every && ok; i++) ok = SUCCEEDED(flush());
             QueryPerformanceCounter(&now);
-            synced = now.QuadPart - last.QuadPart > period / 2;
+            // (every refresh of the tick waited for: a flush that returned at once - nothing presented - falls short)
+            synced = ok && now.QuadPart - last.QuadPart > period * (2 * every - 1) / (2 * every);
         }
         if (!synced) {
             int64_t due = last.QuadPart + period;
