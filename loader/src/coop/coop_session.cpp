@@ -733,6 +733,7 @@ void coop_quit_recv()
     g_quit_in = 1;
     logf("coop: session: the partner LEFT the co-op session (CLQT)");
 }
+static void coop_off();   // below: co-op off on this copy
 void coop_session_end(int reason)
 {
     if (g_session_over || !g_cfg.coop_role) return;
@@ -753,7 +754,26 @@ void coop_session_end(int reason)
     strncpy(g_coop_end_msg, msg, sizeof g_coop_end_msg - 1);
     g_coop_end_msg_until = GetTickCount64() + 12000;
     logf("coop: session: ENDED (%s) - co-op off on this copy, back to the title", msg);
-    // co-op off (a new lobby can activate again; the hooks stay, they test the role)
+    coop_off();
+    coop_menu_session_ended(reason);
+}
+// BACK FROM MISSION SELECT (owner 20261220: "on the host coop lobby when pressing start mission it goes directly to the
+// mission selection menu but if the host decide to go back, its goes to the game main menu instead of the host lobby"):
+// START MISSION (host) / CLAC (joiner) turned co-op on; the host's Back before a mission is picked undoes that on both
+// copies (fe/coop_menu.cpp, "CLCN") - co-op off with no CLQT (nobody left: both players are still in the lobby) and no
+// session-end message. A lobby after a mission (the session was already on) keeps it on: fe/coop_menu.cpp does not call this.
+void coop_deactivate(const char *why)
+{
+    if (!g_cfg.coop_role) return;
+    g_partner_gone = 0; g_coop_hot_join = 0; g_hot_wait_ms = 0; g_hot_spect = 0;
+    g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
+    g_quit_in = 0;
+    logf("coop: session: co-op off on this copy (%s) - no message to the partner, the lobby goes on", why);
+    coop_off();
+}
+// co-op off on this copy (a new lobby can activate again; the hooks stay, they test the role)
+static void coop_off()
+{
     g_cfg.coop_role = 0;
     g_coop_clone = 0; g_p13_on = 0; g_cfg.coop_clone = false;
     cheats_apply();   // 0.4.0 merge: the solo cheats come back
@@ -762,7 +782,6 @@ void coop_session_end(int reason)
     if (g_coop_sock != INVALID_SOCKET) { closesocket(g_coop_sock); g_coop_sock = INVALID_SOCKET; }
     if (g_coop_listens != INVALID_SOCKET) { closesocket(g_coop_listens); g_coop_listens = INVALID_SOCKET; }
     g_coop_host_ms = 0;
-    coop_menu_session_ended(reason);
 }
 // RETURN TO LOBBY (owner 20261205: "add a Return to Lobby option in the pause menu and in the mission failed menu"): the
 // row (fe/pages.cpp, co-op only) calls PCCoop(50) -> coop_return_to_lobby(0): "CLRL" (x5) to the partner, then this copy

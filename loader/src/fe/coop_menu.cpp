@@ -55,7 +55,8 @@ struct Msg {
 };
 constexpr uint32_t kQuery = 0x51444C43 /* CLDQ */, kAnswer = 0x41444C43 /* CLDA */, kJoin = 0x4E4A4C43 /* CLJN */,
                    kOk = 0x4B4F4C43 /* CLOK */, kBeat = 0x424C4C43 /* CLLB */, kLeave = 0x564C4C43 /* CLLV */,
-                   kActivate = 0x43414C43 /* CLAC: the host started - co-op on */, kGo = 0x4F474C43 /* CLGO: the mission */;
+                   kActivate = 0x43414C43 /* CLAC: the host started - co-op on */, kGo = 0x4F474C43 /* CLGO: the mission */,
+                   kCancel = 0x4E434C43 /* CLCN: the host went back from mission select - not started, the lobby again */;
 // HOT JOINING (owner 20261208): the HOST's lobby socket keeps answering during a mission. A joiner's CLJN while the host
 // plays alone -> "CLHJ" {code, the mission slot, the difficulty, the host's options, the snapshot size} and the snapshot
 // (the host's latest checkpoint of this mission, checkpoints.cpp) in "CLHD" chunks, all sent again every 200 ms until the
@@ -91,6 +92,11 @@ bool g_wsa;
 
 // step 3: the host left the lobby for mission select with player 2 in it -> co-op is on, the mission follows
 bool g_started;
+// BACK FROM MISSION SELECT (owner 20261220): START MISSION opens the game's mission select, whose Back goes to the title;
+// before a mission is picked that Back returns to the host lobby instead (coop_menu_poll) and undoes the start on both copies
+bool g_picking;       // host: on the game's mission select after START, no mission picked yet
+bool g_was_on;        // co-op was already on before START / CLAC (a lobby after a mission): going back leaves it on
+int g_cancel_sends;   // host: CLCN repeats left (with the heartbeats; a lost CLCN)
 // step 4 (the lobby): the joiner's READY (rides in the heartbeat: code byte 7) gates the host's START MISSION
 bool g_ready;          // joiner: our READY
 bool g_peer_ready;     // host: player 2's READY
@@ -223,7 +229,7 @@ void fe_goto(const char *page)
 void host_open()
 {
     g_peer_ready = g_start_refused = false;
-    g_started = false; g_go_sends = 0;
+    g_started = false; g_go_sends = 0; g_picking = false; g_cancel_sends = 0;
     bool keep = g_rejoin && g_code[0];
     unsigned seed = (unsigned)GetTickCount64() ^ (GetCurrentProcessId() << 16);
     for (int i = 0; i < kCodeLen && !keep; i++) {
@@ -288,6 +294,7 @@ void host_poll(ULONGLONG now)
         hb[7] = (char)(0x80 | (g_cfg.coop_diffmode ? 1 : 0) | (g_cfg.coop_special ? 2 : 0) | (g_cfg.coop_skipmovies ? 4 : 0) | (g_cfg.coop_revivecost ? 8 : 0) | (g_cfg.coop_vanillamult ? 16 : 0));   // + SKIP MOVIES   // and DIFFICULTY / SPECIAL WEAPONS (0x80 = present)
         send_to(g_joiner, kBeat, hb);
         if (g_started) send_to(g_joiner, kActivate, g_code);   // until the mission goes (a lost CLAC)
+        else if (g_cancel_sends > 0) { g_cancel_sends--; send_to(g_joiner, kCancel, g_code); }   // back from mission select
     }
 
     if (g_go_sends > 0 && g_have_joiner) {
@@ -604,7 +611,13 @@ void join_poll(ULONGLONG now)
             g_started = true;
             g_host_ms = now;
             logf("coop menu: JOIN: the host started - co-op on, waiting for the host's mission");
+            g_was_on = g_cfg.coop_role != 0;
             coop_activate(2, g_host.sin_addr.s_addr);
+        } else if (m.magic == kCancel && g_join == Join::InLobby && g_started) {   // the host went back from mission select
+            g_started = false;
+            g_host_ms = now;
+            logf("coop menu: JOIN: the host went back to the lobby from mission select - %s", g_was_on ? "the session stays on" : "co-op off again");
+            if (!g_was_on) coop_deactivate("the host went back to the lobby from mission select");
         }
     }
     if (g_join == Join::HotLoad && g_hot_got >= g_hot_have.size()) { hot_start(); return; }
@@ -745,6 +758,7 @@ void coop_menu_action(int id)
             // pt2 (local test): peer 0.0.0.0 made the in-game socket fail - a placeholder partner on this PC until a player joins
             // (coop_hot_accept points the packets at them); and the lobby PAGE ends here (its poll answered the joiner as a lobby
             // player in the running mission) - the socket stays open for the in-mission hot join (hot_host_poll)
+            g_was_on = g_cfg.coop_role != 0; g_picking = true;
             coop_activate(1, htonl(INADDR_LOOPBACK));
             coop_start_alone();
             g_page = None;
@@ -759,6 +773,7 @@ void coop_menu_action(int id)
         g_started = true;
         logf("coop menu: HOST: START MISSION with player 2 ready - co-op on, the joiner follows");
         for (int r = 0; r < 3; r++) send_to(g_joiner, kActivate, g_code);
+        g_was_on = g_cfg.coop_role != 0; g_picking = true;
         coop_activate(1, g_joiner.sin_addr.s_addr);
         fe_goto("MissionModeSelect");
         break;
@@ -927,6 +942,21 @@ void coop_menu_poll()
             g_page = None;
             fe_goto("BlackTitleMenu");
         } else if (_strnicmp(page, "BlackTitleMenu", 14) == 0) g_to_title = false;
+    }
+    if (g_picking) {   // BACK FROM MISSION SELECT (owner 20261220): the host's Back there lands on the title - the lobby instead
+        uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
+        const char *page = fe ? (const char *)(uintptr_t)(fe + 0x3840) : "";
+        if (g_cfg.coop_role != 1 || g_to_title || coop_in_mission() || coop_mission_starting()) g_picking = false;   // a mission goes / the session ended
+        else if (_strnicmp(page, "BlackTitleMenu", 14) == 0) {
+            g_picking = false;
+            g_started = false; g_go_sends = 0;
+            bool lobby = g_page == HostLobby;   // START with player 2 keeps the lobby page (and player 2); START alone closed it
+            logf("coop menu: HOST: Back from mission select (no mission picked) -> %s %s", page, lobby && g_have_joiner ? "- the host lobby again, player 2 told (CLCN)" : "- the host lobby again, same code");
+            if (lobby && g_have_joiner) { for (int r = 0; r < 3; r++) send_to(g_joiner, kCancel, g_code); g_cancel_sends = 5; }
+            if (!g_was_on) coop_deactivate("the host went back from mission select");
+            if (!lobby) g_rejoin = true;   // host_open keeps the code (the socket stayed open for a joiner)
+            fe_goto("CoopLobby");
+        }
     }
     if (g_back_role) {   // after a co-op mission: the game's mission select becomes our lobby page
         uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
@@ -1143,6 +1173,7 @@ bool coop_menu_game_call(const char *name, const char *p1, const char *, const c
         coop_session_end(0);
         return false;   // the game quits the level as usual
     }
+    if (strcmp(name, "SelectedDifficulty") == 0) g_picking = false;   // the host picked a mission: its Back is the game's again
     if (strcmp(name, "LevelSelect") == 0) { strncpy(g_level, p1, sizeof g_level - 1); return false; }
     {   // tests (the squad survey): COOP_FORCE_LEVEL=<n> starts mission n at the difficulty confirm (unlocked for the call)
         char e[8] = {0};

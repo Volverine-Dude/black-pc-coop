@@ -26,6 +26,8 @@ void coop_session_end(int reason);
 void coop_return_recv();             // RETURN TO LOBBY (coop_session.cpp): the partner's CLRL
 void coop_return_reset();            // a new mission
 void coop_return_to_lobby(int partner);
+void coop_deactivate(const char *why);   // co-op off, no message to the partner (the host went back from mission select)
+bool coop_mission_starting();   // the briefing / a cutscene movie, the load, the loading barrier
 void coop_menu_control_step();       // the front end's poll: the partner's CLRL / CLQT outside the play tick
 void coop_on_exit();         // the process is closing: tell the partner (CLQT)
 bool coop_in_mission();      // the game's current mode is the mission (the play receive loop owns the co-op socket)
