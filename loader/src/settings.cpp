@@ -97,6 +97,7 @@ void settings_load()
         else if (k == "pad_boost_delay") g_cfg.pad_boost_delay = std::clamp(v, 0.0f, 2.0f);
         else if (k == "pad_boost_ramp") g_cfg.pad_boost_ramp = std::clamp(v, 0.0f, 2.0f);
         else if (k == "pad_ads") g_cfg.pad_ads = std::clamp(v, 0.1f, 1.0f);
+        else if (k == "vsync") g_cfg.vsync = v != 0;   // the CO-OP page's VSYNC (d3d/host.cpp; the next start)
         else if (k == "alt_muzzle_flash") g_cfg.alt_flash = v != 0;   // the CO-OP page's ALT MUZZLE FLASH (d3d/texture.cpp)
         else if (k == "coop_sprint") g_cfg.coop_sprint = v != 0;   // co-op sprint (the host's lobby option); "sprint" = the solo Sprint option
         else if (k == "coop_difficulty") g_cfg.coop_diffmode = v != 0 ? 1 : 0;   // the host's lobby DIFFICULTY: 0 VANILLA, 1 CO-OP
@@ -146,6 +147,7 @@ void settings_save()
     fprintf(f, "hitmarker = %d\n", g_cfg.coop_hitmarker ? 1 : 0);
     fprintf(f, "ppl = %d\n", g_cfg.ppl);
     fprintf(f, "alt_muzzle_flash = %d\n", g_cfg.alt_flash ? 1 : 0);
+    fprintf(f, "vsync = %d\n", g_cfg.vsync ? 1 : 0);
     fprintf(f, "# MODERN AIM (0 off, 1 low, 2 med, 3 high): pad look - full push 104 / 130 / 160 deg/s (low / med / high) x pad_sens, up/down and left/right alike (yaw x pad_yaw; low / med slow the fine aim to 0.6 / 0.8), radial dead zone, curve (1 linear, 2 standard),\n"
                "# turn boost x pad_boost after pad_boost_delay s at the edge over pad_boost_ramp s, x pad_ads while aiming\n");
     fprintf(f, "modern_aim = %d\npad_sens = %.2f\npad_yaw = %.2f\npad_deadzone = %.2f\npad_curve = %.2f\n", g_cfg.modern_aim,

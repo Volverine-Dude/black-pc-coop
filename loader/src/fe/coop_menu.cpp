@@ -16,6 +16,7 @@
 #include "common.h"
 #include "coop/coop.h"
 #include "fe/vars.h"
+#include "d3d/host.h"
 #include "xbe.h"
 #include "input/movies.h"
 #include "input/bindings.h"
@@ -771,6 +772,11 @@ void coop_menu_action(int id)
 
 // the CO-OP page's LIGHTING value as shown (d3d/ppl.h ppl_med / ppl_high): 4 is a test level (HIGH + a head lamp)
 static const char *lighting_name() { return g_cfg.ppl <= 0 ? "OFF" : g_cfg.ppl == 1 ? "LOW" : g_cfg.ppl == 2 ? "MED" : g_cfg.ppl == 3 ? "HIGH" : "ULTRA"; }
+// the CO-OP page's VSYNC value as shown: the device takes it at its creation, so a change says it waits for the next start
+static const char *vsync_name()
+{
+    return g_cfg.vsync == host3d::vsync_started() ? (g_cfg.vsync ? "ON" : "OFF") : (g_cfg.vsync ? "ON (RESTART)" : "OFF (RESTART)");
+}
 
 void coop_menu_change(int id, int dir)
 {
@@ -841,6 +847,14 @@ void coop_menu_change(int id, int dir)
         int v = g_cfg.modern_aim + (dir < 0 ? -1 : 1);
         padlook_set(v < 0 ? 3 : v > 3 ? 0 : v);   // saves; padlook_poll logs the change
         show(4, padlook_name());
+        return;
+    }
+    if (id == 10) {   // the CO-OP page: VSYNC on / off (DXVK's tear-free present under Proton / Wine, d3d/host.cpp; the next start)
+        (void)dir;
+        g_cfg.vsync = !g_cfg.vsync;
+        settings_save();
+        logf("coop menu: VSYNC %s", vsync_name());
+        show(3, vsync_name());
         return;
     }
     if (id == 9) {   // CO-OP OPTIONS: VIOLENCE VANILLA (the game as it was) / BLOOD (wall blood behind close hits, blood.cpp; local, solo too, live)
@@ -934,6 +948,7 @@ void coop_menu_poll()
         show(4, padlook_name());
         show(5, g_cfg.blood ? "BLOOD" : "VANILLA");
     }
+    if (g_page == Menu || g_page == Menu + 1) show(3, vsync_name());   // the CO-OP page: VSYNC (its fourth row)
     if (g_page != HostLobby && g_page != JoinCode) {
         g_coop_lobby_banner[0][0] = g_coop_lobby_banner[1][0] = g_coop_lobby_banner[2][0] = 0;
         if (g_cfg.coop_role == 1 && g_code[0] && coop_in_mission()) hot_host_poll(GetTickCount64());   // HOT JOINING

@@ -37,7 +37,9 @@ IDirect3DDevice9 *dev();
 // INTZ: a depth-stencil format that can also be sampled as a texture (driver extension, all current GPUs)
 constexpr D3DFORMAT FMT_INTZ = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');
 bool intz();
-void begin_scene();                         // BeginScene once per frame, lazily
+// VSYNC (the CO-OP page, g_cfg.vsync) as this run's device was made with it: a change takes the next start
+bool vsync_started();
+void begin_scene();                        // BeginScene once per frame, lazily
 void end_scene();                           // close the scene (before StretchRect); the next draw reopens one
 HRESULT present();                          // EndScene + Present (D3DERR_DEVICELOST: see xd3d recover_device)
 // Reset with the creation parameters: every D3DPOOL_DEFAULT resource and reference to the back buffer and depth

@@ -170,6 +170,9 @@ struct Config {
     float pad_boost_delay = 0.15f;  // ... after this many seconds there ...
     float pad_boost_ramp = 0.25f;   // ... reached over this many
     float pad_ads = 0.7f;           // x this while aiming (the game's own aim slowdown is 0.7)
+    // the CO-OP page's VSYNC (black.ini vsync, owner 20261220: "a lot of screen tearing" on Linux): asks DXVK (Proton / Wine)
+    // for its tear-free mailbox present at the device's creation (d3d/host.cpp); the next start takes a change
+    bool vsync = true;
     bool alt_flash = false;      // the CO-OP page's ALT MUZZLE FLASH (black.ini alt_muzzle_flash): the guns' flash textures in gold (d3d/texture.cpp); BLACK_ALT_FLASH=0/1 overrides
     bool coop_downed = false;  // --coop-downed: killing blows clamp to hp 1 (DOWNED, no death branch); spectator cam on the survivor; the survivor's X respawns them
     std::wstring skip_caller;     // --skip-caller "S:hex,S:hex,...": (test) from S seconds skip draws whose game caller chain contains hex, until the next stage

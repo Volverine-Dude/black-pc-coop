@@ -1725,7 +1725,9 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
         for (int k = 0; k < 2; k++) {
             const std::vector<RowSpec> coop_rows = {{RowSpec::Link, 1, "HOST GAME", "", "CoopHost"},
                                                     {RowSpec::Link, 2, "JOIN GAME", "", "CoopJoin"},
-                                                    {RowSpec::Link, 7, "CO-OP OPTIONS", "", k ? "CoopOptions2" : "CoopOptions"}};
+                                                    {RowSpec::Link, 7, "CO-OP OPTIONS", "", k ? "CoopOptions2" : "CoopOptions"},
+                                                    // owner 20261220: VSYNC "below the CO-OP OPTIONS in the CO-OP menu" (d3d/host.cpp)
+                                                    {RowSpec::Choice, 10, "VSYNC", "&PC_V3", "PCCoopChange"}};
             Movie page(sound);
             choice_page(page, "CO-OP", coop_rows, k ? "BlackTitleMenu2" : "BlackTitleMenu", true, 200 + k);
             add_movie(c, k ? "coopmenu2" : "coopmenu", page.build());

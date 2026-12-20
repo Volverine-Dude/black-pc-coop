@@ -533,9 +533,40 @@ void mouse_take(int *dx, int *dy, int *wheel)
 }
 
 D3DPRESENT_PARAMETERS g_pp; // as created; Reset uses the same
+bool g_vsync_started;
+
+// VSYNC (owner 20261220: "on the linux computers i was testing, there is a lot of screen tearing, could we add a vsync
+// option with little to none input delay"). Frames are presented at once (below) and paced by the emulated vblank; on
+// Windows the desktop compositor shows the window without tearing, but under Proton / Wine DXVK puts each frame on the
+// screen straight away. DXVK's tear-free mode (dxvk.tearFree, read from DXVK_CONFIG when Direct3DCreate9 makes its
+// instance) presents those frames in Vulkan's mailbox mode: the newest one is shown at the next refresh and the game
+// never waits for it - at most one refresh of delay, where classic vsync queues 2-3 frames. Microsoft's d3d9 ignores
+// the variable. A DXVK_CONFIG the player set keeps its options; their own tearFree wins.
+static void vsync_setup()
+{
+    g_vsync_started = g_cfg.vsync;
+    using WineVersion = const char *(__cdecl *)();
+    auto wine = (WineVersion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
+    char cur[1024] = {};
+    const DWORD n = GetEnvironmentVariableA("DXVK_CONFIG", cur, sizeof cur);
+    if (n >= sizeof cur) { logf("host: VSYNC: DXVK_CONFIG is too long to extend - left as set"); return; }
+    if (!g_cfg.vsync || strstr(cur, "tearFree")) {
+        logf("host: VSYNC %s%s%s", g_cfg.vsync ? "ON" : "OFF", strstr(cur, "tearFree") ? " (DXVK_CONFIG sets tearFree itself)" : "",
+             wine ? "" : " (Windows: the desktop compositor shows the window)");
+        return;
+    }
+    std::string v = cur;
+    v += v.empty() ? "dxvk.tearFree = True" : "; dxvk.tearFree = True";
+    SetEnvironmentVariableA("DXVK_CONFIG", v.c_str());
+    logf("host: VSYNC ON: DXVK_CONFIG \"%s\" - DXVK's tear-free mailbox present (%s%s)", v.c_str(), wine ? "Wine " : "Windows: only DXVK reads it",
+         wine ? wine() : "");
+}
+
+bool vsync_started() { return g_vsync_started; }
 
 bool create_device()
 {
+    vsync_setup();
     g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!g_d3d) {
         logf("host: Direct3DCreate9 failed");
