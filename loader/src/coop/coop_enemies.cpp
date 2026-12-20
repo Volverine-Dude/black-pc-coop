@@ -288,13 +288,32 @@ void coop_spawn_force(void)
         uint32_t hcnt = 0;                                          // the host's ledger count for this object + our part
         for (int k = 0; k < g_sp_host_led_n; k++)
             if (g_sp_host_led[k].obj == g_sp_obj[i] && (int32_t)g_sp_host_led[k].part == g_sp_idx_part) { hcnt = g_sp_host_led[k].cnt; break; }
-        if (g_sp_cnt[i] >= hcnt) { behind[i] = 0; continue; }
+        // CARRY CATCH-UP (two-PC play 20261216 on -237, mission 4): the host made spawners #0 / #3 / #30's ENEMY MULTIPLIERS
+        // copies 0.3 s after their originals (423.8 s) and switched part 2 -> 3 at 424.3; the joiner, running ahead, made the
+        // originals at host-time 423.6 and switched 0.6 s later - before its catch-up made the copies. The table was then
+        // indexed for part 3 and this loop looked the host's count up under part 3 only (0), the copy jobs were cleared, and
+        // the gate's PART CARRY (below in coop_spawn_gate_rule) only lets a spawner fire BY ITSELF - which it never does while
+        // its enemy lives, so a copy is made by this loop or not at all. Three host enemies (ids 00fa54b3, 0f042423,
+        // e20f4a73) fought for ~70 s unseen here ("from part 2, behind ours (3) - not built"). A spawner the host is ahead
+        // of in the PREVIOUS part now catches up too: the gate lets that call through and the count walk credits the spawn
+        // to that part (g_sp_carry_ms), as for a natural carry spawn.
+        bool carry = false;
+        if (g_sp_cnt[i] >= hcnt) {
+            int32_t pp = g_sp_idx_part - 1;
+            if (pp < 0 || coop_led_cnt((const g_sp_led_t *)g_sp_host_led, g_sp_host_led_n, g_sp_obj[i], pp) <=
+                              coop_led_cnt(g_sp_led, g_sp_led_n, g_sp_obj[i], pp)) { behind[i] = 0; continue; }
+            carry = true;
+        }
+        {   // COOP_FORCE_CARRY_ONLY=1 (test, joiner): no catch-up inside a part - every debt waits for the part switch (the carry)
+            static int co = -1; if (co < 0) { char e[8] = {0}; co = GetEnvironmentVariableA("COOP_FORCE_CARRY_ONLY", e, sizeof e) && e[0] == '1'; }
+            if (co && !carry) continue;
+        }
         if (!behind[i]) behind[i] = now;
         if (now - last[i] < 500) continue;
         uint32_t o = g_sp_obj[i], cur = 0;
         if (!o || !coop_safe_copy(&cur, o + 0x24, 4)) continue;
         bool copy = false;
-        if (cur && !g_sp_gone[i]) { uint32_t life = 0; if (!coop_safe_copy(&life, cur + 0x384, 4) || life == 0 || life == 1) { if (!coop_copy_joiner_ok(o)) continue; copy = true; } }   // its enemy still lives (unless the host made a copy)
+        if (cur && !g_sp_gone[i]) { uint32_t life = 0; if (!coop_safe_copy(&life, cur + 0x384, 4) || life == 0 || life == 1) { if (carry ? coop_copy_mul() <= 1.0f : !coop_copy_joiner_ok(o)) continue; copy = true; } }   // its enemy still lives (unless the host made a copy; a carried one the host HAS made - its job went with the part)
         // COPY POP-IN (two-PC play 20261214): a copy waited 1.5 s here on top of the host's own wait - every joiner copy came
         // ~1.6 s after the host's. Our spawner does not fire by itself while its enemy lives, so a copy waits 0.4 s
         // (COOP_COPY_CATCHUP_MS); a natural spawn keeps 1.5 s (the m1part double spawn below).
@@ -332,7 +351,12 @@ void coop_spawn_force(void)
         coop_call_spawn();
         nforced++;
         if (copy && g_fs_ret) coop_copy_mark(o);
-        if (nforced <= 60 || (nforced % 50) == 0)
+        static uint32_t ncarry;
+        if (carry && (ncarry++ < 60 || (ncarry % 50) == 0))
+            logf("coop: forced spawn: JOINER spawner #%d %08x owes the host a spawn from part %d (ours %u, host %u) -> %s %s (%u forced)", i, o, g_sp_idx_part - 1,
+                 coop_led_cnt(g_sp_led, g_sp_led_n, o, g_sp_idx_part - 1), coop_led_cnt((const g_sp_led_t *)g_sp_host_led, g_sp_host_led_n, o, g_sp_idx_part - 1),
+                 copy ? "the host's COPY" : "spawn", g_fs_ret ? "OK" : "refused", nforced);
+        else if (!carry && (nforced <= 60 || (nforced % 50) == 0))
             logf("coop: forced spawn: JOINER spawner #%d %08x behind the host (ours %u, host %u) -> %s %s (%u forced)", i, o, g_sp_cnt[i], hcnt, copy ? "the host's COPY" : "spawn", g_fs_ret ? "OK" : "refused", nforced);
     }
 }

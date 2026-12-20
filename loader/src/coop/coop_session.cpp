@@ -2,6 +2,7 @@
 // loading barrier, heartbeat.
 // Split out of coop.cpp (2026-11-30); shared declarations in coop_internal.h.
 #include "coop/coop_internal.h"
+#include "checkpoints.h"
 #include <cmath>
 void coop_open_pause_page()
 {
@@ -277,8 +278,19 @@ extern "C" void coop_rt_check(void)
     int w = (int)g_rr_which;
     if (g_cfg.coop_role == 2) { g_rr_skip = 1; logf("coop: restart rule: JOINER chose %s - only the host can restart", k_rt_name[w]); return; }
     static uint32_t seq;
-    struct { uint32_t magic, which, seq; } m = {0x54524C43, (uint32_t)w, ++seq + (uint32_t)(GetTickCount64() & 0xFFFF0000u)};
-    for (int r = 0; r < 3; r++) sendto(g_coop_sock, (const char *)&m, sizeof m, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+    // CONTINUE FROM THE SAME CHECKPOINT (owner 20261219: "the continue mission seems to load the checkpoint for the joiner but
+    // the joiner doesn't quite catch up to the host"): the game's CONTINUE restarts each copy at ITS OWN last checkpoint
+    // (0x2A7EDC) - a joiner who joined late, or whose world was a part behind when the host passed a checkpoint, kept an
+    // older one and came back sections behind the host. The host's CONTINUE now carries its checkpoint (the snapshot the
+    // co-op host keeps for hot joiners, checkpoints.cpp); the joiner whose own checkpoint differs restarts at the host's.
+    struct { uint32_t magic, which, seq, n; uint8_t snap[1400]; } m;
+    m.magic = 0x54524C43; m.which = (uint32_t)w; m.seq = ++seq + (uint32_t)(GetTickCount64() & 0xFFFF0000u); m.n = 0;
+    if (w == 2) {
+        std::vector<uint8_t> blob;
+        if (checkpoints_coop_pack(blob) && blob.size() <= sizeof m.snap) { memcpy(m.snap, blob.data(), blob.size()); m.n = (uint32_t)blob.size(); }
+        logf("coop: restart rule: CONTINUE - our checkpoint %d goes with it (%u bytes)", *(volatile int32_t *)(uintptr_t)0x002A7EDC, m.n);
+    }
+    for (int r = 0; r < 3; r++) sendto(g_coop_sock, (const char *)&m, 16 + (int)m.n, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
     logf("coop: restart rule: HOST chose %s -> the joiner restarts too", k_rt_name[w]);
     coop_restart_reset();
 }
@@ -370,6 +382,7 @@ void coop_restart_reset(void)
     }
     if (g_peer_spect_ms || g_hot_go_ms) { g_peer_spect_ms = 0; g_hot_go_ms = 0; g_pg_parked = 0; logf("coop: HOT JOIN: a restart - the spectating joiner plays from the restart too"); }
     coop_journal_clear("restart");
+    coop_jcu_end("a restart");
     coop_sync_flush("restart");
     coop_out_pose_end(0); coop_out_pose_end(1);
     g_out_pose_block_until = GetTickCount64() + 3000;   // the partner's last "out" packets are still on the way   // the OUT poses end now, while their bodies still live (the clip lock let go)
@@ -383,13 +396,14 @@ void coop_restart_reset(void)
     }
 }
 
-void coop_rt_apply(uint32_t which, uint32_t seq)   // joiner: the host restarted
+void coop_rt_apply(uint32_t which, uint32_t seq, const uint8_t *snap, int snap_len)   // joiner: the host restarted
 {
     static uint32_t last = 0xFFFFFFFF;
     if (g_cfg.coop_role != 2 || which > 2 || seq == last) return;   // mf5: the 3 copies restarted 3 times
     last = seq;
     static const uint32_t va[3] = {0x00124250, 0x00124190, 0x001240D0};
     logf("coop: restart rule: the HOST restarted (%s) -> restarting here", k_rt_name[which]);
+    if (which == 2) checkpoints_coop_continue(snap, snap_len > 0 ? (size_t)snap_len : 0);   // the host's checkpoint, if ours differs
     coop_restart_reset();
     g_rr_replay = 1; ((rt_fn)(uintptr_t)xbe_va(va[which]))(); g_rr_replay = 0;
 }
@@ -723,7 +737,7 @@ void coop_session_end(int reason)
 {
     if (g_session_over || !g_cfg.coop_role) return;
     g_session_over = true;
-    g_partner_gone = 0; g_coop_hot_join = 0; g_hot_wait_ms = 0; g_hot_spect = 0;
+    g_partner_gone = 0; g_coop_hot_join = 0; g_hot_wait_ms = 0; g_hot_spect = 0; coop_jcu_end("the session ends");
     // owner (two-PC play 20261130 on -132): the menus kept the DOWNED banner of a player who was down when the mission was
     // left - nobody is downed once the session is over
     g_coop_downed = 0; g_coop_peer_downed = 0; g_coop_bled = 0; g_coop_revive_prog = 0; g_coop_peer_revive = 0;
@@ -935,6 +949,7 @@ void coop_hot_go_recv(const uint8_t *raw, int len)
     float feet[3], yaw;
     memcpy(feet, raw + 4, 12); memcpy(&yaw, raw + 16, 4);
     if (!std::isfinite(feet[0]) || !std::isfinite(feet[1]) || !std::isfinite(feet[2]) || !std::isfinite(yaw)) return;
+    if (coop_jcu_hold_go()) return;   // HOT JOIN PART CATCH-UP: our world is not on the host's part yet - joined at its end
     g_hot_spect = 0;
     coop_respawn_at(feet, yaw);
     strncpy(g_coop_info_msg, "YOU JOINED THE GAME", sizeof g_coop_info_msg - 1);
@@ -1221,6 +1236,7 @@ uint32_t __stdcall coop_load_gate(uint32_t world)
             g_load_base = g_load_seq; g_peer_load_seq = 0; g_load_sent_seq = 0; g_load_wait_since = 0; g_load_go_ms = now; g_coop_load_ui = 0;
             g_hot_spect = 1;
             logf("coop: HOT JOIN: our level is loaded - the host is already playing (no loading barrier); we SPECTATE until its checkpoint / objective");
+            coop_jcu_begin("our hot join load is done");
             return r;
         }
         {   // COOP_LOAD_DELAY=<s> (test): this copy pretends its load took that much longer (a slower PC)

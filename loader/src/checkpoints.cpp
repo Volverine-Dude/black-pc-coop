@@ -74,6 +74,17 @@ void publish() { fe_int_set("FEPCHasCheckpoint", g_snap.have && !(getenv("BLACK_
 // joiner received - g_use_coop: the next start takes g_coop_snap instead of the file's
 Snapshot g_coop_snap;
 bool g_use_coop;
+bool g_coop_cont;   // joiner: the host's CONTINUE - this restart takes the host's checkpoint over our own
+// THE JOINER'S OWN WEAPONS AT A CONTINUE (owner 20261219: "the joiner should be allowed to keep his weapons if the joiner is
+// present when a checkpoint is triggered"): the joiner keeps the loadout record (+ its block) of every checkpoint its own game
+// takes (g_own_cps), and notes each host checkpoint it was playing at (g_present: the host's beacon carries its index). At the
+// host's CONTINUE onto another checkpoint than ours, the host's place, world table and stats are used, with the weapons of:
+// 1 our own record of that checkpoint, 2 else - present there, our game did not take it - our last own record (left as it is),
+// 3 else (we joined after it) the host's record, as a hot join does.
+struct OwnCp { int level = -1, index = -1; uint8_t record[0x54] = {}; std::vector<uint8_t> block; };
+std::vector<OwnCp> g_own_cps;
+std::vector<int> g_present;
+int g_cont_weapons;   // for this CONTINUE: 1 / 2 / 3 as above
 const Snapshot &cur() { return g_use_coop ? g_coop_snap : g_snap; }
 
 void to_bytes(const Snapshot &s, std::vector<uint8_t> &out)
@@ -228,7 +239,21 @@ __declspec(naked) void player_thunk()
 
 extern "C" void __cdecl cpt_taken(uint8_t *record)
 {
-    if (g_cfg.coop_role == 2) return;   // co-op merge (owner: 0.4.0's solo features stay out of co-op): no file from a co-op mission
+    if (g_cfg.coop_role == 2) {   // co-op merge (owner: 0.4.0's solo features stay out of co-op): no file from a co-op mission
+        uint8_t *g = game();      // ... but the joiner keeps its own loadout of each checkpoint (a CONTINUE onto the host's)
+        if (!g || !record) return;
+        OwnCp c;
+        c.level = g[0x2020C]; c.index = at<int32_t>(0x002A7EDC);
+        memcpy(c.record, record, sizeof c.record);
+        uint32_t bs = block_size();
+        const uint8_t *blk = (const uint8_t *)(uintptr_t)*(uint32_t *)(record + 0x50);
+        if (blk && bs) c.block.assign(blk, blk + bs);
+        for (size_t i = 0; i < g_own_cps.size(); i++) if (g_own_cps[i].index == c.index || g_own_cps[i].level != c.level) { g_own_cps.erase(g_own_cps.begin() + i); i--; }
+        if (g_own_cps.size() >= 32) g_own_cps.erase(g_own_cps.begin());
+        g_own_cps.push_back(c);
+        logf("checkpoints: co-op JOINER: our game took checkpoint %d - our weapons of it are kept (a CONTINUE onto the host's)", c.index);
+        return;
+    }
     uint8_t *g = game(), *w = world();
     if (!g || !w || !record) return;
     Snapshot s;
@@ -267,6 +292,10 @@ extern "C" void __cdecl cpt_taken(uint8_t *record)
 
 extern "C" void __cdecl cpt_world_init(uint8_t *g)
 {
+    if (g_cfg.coop_role == 2 && !g_requested && at<uint8_t>(0x002F3BF8) == 0 && (!g_own_cps.empty() || !g_present.empty())) {
+        g_own_cps.clear(); g_present.clear();   // a fresh start: the joiner's checkpoint weapons of the run before go
+        logf("checkpoints: co-op JOINER: a fresh mission start - our checkpoint weapons of before are dropped");
+    }
     if (g_cfg.coop_role == 1 && g_coop_snap.have && !g_use_coop && at<uint8_t>(0x002F3BF8) == 0) {
         g_coop_snap = Snapshot{};   // a fresh start (no checkpoint of its own): the host's snapshot of the run before goes
         logf("checkpoints: co-op: a fresh mission start - the host's in-memory checkpoint is dropped");
@@ -281,7 +310,8 @@ extern "C" void __cdecl cpt_world_init(uint8_t *g)
     bool asked = g_requested || test;
     g_requested = g_pending = false;
     if (!asked) return;
-    bool own = at<uint8_t>(0x002F3BF8) != 0;
+    bool own = at<uint8_t>(0x002F3BF8) != 0 && !g_coop_cont;   // the host's CONTINUE: its checkpoint over our own
+    g_coop_cont = false;
     if (test && *(int32_t *)(g + 0x2014C) != s.difficulty) {
         logf("checkpoints: test: difficulty %d -> the checkpoint's %d", *(int32_t *)(g + 0x2014C), s.difficulty);
         *(int32_t *)(g + 0x2014C) = s.difficulty;
@@ -305,10 +335,19 @@ extern "C" void __cdecl cpt_player_init(uint8_t *player)
     uint8_t *w = world();
     uint8_t *record = player + 0x3C0;
     uint32_t blk = *(uint32_t *)(record + 0x50); // the record's block stays where this level put it
-    memcpy(record, s.record, sizeof s.record);
-    *(uint32_t *)(record + 0x50) = blk;
-    bool block_ok = blk && block_size() == s.block.size();
-    if (block_ok) memcpy((void *)(uintptr_t)blk, s.block.data(), s.block.size());
+    const uint8_t *rec_src = s.record; const std::vector<uint8_t> *blk_src = &s.block;
+    int wsrc = g_cont_weapons; g_cont_weapons = 0;
+    if (wsrc == 1) for (const OwnCp &c : g_own_cps) if (c.index == s.index) { rec_src = c.record; blk_src = &c.block; }
+    bool block_ok = false;
+    if (wsrc == 2) block_ok = true;   // our last own record and block stay
+    else {
+        memcpy(record, rec_src, sizeof s.record);
+        *(uint32_t *)(record + 0x50) = blk;
+        block_ok = blk && block_size() == blk_src->size();
+        if (block_ok) memcpy((void *)(uintptr_t)blk, blk_src->data(), blk_src->size());
+    }
+    if (wsrc) logf("checkpoints: co-op CONTINUE: the weapons are %s", wsrc == 1 ? "OUR OWN of this checkpoint (we were there)" :
+                   wsrc == 2 ? "OUR OWN of our last checkpoint (we were playing at the host's, our game did not take it)" : "the HOST's (we joined after this checkpoint)");
     uint32_t tbl = at<uint32_t>(0x002F3BFC);
     uint32_t n = w ? *(uint32_t *)(w + 0x934) * 12 : 0;
     bool table_ok = tbl && n == s.table.size();
@@ -375,6 +414,7 @@ void checkpoints_continue()
 
 void checkpoints_drop(const char *why)
 {
+    if (!g_own_cps.empty() || !g_present.empty()) { g_own_cps.clear(); g_present.clear(); logf("checkpoints: co-op JOINER: %s - our checkpoint weapons are dropped", why); }
     if (g_coop_snap.have && !g_use_coop) { g_coop_snap = Snapshot{}; logf("checkpoints: co-op: %s - the in-memory checkpoint is dropped", why); }
     if (!g_snap.have) return;
     g_snap = Snapshot{};
@@ -395,6 +435,45 @@ bool checkpoints_coop_pack(std::vector<uint8_t> &out)
     if (!g_installed || !g_coop_snap.have || !g || g[0x2020C] != g_coop_snap.level || *(int32_t *)(g + 0x2014C) != g_coop_snap.difficulty) return false;
     to_bytes(g_coop_snap, out);
     return true;
+}
+
+void checkpoints_coop_continue(const uint8_t *data, size_t n)
+{
+    g_coop_cont = false;
+    int own = at<uint8_t>(0x002F3BF8) ? at<int32_t>(0x002A7EDC) : -1;
+    if (getenv("COOP_TEST_CONT_SKEW") && getenv("COOP_TEST_CONT_SKEW")[0] == '1') {   // test (joiner): as if our own checkpoint were another one
+        logf("checkpoints: co-op CONTINUE: TEST (COOP_TEST_CONT_SKEW) - our own checkpoint %d is taken as -1", own);
+        own = -1;
+    }
+    Snapshot s;
+    if (!g_installed || !data || !n || !from_bytes(data, n, s)) {
+        logf("checkpoints: co-op CONTINUE: no checkpoint from the host (%u bytes) - we continue at our own (%d)", (unsigned)n, own);
+        return;
+    }
+    uint8_t *g = game();
+    if (!g || g[0x2020C] != s.level || *(int32_t *)(g + 0x2014C) != s.difficulty) {
+        logf("checkpoints: co-op CONTINUE: the host's checkpoint %d is not this mission - we continue at our own (%d)", s.index, own);
+        return;
+    }
+    if (own == s.index) { logf("checkpoints: co-op CONTINUE: our checkpoint is the host's (%d)", own); return; }
+    g_coop_snap = s;
+    g_use_coop = true;
+    g_requested = true;
+    g_coop_cont = true;
+    bool mine = false, there = false;
+    for (const OwnCp &c : g_own_cps) if (c.index == s.index && c.level == s.level) mine = true;
+    for (int p : g_present) if (p == s.index) there = true;
+    g_cont_weapons = mine ? 1 : (there && own >= 0) ? 2 : 3;
+    logf("checkpoints: co-op CONTINUE: our checkpoint %d differs from the host's %d - we restart at the host's (weapons: %s)", own, s.index,
+         g_cont_weapons == 1 ? "our own of that checkpoint" : g_cont_weapons == 2 ? "our own last ones - we were playing when the host reached it" : "the host's - we joined after it");
+}
+
+void checkpoints_coop_present(int index)
+{
+    for (int p : g_present) if (p == index) return;
+    if (g_present.size() >= 64) g_present.erase(g_present.begin());
+    g_present.push_back(index);
+    logf("checkpoints: co-op JOINER: we were playing when the host reached checkpoint %d (our weapons stay ours at a CONTINUE there)", index);
 }
 
 bool checkpoints_coop_use(const uint8_t *data, size_t n)

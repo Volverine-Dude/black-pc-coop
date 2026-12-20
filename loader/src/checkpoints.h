@@ -12,3 +12,5 @@ void checkpoints_drop(const char *why);   // the kept checkpoint goes (RESTART M
 #include <vector>
 bool checkpoints_coop_pack(std::vector<uint8_t> &out);           // host: the snapshot of the running mission; false = none yet
 bool checkpoints_coop_use(const uint8_t *data, size_t n);        // joiner: the next mission start begins at this snapshot
+void checkpoints_coop_continue(const uint8_t *data, size_t n);   // joiner: the host's CONTINUE - restart at its checkpoint if ours differs
+void checkpoints_coop_present(int index);                        // joiner: we were playing when the host reached this checkpoint

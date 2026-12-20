@@ -2,6 +2,7 @@
 // squad donors, props.
 // Split out of coop.cpp (2026-11-30); shared declarations in coop_internal.h.
 #include "coop/coop_internal.h"
+#include "checkpoints.h"
 #include <vector>
 extern "C" void coop_kill_test(void);   // coop_combat.cpp (test)
 // HOT CATCH-UP (owner 20261208, hot joining step 3: "before the level load, every co-op element gets synced - objectives,
@@ -1233,7 +1234,6 @@ void coop_ob_recv(const uint8_t *raw, int len)
     }
 }
 void coop_melee_step(void);
-void coop_rt_apply(uint32_t which, uint32_t seq);
 void coop_state_scan(void);
 void coop_mission_fail_step(uint32_t obj);
 void coop_mf_apply(void);
@@ -2506,6 +2506,165 @@ bool coop_slot_loading(uint32_t W, int k)
     uint32_t sl = W + 0x49D0 + k * 0x880;
     return *(volatile uint32_t *)(uintptr_t)sl != 0x1C && *(volatile int32_t *)(uintptr_t)(sl + 8) >= 0;
 }
+// HOT JOIN PART CATCH-UP (owner 20261219: "when a player joins the host game in which the host already triggered a part
+// switch, it doesn't catch up with the joiner meaning the joiner will spawn in the void because he didn't trigger the part
+// switch"). A hot joiner loads the host's latest checkpoint (or the mission's start); the host may stand one or more level
+// parts further. Three gaps: (1) the host's world part (CLPA) and section (CLCP) went out only when they CHANGED - a joiner
+// arriving after the host's last switch never heard them, so no rule knew the host was ahead; (2) the part rules step ONE
+// part (the partner at part current + 1) and otherwise teleport the player to the partner - with two parts missing, onto
+// geometry this copy never loaded: the void, again every 8 s, and the host's go (CLHG) put the joiner there as well;
+// (3) section numbers count from each copy's own load, so the joiner's were behind the host's for good (every later CLCP
+// of the host read as "the partner is sections ahead"). Now:
+// - HOST: "CLPN" {world part, the part its section started in, section number} every second to the partner;
+// - JOINER (from its hot join load until caught up): its world follows the host's, one part at a time, through the same
+//   requests the part rules make (the advance / enter of the section rule and the switching-state ENTER), with no teleport
+//   and its body held where it loaded; once its section runs in the host's section part, it takes the host's section
+//   number, tells it (CLCP), moves its (hidden) body next to the host, and a go that came meanwhile is applied there.
+//   Its own CLCP is held while catching up. 150 s at most (then the old rules). COOP_HOT_PARTS=0 = off.
+static int g_jcu_on, g_jcu_go;           // JOINER: catching up / the host's go (CLHG) came meanwhile
+static uint64_t g_jcu_t0, g_jcu_req_ms, g_jcu_log_ms;
+static float g_jcu_hold[3]; static bool g_jcu_hold_ok;
+static int32_t g_hb_part = -1, g_hb_secpart = -1; static uint32_t g_hb_sec; static uint64_t g_hb_ms;   // the host's beacon (CLPN)
+bool coop_jcu_active() { return g_jcu_on != 0; }
+void coop_jcu_begin(const char *why)
+{
+    static int on = -1;
+    if (on < 0) { char e[8] = {0}; on = !(GetEnvironmentVariableA("COOP_HOT_PARTS", e, sizeof e) && e[0] == '0'); }
+    if (g_cfg.coop_role != 2) return;
+    if (!on) { logf("coop: hot join parts: OFF (COOP_HOT_PARTS=0)"); return; }
+    g_jcu_on = 1; g_jcu_go = 0; g_jcu_t0 = GetTickCount64(); g_jcu_req_ms = 0; g_jcu_log_ms = 0; g_jcu_hold_ok = false;
+    logf("coop: hot join parts: %s - our world follows the host's level parts before we join (host beacon %s)", why,
+         g_hb_ms ? "seen" : "not yet");
+}
+void coop_jcu_end(const char *why)
+{
+    if (!g_jcu_on) return;
+    g_jcu_on = 0; g_jcu_go = 0;
+    logf("coop: hot join parts: %s - the catch-up ends", why);
+}
+bool coop_jcu_hold_go(void)   // the host's go (CLHG) while catching up: kept for the end of the catch-up
+{
+    if (!g_jcu_on) return false;
+    if (!g_jcu_go) logf("coop: hot join parts: the host's go (CLHG) is HELD - our world is not on the host's part yet (ours %d, host %d)", g_cp_part, g_hb_secpart);
+    g_jcu_go = 1;
+    return true;
+}
+void coop_hb_send(void)   // HOST, every play tick: the beacon once a second
+{
+    static uint64_t sent;
+    uint64_t now = GetTickCount64();
+    if (g_cfg.coop_role != 1 || g_coop_sock == INVALID_SOCKET || now - sent < 1000) return;
+    if (g_partner_gone && !g_hot_wait_ms) return;
+    uint32_t W = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+    if (W < 0x80000000 || W >= 0x84000000 || g_cp_part < 0) return;
+    sent = now;
+    int32_t cpi = *(volatile uint8_t *)(uintptr_t)0x002F3BF8 ? *(volatile int32_t *)(uintptr_t)0x002A7EDC : -1;   // our latest checkpoint (the joiner's weapons at a CONTINUE)
+    struct { uint32_t magic; int32_t part, secpart; uint32_t sec; int32_t cp; } m = {0x4E504C43, *(volatile int32_t *)(uintptr_t)(W + 0x5AF0), g_cp_part, g_cp_sec, cpi};
+    sendto(g_coop_sock, (const char *)&m, (int)sizeof m, 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
+}
+void coop_hb_recv(const uint8_t *raw, int len)   // JOINER: "CLPN"
+{
+    if (g_cfg.coop_role != 2 || len < 16) return;
+    int32_t part, secpart; uint32_t sec;
+    memcpy(&part, raw + 4, 4); memcpy(&secpart, raw + 8, 4); memcpy(&sec, raw + 12, 4);
+    if (part < 0 || part > 64 || secpart < 0 || secpart > 64) return;
+    if (!g_hb_ms || part != g_hb_part || secpart != g_hb_secpart) logf("coop: hot join parts: the host's world is at part %d (its section %u started in part %d)", part, sec, secpart);
+    g_hb_part = part; g_hb_secpart = secpart; g_hb_sec = sec; g_hb_ms = GetTickCount64();
+    if (part > g_cp_peer_part) g_cp_peer_part = part;   // as CLPA would
+    if (len >= 20) {   // the host's latest checkpoint: a new one while we PLAY = we were there (our weapons stay ours at a CONTINUE there)
+        static int32_t last_cp = -2;
+        int32_t cp; memcpy(&cp, raw + 16, 4);
+        if (cp != last_cp) {
+            bool playing = !g_hot_spect && !g_jcu_on && !g_partner_gone;
+            if (last_cp != -2 && cp >= 0 && playing) checkpoints_coop_present(cp);
+            else if (cp >= 0) logf("coop: hot join parts: the host's checkpoint is %d (%s)", cp, last_cp == -2 ? "first seen" : "we were not playing");
+            last_cp = cp;
+        }
+    }
+}
+// one tick of the catch-up (coop_part_step, both world states); W = the world, cur = its part, switching = cur != g_cp_part
+static void coop_jcu_step(uint32_t W, int32_t cur, bool switching, uint64_t now)
+{
+    uint32_t ctrl = g_coop_last_ctrl, po = 0;
+    if (ctrl >= 0x80000000 && ctrl < 0x84000000) coop_safe_copy(&po, ctrl + 0x8C, 4);
+    if (po >= 0x80000000 && po < 0x84000000) {   // the body stays where it loaded (the parts behind it unload)
+        volatile float *f = (volatile float *)(uintptr_t)(po + 0xA0), *sn = (volatile float *)(uintptr_t)(po + 0x190);
+        if (!g_jcu_hold_ok && std::isfinite(f[0]) && std::isfinite(f[1]) && std::isfinite(f[2])) { g_jcu_hold[0] = f[0]; g_jcu_hold[1] = f[1]; g_jcu_hold[2] = f[2]; g_jcu_hold_ok = true; }
+        if (g_jcu_hold_ok && (!std::isfinite(f[1]) || f[1] < g_jcu_hold[1] - 3.0f)) {
+            for (int k = 0; k < 3; k++) { float d = g_jcu_hold[k] - f[k]; f[k] += d; sn[k] += d; }
+            static uint32_t nh; if (nh++ < 5) logf("coop: hot join parts: our body fell below where it loaded (a part unloaded under it) - held there");
+        }
+    }
+    if (now - g_jcu_t0 > 150000) { coop_jcu_end("150 s without reaching the host's part (the usual part rules take over)"); return; }
+    if (!g_hb_ms || now - g_hb_ms > 3000) {
+        if (now - g_jcu_log_ms > 3000) { g_jcu_log_ms = now; logf("coop: hot join parts: waiting for the host's beacon (CLPN) - our part %d", cur); }
+        return;
+    }
+    bool loading = false;
+    for (int k = 0; k < 2; k++) if (coop_slot_loading(W, k)) loading = true;
+    uint32_t state = *(volatile uint32_t *)(uintptr_t)(W + 0x5AE0), flag = *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8);
+    if (!switching && g_cp_part >= g_hb_secpart) {   // caught up: our section runs in the host's section part
+        g_jcu_on = 0;
+        logf("coop: hot join parts: CAUGHT UP in %.1f s - our section runs in part %d as the host's; our section number %u -> the host's %u",
+             (now - g_jcu_t0) / 1000.0, g_cp_part, g_cp_sec, g_hb_sec);
+        g_cp_sec = g_hb_sec;
+        if (g_cp_peer_sec < g_hb_sec) g_cp_peer_sec = g_hb_sec;
+        if (g_cp_peer_part < g_hb_part) g_cp_peer_part = g_hb_part;
+        coop_cp_send("hot join: the host's section number taken");
+        if (g_coop_host_pawn_ok) {
+            float pf[3] = {g_coop_host_pawnmat[12], g_coop_host_pawnmat[13], g_coop_host_pawnmat[14]};
+            coop_respawn_at(pf, g_coop_host_yaw, false);
+            g_cp_moved_ms = now;
+            logf("coop: hot join parts: our body moved next to the host (%.1f %.1f %.1f)", pf[0], pf[1], pf[2]);
+        }
+        if (g_jcu_go && g_hot_spect) {
+            g_hot_spect = 0;
+            strncpy(g_coop_info_msg, "YOU JOINED THE GAME", sizeof g_coop_info_msg - 1);
+            g_coop_info_msg_until = now + 5000;
+            logf("coop: HOT JOIN: the host's held go - spectating ends, we join next to the host");
+        }
+        g_jcu_go = 0;
+        return;
+    }
+    if (state != 0x1C || flag != 0 || loading || now - g_jcu_req_ms < 3000) {
+        if (now - g_jcu_log_ms > 3000) {
+            g_jcu_log_ms = now;
+            logf("coop: hot join parts: our part %d (section part %d%s), the host's section part %d - waiting (state %x, request %u%s)", cur, g_cp_part,
+                 switching ? ", switching" : "", g_hb_secpart, state, flag, loading ? ", a slot loading" : "");
+        }
+        return;
+    }
+    if (!switching) {   // behind: the section rule's request (the next part streamed in a slot)
+        int ready = -1;
+        for (int k = 0; k < 2; k++) {
+            uint32_t sl = W + 0x49D0 + k * 0x880;
+            if (*(volatile int32_t *)(uintptr_t)(sl + 8) == cur + 1 && *(volatile uint32_t *)(uintptr_t)sl == 0x1C) ready = k;
+        }
+        if (ready < 0) {
+            if (now - g_jcu_log_ms > 3000) { g_jcu_log_ms = now; logf("coop: hot join parts: our part %d, the host's section part %d - part %d not streamed in yet", cur, g_hb_secpart, cur + 1); }
+            return;
+        }
+        uint32_t req = *(volatile uint8_t *)(uintptr_t)(W + 0x49D0 + ready * 0x880 + 0x38) == 0 ? 2u : 1u;
+        if (req == 2) g_cp_forced_enter_ms = now;
+        *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = req;
+        g_jcu_req_ms = now;
+        logf("coop: hot join parts: our part %d, the host's section part %d -> part %d loaded (slot %d) - switching to it (+0x5AE8 = %u)", cur, g_hb_secpart, cur + 1, ready, req);
+        return;
+    }
+    int nx = -1;   // switching: the ENTER of the switching state (the slot holding part current + 1, ready)
+    for (int k = 0; k < 2; k++) {
+        uint32_t sl = W + 0x49D0 + k * 0x880;
+        if (*(volatile int32_t *)(uintptr_t)(sl + 8) == cur + 1 && *(volatile uint32_t *)(uintptr_t)sl == 0x1C && *(volatile uint8_t *)(uintptr_t)(sl + 0x38) == 0) nx = k;
+    }
+    if (nx < 0) {
+        if (now - g_jcu_log_ms > 3000) { g_jcu_log_ms = now; logf("coop: hot join parts: switching to part %d - part %d not ready in a slot yet", cur, cur + 1); }
+        return;
+    }
+    g_cp_forced_enter_ms = now;
+    *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = 2;
+    g_jcu_req_ms = now;
+    logf("coop: hot join parts: part %d here, part %d loaded (slot %d) - entering it (+0x5AE8 = 2)", cur, cur + 1, nx);
+}
 void coop_part_step()
 {
     {   // once per level load: how many level parts this level streams (1 = none: the part rules never act)
@@ -2520,6 +2679,7 @@ void coop_part_step()
     }
     if (!g_cfg.coop_role) return;
     uint64_t now = GetTickCount64();
+    coop_hb_send();   // HOT JOIN PART CATCH-UP: the host's beacon (CLPN)
     {   // Two-PC play 20261115 #6 (mission 3, joiner AV 0x1C6196 in the area-trigger test): the game's own trigger switched
         // the joiner's part (world part 1 -> 2) and our section start (coop_level_prepare) had not run yet: the spawn sync
         // read the old part's spawner table (garbage "spawned 3eba1c69") and the far-teleport fired into the area being
@@ -2599,6 +2759,7 @@ void coop_part_step()
                         g_trig_T = 0; g_trig_n = 0; g_sp_T = 0; g_sp_n = 0; g_part_ms = now; g_trig_gap_arm = true;
                     }
                 }
+                if (g_jcu_on) { coop_jcu_step(W0, cur0, true, now); return; }   // HOT JOIN PART CATCH-UP: no teleport, the host's parts
                 // parttp5 (mission 1): a part switch is two steps. ADVANCE: the world's part goes up (request 1, or the
                 // partner's synced trigger) and the old slot starts streaming the part after it; ENTER: an area trigger
                 // inside the new part (FUN_001C7620: the slot holding part current + 1 loaded with +0x38 == 0) sets
@@ -2701,7 +2862,7 @@ void coop_part_step()
                             moved0 = true;
                         }
                         static uint64_t t_enter;
-                        if ((is_near0 || moved0 || leader_wait0) && now - t_enter > 5000) {
+                        if ((is_near0 || moved0 || leader_wait0 || (g_coop_downed && partner_ahead0)) && now - t_enter > 5000) {   // downed: the world follows (see "DOWNED, THE WORLD STILL FOLLOWS")
                             t_enter = now;
                             extern volatile uint64_t g_cp_forced_enter_ms; g_cp_forced_enter_ms = now;
                             *(volatile uint32_t *)(uintptr_t)(W0 + 0x5AE8) = 2;
@@ -2712,6 +2873,11 @@ void coop_part_step()
                 return;
             }
         }
+    }
+    if (g_jcu_on) {   // HOT JOIN PART CATCH-UP (not switching)
+        uint32_t Wj = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+        if (Wj >= 0x80000000 && Wj < 0x84000000) coop_jcu_step(Wj, *(volatile int32_t *)(uintptr_t)(Wj + 0x5AF0), false, now);
+        return;
     }
     // THE PART-SWITCH TELEPORT, outside the switching state too (two-PC play 20261115 #16: the joiner went
     // ahead and activated the part switch; the lagging copy was NOT in a switching state yet - its own world
@@ -2747,14 +2913,23 @@ void coop_part_step()
                     } else dvoid_ms = 0;
                     bool ld = false;
                     for (int k = 0; k < 2; k++) if (coop_slot_loading(W, k)) ld = true;
-                    if (peer_ahead && !deep_void && !ld && g_cp_peer_part == cur2 + 1 && coop_same_part(po, g_cp_peer_part, "not switched yet")) {
+                    // DOWNED, THE WORLD STILL FOLLOWS (owner 20261216: "being downed and following the other player, its seems
+                    // some triggers stop working"): a downed player is never moved (spectating), but its world part / section
+                    // stayed behind with its body - the partner's trigger requests carry the partner's section tag and are
+                    // DROPPED while ours differs (coop.cpp "CLTQ"), the spawn ledger and the host's test at the joiner's feet
+                    // index the old part's tables: from the partner's next section on, every trigger, spawn and scripted event
+                    // over there was lost until the revive. A downed player's world now advances / enters with the partner's
+                    // wherever its body lies (the part behind stays loaded one switch longer; a body left in a dropped part is
+                    // the void rule above).
+                    if (peer_ahead && !deep_void && !ld && g_cp_peer_part == cur2 + 1 && (g_coop_downed || coop_same_part(po, g_cp_peer_part, "not switched yet"))) {
                         // we already stand in the partner's part: our world switches as the game's advance trigger would
                         // (FUN_001B73B0: request 1 when current == target - 1) - the old part unloads behind us
                         static uint64_t t_adv;
                         if (*(volatile uint32_t *)(uintptr_t)(W + 0x5AE0) == 0x1C && *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) == 0 && now - t_adv > 3000) {
                             t_adv = now;
                             *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = 1;
-                            logf("coop: level part: the partner is at part %d and we stand in it - our world advances here (+0x5AE8 = 1), no teleport", g_cp_peer_part);
+                            logf("coop: level part: the partner is at part %d and we %s - our world advances here (+0x5AE8 = 1), no teleport", g_cp_peer_part,
+                                 g_coop_downed ? "are DOWNED (the world follows the partner, the body stays)" : "stand in it");
                         }
                         peer_ahead = false;
                     }
@@ -2831,11 +3006,11 @@ void coop_part_step()
         t_req = now; req_for = g_cp_sec;
         return;
     }
-    if (state == 0x1C && flag == 0 && ready >= 0 && (is_near || moved_recently)) {
+    if (state == 0x1C && flag == 0 && ready >= 0 && (is_near || moved_recently || g_coop_downed)) {   // downed: the world follows (see "DOWNED, THE WORLD STILL FOLLOWS")
         *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = req;
         t_req = now; req_for = g_cp_sec;
-        logf("coop: level part: the partner is at section %u, we at %u -> part %d loaded (slot %d) - switching to it here (+0x5AE8 = %u)",
-             g_cp_peer_sec, g_cp_sec, cur + 1, ready, req);
+        logf("coop: level part: the partner is at section %u, we at %u -> part %d loaded (slot %d) - switching to it here (+0x5AE8 = %u)%s",
+             g_cp_peer_sec, g_cp_sec, cur + 1, ready, req, g_coop_downed && !is_near && !moved_recently ? " - we are DOWNED and far: the world follows, the body stays" : "");
         return;
     }
     if (now - t_log > 2000) {
@@ -2997,7 +3172,8 @@ void coop_checkpoint_section()
             logf("coop: level part: section %u here - world part %d, request %u (%s)", g_cp_sec + 0, *(volatile int32_t *)(uintptr_t)(W + 0x5AF0), *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8),
                  g_cp_forced_enter_ms && GetTickCount64() - g_cp_forced_enter_ms < 3000 ? "OUR forced enter request" : "the game's own enter trigger");
     }
-    coop_cp_send(g_cp_peer_sec >= g_cp_sec ? "the partner is there already" : "first");   // the partner learns our section
+    if (coop_jcu_active()) logf("coop: level part: section %u here - not told to the host (HOT JOIN PART CATCH-UP: we take its number once on its part)", g_cp_sec);
+    else coop_cp_send(g_cp_peer_sec >= g_cp_sec ? "the partner is there already" : "first");   // the partner learns our section
 }
 
 uint32_t g_prep_load_seq = 0xFFFFFFFF;   // the level load the last prepare belonged to (a section: unchanged)

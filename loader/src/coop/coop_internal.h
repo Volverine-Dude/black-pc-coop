@@ -880,7 +880,14 @@ void coop_pickup_step(void);
 void coop_ob_step(void);
 void coop_ob_recv(const uint8_t *raw, int len);
 void coop_melee_step(void);
-void coop_rt_apply(uint32_t which, uint32_t seq);
+void coop_rt_apply(uint32_t which, uint32_t seq, const uint8_t *snap = nullptr, int snap_len = 0);
+// coop_level.cpp: HOT JOIN PART CATCH-UP (the joiner's world follows the host's level parts after a hot join)
+bool coop_jcu_active();
+void coop_jcu_begin(const char *why);
+void coop_jcu_end(const char *why);
+bool coop_jcu_hold_go(void);
+void coop_hb_send(void);
+void coop_hb_recv(const uint8_t *raw, int len);
 void coop_state_scan(void);
 void coop_mission_fail_step(uint32_t obj);
 void coop_mf_apply(void);

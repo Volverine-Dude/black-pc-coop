@@ -596,7 +596,12 @@ extern "C" void coop_on_player_update(uint32_t ctrl)
             if (buf.magic == 0x55504C43) { coop_pickup_recv(buf.raw, r); continue; }
             if (buf.magic == 0x52444C43) { coop_drop_recv(buf.raw, r); continue; }   // "CLDR" a mirrored drop   // "CLPU" the peer collected an item
             if (buf.magic == 0x424F4C43 && r >= 8) { coop_ob_recv(buf.raw, r); continue; }   // "CLOB" the host's objective node actions
-            if (buf.magic == 0x54524C43 && r >= 12) { coop_rt_apply(*(const uint32_t *)(buf.raw + 4), *(const uint32_t *)(buf.raw + 8)); continue; }   // "CLRT" the host restarted
+            if (buf.magic == 0x54524C43 && r >= 12) {   // "CLRT" the host restarted (+ its checkpoint for a CONTINUE)
+                uint32_t sn = r >= 16 ? *(const uint32_t *)(buf.raw + 12) : 0;
+                coop_rt_apply(*(const uint32_t *)(buf.raw + 4), *(const uint32_t *)(buf.raw + 8), sn && 16 + (int)sn <= r ? buf.raw + 16 : nullptr, sn && 16 + (int)sn <= r ? (int)sn : 0);
+                continue;
+            }
+            if (buf.magic == 0x4E504C43 && r >= 16) { coop_hb_recv(buf.raw, r); continue; }   // "CLPN" the host's level part beacon (hot join part catch-up)
             if (buf.magic == 0x464D4C43 && r >= 4) { coop_mf_apply(); continue; }   // "CLMF" mission failed (both downed)
             if (buf.magic == 0x524C4C43 && r >= 8) { coop_load_recv(*(const uint32_t *)(buf.raw + 4)); continue; }
             if (buf.magic == 0x54514C43) { coop_quit_recv(); continue; }   // "CLQT" the partner left the session
@@ -2030,6 +2035,7 @@ void coop_activate(int role, uint32_t peer_ip)
     g_partner_gone = 0;
     if (g_hot_spect) logf("coop: activate: a new mission - hot join spectating ends");
     g_hot_spect = 0;
+    coop_jcu_end("a new mission");
     g_quit_in = 0;
     if (g_cfg.coop_role && g_coop_sock != INVALID_SOCKET) { logf("coop: activate: already active (role %d)", g_cfg.coop_role); return; }
     g_session_over = false; g_quit_in = 0; g_coop_end_msg[0] = 0;
@@ -2082,6 +2088,7 @@ void coop_hot_accept(uint32_t ip)
     g_coop_peer_skip = 0; g_coop_peer_intro = 0; g_quit_in = 0;
     g_coop_host_ms = 0; g_peer_alive_ms = 0;
     g_cp_peer_part = -1;   // the old partner's world part (the hot catch-up waits for the new one's)
+    g_cp_peer_sec = 0;     // and its section number (the new joiner takes ours once it reaches our part: HOT JOIN PART CATCH-UP)
     extern uint64_t g_hot_wait_ms;
     g_hot_wait_ms = GetTickCount64();
     logf("coop: HOT JOIN: %s is our new partner (packets to %s:%u) - it loads the mission; we play on alone until it is in",
