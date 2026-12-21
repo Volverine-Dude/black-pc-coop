@@ -1279,8 +1279,53 @@ void coop_pickup_recv(const uint8_t *raw, int len)
     seen[sw++ & 31] = m.seq;
     if (g_pu_in_n < 16) { g_pu_in_age[g_pu_in_n] = 0; g_pu_in[g_pu_in_n++] = m; }
 }
+// ORPHANED ITEMS (local two-copy runs both1old / both1new / both1fix, mission 1 on the recorded two-player routes: the host
+// crashed at 256.9 s (AV 0x1B8094, the -246 package too), then both copies at 305 s (AV 0x1B8035) - each time in the same
+// millisecond a pickup item was collected). A pickup item's tick FUN_001e4580, once the item is collected (+0x154), fires its
+// script events: FUN_001b7ff0(*record, count, player) with record = item +0x158, which lives in its LEVEL PART's memory. A part
+// loads into one of two part slots and the next part of that slot reuses the memory (coop_ctx_part), but the game leaves the
+// old part's items in the global item pool (*0x2D0D64, 64 x 0x160): alone, a player can never reach them again. In co-op the
+// player who went first (host, 252 s) turned the world to part 2 and part 3 streamed into slot 0 over part 1; the joiner, still
+// on part 1's ground, picked up part-1 items: the host's replay of it (256.9 s) and the joiner's own pickup on its world, also
+// advanced by the partner rules (305 s), both fired a record that was part 3's data now (names 0x2D / -1). Now each copy keeps,
+// per pool item, the part its record belonged to once that part was loaded; when that memory holds another part, the item is
+// ORPHANED: its record is cleared (its part's scripts are gone) and it is collected the game's way without a sound or a message
+// to the partner (FUN_001bed90 through the pickup trampoline) - it disappears as it would have with its part.
+static uint32_t g_io_rec[64]; static int32_t g_io_part[64]; static uint32_t g_io_n;
+void coop_item_orphans(void)
+{
+    if (!g_cfg.coop_role) return;
+    uint32_t pool = *(volatile uint32_t *)(uintptr_t)0x002D0D64, W = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+    if (pool < 0x80000000 || pool >= 0x84000000 || W < 0x80000000 || W >= 0x84000000) return;
+    for (int i = 0; i < 64; i++) {
+        uint32_t it = pool + (uint32_t)i * 0x160, vt = 0, rec = 0; uint8_t used = 0, done = 1;
+        if (!coop_safe_copy(&used, pool + 0x5804 + i, 1) || !used || !coop_safe_copy(&vt, it, 4) || vt < 0x10000 || vt >= 0x00400000 ||
+            !coop_safe_copy(&done, it + 0x154, 1) || done || !coop_safe_copy(&rec, it + 0x158, 4) || rec < 0x80000000 || rec >= 0x84000000) {
+            g_io_rec[i] = 0; continue;   // free, collected, or no script record (a dynamic drop)
+        }
+        int p = coop_ctx_part(rec);
+        if (g_io_rec[i] != rec) {   // a new item in this pool slot: learn its part once that part is loaded
+            g_io_rec[i] = 0;
+            if (p < 0) continue;   // the level's own memory, not a part's
+            bool loading = false;
+            for (int k = 0; k < 2; k++) if (*(volatile int32_t *)(uintptr_t)(W + 0x49D0 + k * 0x880 + 8) == p && coop_slot_loading(W, k)) loading = true;
+            if (loading) continue;
+            g_io_rec[i] = rec; g_io_part[i] = p;
+            continue;
+        }
+        if (p < 0 || p == g_io_part[i]) continue;
+        float pos[3] = {0, 0, 0}; uint32_t ty = 0; coop_safe_copy(pos, it + 0xA0, 12); coop_safe_copy(&ty, it + 0x140, 4);
+        *(volatile uint32_t *)(uintptr_t)(it + 0x158) = 0;   // FUN_001e4580 fires nothing for a cleared record
+        if (g_pu_on && g_pu_fn) { g_pu_ecx = pool; g_pu_esi = it; g_pu_replay = 1; coop_call_pickup(); g_pu_replay = 0; }
+        g_io_rec[i] = 0;
+        if (g_io_n++ < 60)
+            logf("coop: pickup items: item %08x (slot %d type %u at %.1f %.1f %.1f) belonged to part %d, whose memory now holds part %d - orphaned: its script record cleared, %s",
+                 it, i, ty, pos[0], pos[1], pos[2], g_io_part[i], p, g_pu_on && g_pu_fn ? "removed (collected without a sound or a message)" : "left in place (pickup sync off)");
+    }
+}
 void coop_pickup_step(void)
 {
+    coop_item_orphans();   // first: a peer's pickup must never match an orphaned item
     if (!g_pu_on || !g_cfg.coop_role) return;
     if (g_pu_out_n && g_pu_out_sends > 0) {
         for (int i = 0; i < g_pu_out_n; i++) sendto(g_coop_sock, (const char *)&g_pu_out[i], (int)sizeof(PickMsg), 0, (const sockaddr *)&g_coop_target, sizeof g_coop_target);
