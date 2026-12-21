@@ -24,8 +24,9 @@ int blood_bake_take(uint32_t body, uint32_t mesh, BloodPoint *pts, float *U, int
 void *blood_sheet_resource();
 // any body decal (or the BODYTEST switch): LIGHTING off still captures the camera for them
 bool blood_body_any();
-// RAGDOLL SMEARS (blood.cpp): whether `body` (a bleeding soldier, alive or dying) wants its bones this frame; a skinned
-// draw of his hands them in (its bone palette, c60 on: 3 rows a bone, model space); blood_frame_end at the frame swap
+// RAGDOLL / DEATH SMEARS (blood.cpp): whether `body` (a dying soldier, his smears not over) wants its bones this frame; a
+// skinned draw of his hands them in (its bone palette, c60 on: 3 rows a bone, model space); blood_frame_end at the frame
+// swap reads the game's pawn list for new deaths and tests the bones against the world
 bool blood_wants_bones(uint32_t body);
 void blood_body_bones(uint32_t frame, uint32_t body, const float (*pal)[4], int nbones);
 void blood_frame_end();

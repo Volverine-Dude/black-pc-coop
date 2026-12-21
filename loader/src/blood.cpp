@@ -46,8 +46,8 @@
 
 static float kReach = 3.5f;                 // how far behind the body a wall still gets blood (m; owner 20261212 "extend the wall condition from 2m to 3.5m"; BLACK_BLOOD_REACH, tests)
 static constexpr float kFloorReach = 2.5f;  // the floor ray: down ~50 degrees from the hit point (chest height reaches ~1.6 m of floor behind)
-static constexpr float kHalfMin = 0.35f;    // splatter half width, metres (owner 20261212: "30 % bigger" three times: 0.16-0.30
-static constexpr float kHalfMax = 0.66f;    // -> 0.21-0.39 (-202) -> 0.27-0.51 (-206) -> 0.35-0.66 (-207))
+static constexpr float kHalfMin = 0.56f;    // splatter half width, metres (owner 20261212: "30 % bigger" three times: 0.16-0.30
+static constexpr float kHalfMax = 1.056f;   // -> 0.21-0.39 (-202) -> 0.27-0.51 (-206) -> 0.35-0.66 (-207); owner after -243: "60 % bigger" -> 0.56-1.056)
 static constexpr float kGameSizeUnit = 0.05f; // FUN_00169BC0 multiplies its size by DAT_0028B51C = 0.05
 static constexpr uint32_t kRow = 7; // (blood_thunk_spawn pushes 7)
 static constexpr uint32_t kRowOffset = 28672; // row 7 = the last 4096 bytes of the 32768-byte level
@@ -959,12 +959,14 @@ static void body_blood_add(uint32_t body, const float P[3], const float dir[3])
 }
 
 void *blood_sheet_resource() { return g_tex_ok ? g_holes_res : nullptr; }
+static void bleed_cands(const float eye[3]);   // DEATH SMEARS: dying soldiers without hits or masks are matched too
+static bool bleed_active();
 bool blood_body_any()
 {
     static const bool test = getenv("BLACK_BLOOD_BODYTEST") != nullptr;
     bool masks = false;
     for (int k = 0; k < kMasks && !masks; k++) masks = g_masks[k].on;
-    return (g_bb_n > 0 || masks || test) && g_cfg.blood && g_tex_ok;
+    return (g_bb_n > 0 || masks || test || bleed_active()) && g_cfg.blood && g_tex_ok;
 }
 
 // BLACK_BLOOD_BODYTEST=1 (tests): every 1.5 s a chest hit on the nearest live soldier in front of the camera (the soldier
@@ -1112,6 +1114,7 @@ static void body_frame(uint32_t frame)
         float M[12];
         if (m.on && eye_ok && body_matrix(m.body, M)) cand_add(m.body, M, eye);
     }
+    if (eye_ok) bleed_cands(eye);
     static int reports;
     static uint32_t last;
     if (frame - last >= 300) {
@@ -1319,15 +1322,31 @@ int blood_bake_take(uint32_t body, uint32_t mesh, BloodPoint *pts, float *U, int
 // a spread of his bones - their positions from his own draws' bone palettes (blood_body_bones, d3d/draw.cpp: c60 + 3k
 // rows' translations, model space, through his +0x70 matrix) - is tested against the world: a wall or floor within 20 cm
 // of a bone gets a splatter, at most one per 120 ms per soldier and 30 cm from his last smears.
+// DEATH SMEARS (owner after -248: "can we add blood smear for death animations too and for grenade death too"): every death
+// smears, not only a shot soldier's - the soldiers of the game's pawn list ([[0x2D1980] + 0x79BC], capacity +0x79B4) are
+// watched every frame and one who leaves it dying (death_scan) gets his smears (a grenade, a blast, a melee kill: no bullet
+// ever reached bleed). The window is kSmearMs (was 1.5 s): a death animation (the stealth kill's) staggers 2.2 - 3.3 s before
+// it falls (NOTES "OUT POSE": the controller turns to the ragdoll at ~3.4 s). Life 2 (the AI gone, 1.4 - 4 s in) does not end
+// it: the body is still drawn.
+// At most kSmearMax smears a death; a soldier's bones only from his draws of the last 2 frames (a body no longer drawn kept
+// its last ones); each dying soldier tested at most every 50 ms and kLsBudget line tests a frame in all (a blast's flying
+// bodies test all their bones and find nothing for a while). A dying soldier without hits or masks is matched to his draws
+// through bleed_cands (body_frame's candidates).
+static constexpr uint32_t kSmearMs = 5000;
+static constexpr int kSmearMax = 12, kLsBudget = 60;
 struct Bleeder {
-    uint32_t body, died_ms, last_ms, nb_frame;
+    uint32_t body, died_ms, last_ms, nb_frame, test_ms;
     uint8_t dead;
-    int nsm, nb;
+    bool shot, done;         // shot: bled from a bullet first (bleed); done: its smears ended (logged)
+    int nsm, nb, ntot, nbf;   // nbf: frames his bones came in (the log)
     float sm[8][3];          // his smears so far (world)
     float bones[16][3];      // this frame's bone positions (model space)
 };
-static Bleeder g_bleeders[16];
+static Bleeder g_bleeders[32];
 static int g_nbleed;
+static uint32_t g_dead_seen[64];   // deaths already given their smears (a ring; a body seen alive again leaves it)
+static int g_dead_seen_w;
+static int g_deaths[2];            // the log: deaths that smear (shot first, not shot)
 // EMPTY SLOTS READ EVERY FRAME (owner's -221 log 20261213: 20 first-chance AVs from 88.0 s, one a frame, reads of address 0
 // from blood_frame_end): a slot whose body went away was set to body 0 and stayed in the list, and blood_frame_end read
 // [0] for it every frame (caught, an exception dispatch a frame from then on); the 16th add also counted slot 15 and then
@@ -1339,25 +1358,41 @@ static Bleeder *bleeder(uint32_t body, bool add)
     if (!add) return nullptr;
     int k = -1;
     for (int i = 0; i < g_nbleed && k < 0; i++) if (!g_bleeders[i].body) k = i;   // a slot let go (its body gone)
-    if (k < 0 && g_nbleed < 16) k = g_nbleed++;
-    if (k < 0) {   // full: the oldest finished one
-        k = 0;
-        for (int i = 0; i < 16; i++) if (g_bleeders[i].died_ms && GetTickCount() - g_bleeders[i].died_ms > 1500) { k = i; break; }
+    if (k < 0 && g_nbleed < 32) k = g_nbleed++;
+    if (k < 0) {   // full: a finished one, else the one that died first (a live shot soldier's slot is kept)
+        for (int i = 0; i < 32 && k < 0; i++) if (g_bleeders[i].done) k = i;
+        for (int i = 0; i < 32; i++)
+            if (g_bleeders[i].died_ms && (k < 0 || (!g_bleeders[k].done && g_bleeders[i].died_ms < g_bleeders[k].died_ms))) k = i;
+        if (k < 0) k = 0;
     }
     g_bleeders[k] = Bleeder{};
     g_bleeders[k].body = body;
     return &g_bleeders[k];
 }
+static bool bleeder_wants(const Bleeder &b) { return b.body && !b.done && (!b.died_ms || GetTickCount() - b.died_ms < kSmearMs); }
 bool blood_wants_bones(uint32_t body)
 {
     const Bleeder *b = body ? bleeder(body, false) : nullptr;
-    return b && (!b->died_ms || GetTickCount() - b->died_ms < 1500);
+    return b && b->died_ms && bleeder_wants(*b);   // (a live shot soldier's bones are not needed until he dies)
+}
+static bool bleed_active()
+{
+    for (int i = 0; i < g_nbleed; i++) if (g_bleeders[i].died_ms && bleeder_wants(g_bleeders[i])) return true;
+    return false;
+}
+static void bleed_cands(const float eye[3])
+{
+    for (int i = 0; i < g_nbleed; i++) {
+        const Bleeder &b = g_bleeders[i];
+        float M[12];
+        if (b.died_ms && bleeder_wants(b) && body_matrix(b.body, M)) cand_add(b.body, M, eye);
+    }
 }
 void blood_body_bones(uint32_t frame, uint32_t body, const float (*pal)[4], int nbones)
 {
     Bleeder *b = bleeder(body, false);
     if (!b) return;
-    if (b->nb_frame != frame) b->nb_frame = frame, b->nb = 0;
+    if (b->nb_frame != frame) b->nb_frame = frame, b->nb = 0, b->nbf++;
     for (int k = 0; k < nbones && b->nb < 16; k += 2) {   // every other bone of the draw's palette
         const float t[3] = {pal[3 * k][3], pal[3 * k + 1][3], pal[3 * k + 2][3]};
         if (!(fabsf(t[0]) < 3.0f && fabsf(t[1]) < 3.0f && fabsf(t[2]) < 3.0f)) continue;   // a bone within 3 m of the origin
@@ -1365,25 +1400,109 @@ void blood_body_bones(uint32_t frame, uint32_t body, const float (*pal)[4], int 
         memcpy(b->bones[b->nb++], t, 12);
     }
 }
+static bool dead_seen(uint32_t body)
+{
+    for (uint32_t d : g_dead_seen) if (d == body) return true;
+    return false;
+}
+static void dead_seen_add(uint32_t body)
+{
+    if (dead_seen(body)) return;
+    g_dead_seen[g_dead_seen_w] = body;
+    g_dead_seen_w = (g_dead_seen_w + 1) % 64;
+}
+// a death: his smears start now (DEATH SMEARS)
+static void death_found(uint32_t b, uint32_t now)
+{
+    if (dead_seen(b)) return;
+    dead_seen_add(b);
+    Bleeder *x = bleeder(b, false);
+    const bool shot = x != nullptr;
+    if (!x) x = bleeder(b, true);
+    if (!x->died_ms) x->died_ms = now ? now : 1;
+    x->shot = shot;
+    g_deaths[shot ? 0 : 1]++;
+    if (g_log && g_lines++ < 400) logf("blood: soldier %08x died (%s): death smears for %.1f s", b, shot ? "shot first" : "no bullet hit - a blast, a melee kill", kSmearMs / 1000.0f);
+}
+// every frame: the soldiers who died since the last (DEATH SMEARS). A dying soldier LEAVES the game's pawn list the moment
+// he dies (gr4: life 1, health 0, in no slot; a new soldier takes the slot seconds later) - so every soldier seen alive in
+// the list is watched, and one gone from it whose own life is no longer 0 has died. Gone with life 0 (parked, removed):
+// watched 2 s more, then let go. A body no longer a soldier's (its memory reused): let go.
+struct Watched { uint32_t body, gone_ms; };
+static Watched g_watch[48];
+static void death_scan(uint32_t now)
+{
+    uint32_t mgr = 0, arr = 0, cap = 0;
+    if (!rd(xbe_va(0x002D1980), &mgr) || !in_ram(mgr) || !rd(mgr + 0x79B4, &cap) || !rd(mgr + 0x79BC, &arr) || !in_ram(arr)) return;
+    if (cap > 32) cap = 32;
+    uint32_t in_list[32];
+    int nin = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        uint32_t b = 0, vt = 0, life = 0;
+        if (!rd(arr + 4 * i, &b) || !in_ram(b) || !rd(b, &vt) || vt != 0x0028C1E8 || !rd(b + 0x384, &life)) continue;
+        in_list[nin++] = b;
+        if (life) { death_found(b, now); continue; }   // (dying while still listed - not seen so far, kept for safety)
+        for (uint32_t &d : g_dead_seen) if (d == b) d = 0;   // alive: a body that died before is back (its memory reused)
+        if (Bleeder *x = bleeder(b, false)) if (x->died_ms) *x = Bleeder{}, x->body = b;   // (gr6: the old death's finished record
+                                                                                          // was taken as his - no smears at his own)
+        int w = -1, free_w = -1, old_w = 0;
+        for (int k = 0; k < 48 && w < 0; k++) {
+            if (g_watch[k].body == b) w = k;
+            else if (!g_watch[k].body && free_w < 0) free_w = k;
+            else if (g_watch[k].gone_ms && (!g_watch[old_w].gone_ms || g_watch[k].gone_ms < g_watch[old_w].gone_ms)) old_w = k;
+        }
+        if (w < 0) w = free_w >= 0 ? free_w : old_w;   // (full: the one gone longest)
+        g_watch[w].body = b, g_watch[w].gone_ms = 0;
+    }
+    for (Watched &w : g_watch) {
+        if (!w.body) continue;
+        bool listed = false;
+        for (int i = 0; i < nin && !listed; i++) listed = in_list[i] == w.body;
+        if (listed) continue;
+        uint32_t vt = 0, life = 0;
+        if (!rd(w.body, &vt) || vt != 0x0028C1E8 || !rd(w.body + 0x384, &life)) { w.body = 0; continue; }
+        if (life) { death_found(w.body, now); w.body = 0; continue; }
+        if (!w.gone_ms) w.gone_ms = now ? now : 1;
+        else if (now - w.gone_ms > 2000) w.body = 0;
+    }
+}
 void blood_frame_end()
 {
-    if (!g_cfg.blood || !g_tex_ok || !g_nbleed) return;
+    if (!g_cfg.blood || !g_tex_ok) return;
     uint32_t world = 0;
     if (!rd(xbe_va(0x002D45D4), &world) || !in_ram(world)) return;
     const uint32_t now = GetTickCount();
-    for (int i = 0; i < g_nbleed; i++) {
+    death_scan(now);
+    int budget = kLsBudget;
+    static int first;   // the line test budget: a different dying soldier first each frame
+    first = g_nbleed ? (first + 1) % g_nbleed : 0;
+    for (int i0 = 0; i0 < g_nbleed; i0++) {
+        const int i = (first + i0) % g_nbleed;
         Bleeder &b = g_bleeders[i];
         uint32_t vt = 0, life = 0;
         if (!b.body) continue;   // an empty slot (see bleeder)
         if (!rd(b.body, &vt) || vt != 0x0028C1E8 || !rd(b.body + 0x384, &life)) { b.body = 0; continue; }
         if (!b.died_ms) {
-            if (life) b.died_ms = now ? now : 1;   // the death: 1.5 s of smears from here
+            if (life && dead_seen(b.body)) b.died_ms = now ? now : 1, b.done = true;   // a body shot after its smears (its slot reused)
+            else if (life) b.died_ms = now ? now : 1, b.shot = true, g_deaths[0]++, dead_seen_add(b.body);   // the death: kSmearMs of smears from here
             continue;
         }
-        if (now - b.died_ms > 1500 || now - b.last_ms < 120 || !b.nb) continue;
+        if (b.done) continue;
+        // (life 2 is NOT the end: gr2 - the AI is gone and its pawn list slot reused 1.4 - 3.9 s in, the ragdoll still drawn)
+        if (now - b.died_ms > kSmearMs || b.ntot >= kSmearMax) {   // the end of his smears
+            b.done = true;
+            static int nl;
+            if (nl++ < 40)
+                logf("blood: death smears by %08x (%s) ended after %.1f s (%s): %d smear(s), drawn in %d frames; deaths so far %d shot first, %d not", b.body,
+                     b.shot ? "shot first" : "no bullet hit", (now - b.died_ms) / 1000.0f,
+                     b.ntot >= kSmearMax ? "the most a death gets" : "the time is up", b.ntot, b.nbf, g_deaths[0], g_deaths[1]);
+            continue;
+        }
+        if (now - b.last_ms < 120 || now - b.test_ms < 50 || !b.nb || b.nb_frame + 2 < g_bf_frame || budget <= 0) continue;
+        b.test_ms = now;
         float M[12];
         if (!body_matrix(b.body, M)) continue;
-        for (int j = 0; j < b.nb && now - b.last_ms >= 120; j++) {
+        for (int j = 0; j < b.nb && now - b.last_ms >= 120 && budget > 0; j++) {
             float P[3];
             for (int q = 0; q < 3; q++) P[q] = b.bones[j][0] * M[q] + b.bones[j][1] * M[3 + q] + b.bones[j][2] * M[6 + q] + M[9 + q];
             bool near_old = false;
@@ -1393,24 +1512,27 @@ void blood_frame_end()
             }
             if (near_old) continue;
             static const float kDirs[5][3] = {{0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
-            for (int d = 0; d < 5; d++) {
+            for (int d = 0; d < 5 && budget > 0; d++) {
                 const int r = line_test(P, kDirs[d], 0.25f, world, b.body);   // (from 5 cm on: a surface within 20 cm of the bone)
+                budget--;
                 if (r < 0) return;
                 if (!r) continue;
                 const float Nn[3] = {g_ls_out[4], g_ls_out[5], g_ls_out[6]}, S[3] = {g_ls_out[0], g_ls_out[1], g_ls_out[2]};
                 if (!(Nn[0] * kDirs[d][0] + Nn[1] * kDirs[d][1] + Nn[2] * kDirs[d][2] < -0.5f)) continue;   // facing the bone
                 const float half = random_half() * 0.8f;
                 float e[4];
+                budget -= 8;   // (the cut's reach tests: 4 to 24 line tests)
                 if (!measure_cut(S, Nn, half, world, b.body, e, kDirs[d])) continue;
                 for (int k = 0; k < 3; k++) g_rec[k] = S[k], g_rec[4 + k] = Nn[k];
                 g_rec[3] = 1.0f, g_rec[7] = 0.0f;
                 ((uint32_t *)g_rec)[9] = 0, ((uint32_t *)g_rec)[10] = 0;
                 const bool ok = spawn_at_rec(half);
                 b.last_ms = now;
+                b.ntot++;
                 if (b.nsm < 8) memcpy(b.sm[b.nsm++], P, 12);
                 else memcpy(b.sm[now % 8], P, 12);
                 if (g_log && g_lines++ < 400)
-                    logf("blood: ragdoll smear by %08x (%.2f s after death) on a %s at %.2f %.2f %.2f: %s", b.body, (now - b.died_ms) / 1000.0f,
+                    logf("blood: death smear by %08x (%.2f s after death) on a %s at %.2f %.2f %.2f: %s", b.body, (now - b.died_ms) / 1000.0f,
                          Nn[1] > 0.6f ? "floor" : "wall", S[0], S[1], S[2], ok ? "splatter" : "spawn failed");
                 break;
             }
