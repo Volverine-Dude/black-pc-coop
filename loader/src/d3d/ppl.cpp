@@ -3547,6 +3547,16 @@ void frame_world_lights()
         for (int t = 0; t < kBulbs && bulb_budget > 0; t++) {
             Bulb &B = g_bulb[bcur++ % kBulbs];
             if (!B.used || f - B.born < 60) continue;
+            // the check's result only serves the colour read from the screen (bulb_read_colour: drawn this frame or the
+            // last two, 1-50 m ahead, colour not read yet): no game line tests for the others (up to 40 a frame, rays of up
+            // to 400 m - 1.2-1.5 ms of the game's collision code a frame at HIGH / ULTRA in the m5 corridor)
+            if (B.col_read || B.tries >= 10 || f - B.seen > 2) continue;
+            {
+                auto mi = g_bulb_model.find(B.model);
+                if (mi != g_bulb_model.end() && mi->second.n >= 6) continue; // its model's colour is settled
+                float bv[3];
+                if (!world_to_view(B.pos, bv) || bv[2] < 1.0f || bv[2] > 50.0f) continue;
+            }
             float lp[3];
             bulb_light_pos(B, lp);
             vis_for(lp, f, bulb_budget);
