@@ -41,6 +41,15 @@ bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int 
 void ppl_prop_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
                       uint32_t stride_bytes, uint64_t key); // only ppl_capture's prop part (a geometry-cache draw: the level part is done)
 bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach);
+// ppl_water.cpp: the game's water (flat translucent sheets) gets its own pixel shader - ripples, Fresnel, glints, the lights'
+// reflections; ULTRA: the scene reflected, soft shores
+void ppl_water_pre(const VertexShader *vs, uint64_t key);                // before the draw's state: ULTRA frame + depth copies
+void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride_bytes, uint32_t n, uint64_t key); // after conversion
+IDirect3DPixelShader9 *ppl_water_shader(const VertexShader *vs, uint64_t key); // a known water draw: its pixel shader (else null)
+void ppl_water_upload(IDirect3DDevice9 *d);                             // its constants and textures (after the shader is bound)
+void ppl_water_release();
+void ppl_water_frame(float vw[3][4], float lights[16][4], int *nl, float inv[2]); // ppl.cpp: view -> world rows, 8 lights (view), 1 / P00, 1 / P11
+void ppl_view_up_and_sun(float up[4], float sun[4]);                    // ppl.cpp
 bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3]);
 void ppl_release_targets();
 bool ppl_shadow_has(const float wpos[3]); // the big cube holds this light

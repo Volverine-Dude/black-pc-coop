@@ -1027,6 +1027,7 @@ void ppl_lampmap_release(); // ppl.cpp
 void ppl_release_targets()
 {
     ppl_lampmap_release();
+    ppl_water_release();
     if (g_cube) g_cube->Release();
     if (g_cube_depth) g_cube_depth->Release();
     g_cube = nullptr;

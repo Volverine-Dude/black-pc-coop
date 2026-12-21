@@ -1948,11 +1948,29 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
     pb_flush();
     perf::Scope perf_scope(perf::kDraw);
     DrawCtx ctx;
+    // the water (ppl_water.cpp): on ULTRA its first draw of a frame copies the frame and its depth - before this draw's state
+    if (ppl_level() && pIndexData && !vs_is_fvf(g_st.vertex_shader))
+        ppl_water_pre(vs_from_handle(g_st.vertex_shader), ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount);
     if (!begin_draw(ctx) || !pIndexData || !VertexCount) return;
     if (ctx.path == Path::Prog) {
         uint32_t mn, mx;
         index_range(pIndexData, VertexCount, &mn, &mx);
         const uint64_t shadow_key = ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount;
+        // a known water draw: the vs_3_0 build of its own program + the water's pixel shader (owner: "a water material")
+        bool water = false;
+        if (ppl_level()) {
+            IDirect3DPixelShader9 *wps = ppl_water_shader(ctx.vs, shadow_key);
+            IDirect3DVertexShader9 *wvs = wps ? vs_host_shader_sm3(ctx.vs) : nullptr;
+            if (wvs) {
+                set_vs(host3d::dev(), wvs);
+                set_ps(host3d::dev(), wps);
+                upload_vs_constants(host3d::dev());
+                ppl_upload_vs(host3d::dev());
+                upload_ps_constants(host3d::dev());
+                ppl_water_upload(host3d::dev());
+                water = true;
+            }
+        }
         // The geometry cache: LIGHTING only needs the vertices of a piece its shadows have not seen; MED and up also run
         // their glow / bulb / light-cone checks on every draw's vertices - from the cache entry's CPU copy, no conversion
         // (a draw with body blood's pick takes the converted path below: the pick redraws those vertices)
@@ -1965,6 +1983,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
                     // props (ppl_shadow.cpp prop_capture): their places are kept and settled ones captured from the copy too
                     // (ppl_capture_done is true for every draw not in world space - without this no prop ever cast)
                     ppl_prop_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, cached, 16 * ctx.vs->num_elements, shadow_key);
+                    if (!water) ppl_water_learn(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1, shadow_key);
                 }
                 return;
             }
@@ -1986,6 +2005,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
         if (ppl_level()) ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
+        if (ppl_level() && !water) ppl_water_learn(ctx.vs, g_conv.data(), stride, mx - mn + 1, shadow_key);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
             dump_packed_normal_geometry(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx);
         set_decl(host3d::dev(), decl_for(ctx.vs));

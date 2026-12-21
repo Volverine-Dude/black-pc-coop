@@ -4423,6 +4423,23 @@ void ppl_view_up_and_sun(float up[4], float sun[4])
     if (n > 1e-6f) sun[0] = v[0] / n, sun[1] = v[1] / n, sun[2] = v[2] / n, sun[3] = none ? 0.0f : sun_gain * g_sun_w;
 }
 
+// For ppl_water.cpp: view -> world rows, the 8 strongest world lights this frame (view position, reach; colour), 1 / P00, 1 / P11
+void ppl_water_frame(float vw[3][4], float lights[16][4], int *nl, float inv[2])
+{
+    memset(vw, 0, 48);
+    ppl_view_to_world(vw);
+    static const float gain = env_f("BLACK_PPL_GAIN", 1.0f);
+    int n = 0;
+    for (int i = 0; i < g_vl_n && n < 8; i++, n++) {
+        const ViewLight &v = g_vl[i];
+        memcpy(lights[2 * n], v.pos, 12), lights[2 * n][3] = v.reach;
+        for (int k = 0; k < 3; k++) lights[2 * n + 1][k] = v.col[k] * gain;
+        lights[2 * n + 1][3] = 0;
+    }
+    *nl = n;
+    inv[0] = g_inv_p00, inv[1] = g_inv_p11;
+}
+
 // The lamp map onto sampler 5 (made / refreshed on the first lit draw of a frame)
 void lampmap_bind(IDirect3DDevice9 *d)
 {

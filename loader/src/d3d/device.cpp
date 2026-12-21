@@ -1041,6 +1041,17 @@ HRESULT __stdcall D3DDevice_Clear(uint32_t Count, const D3DRECT *pRects, uint32_
     return D3D_OK;
 }
 
+// ppl_water.cpp (ULTRA): the scene's depth copied now, before the first water draw (as at a clear above)
+void ppl_depth_capture_current()
+{
+    IDirect3DSurface9 *ds = nullptr;
+    if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) {
+        for (auto &kv : g_zs)
+            if (kv.second.surf == ds && kv.second.tex) { ppl_depth_capture(ds, kv.second.tex); break; }
+        ds->Release();
+    }
+}
+
 // The Xbox flips at a vblank: D3DRS_PRESENTATIONINTERVAL ONE/TWO/THREE/FOUR = flip after that many
 // vblanks since the last flip; the _OR_IMMEDIATE variants (bit 31) flip at once when the frame is late,
 // the plain ones wait for the next vblank; IMMEDIATE alone does not wait.
