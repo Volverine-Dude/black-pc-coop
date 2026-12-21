@@ -78,7 +78,7 @@ const char *kWaterPS =
     "float4 wDeep : register(c167);\n"  // the water's own colour; w: how much of what is below shows looking straight down
     "float4 wPar : register(c168);\n"   // x: 1 / ripple length (1/m), y: ripple strength, z: reflection, w: screen reflection on
     "float4 wProj : register(c169);\n"  // x, y: 1 / P00, 1 / P11
-    "float4 wRef : register(c170);\n"   // x: refraction (screen offset a unit of slope), y: murk (how fast the depth takes the light)
+    "float4 wRef : register(c170);\n"   // x: refraction (screen offset a unit of slope), y: murk (how fast the depth takes the light), z: the game's fog is on for this draw
     "float4 wL[16] : register(c171);\n" // 8 world lights: view position, reach; colour
     "float4 wN : register(c187);\n"     // x: how many
     "sampler2D wTex : register(s0);\n"
@@ -95,12 +95,14 @@ const char *kWaterPS =
     "  const float4 W[6] = { float4(1, 0.3, 1.0, 0.9), float4(-0.4, 1, 1.7, 1.3), float4(0.7, -0.8, 2.9, 1.9),\n"
     "                        float4(-1, -0.2, 4.3, 2.6), float4(0.2, 1, 6.7, 3.4), float4(0.9, 0.6, 9.1, 4.1) };\n"
     "  [unroll] for (int i = 0; i < 6; i++) { float2 dir = normalize(W[i].xy); g += dir * cos(dot(dir, p) * W[i].z + t * W[i].w) / W[i].z; }\n"
-    "  float s = wPar.y * saturate(30 / max(V.z, 1));\n" // calmer far away (no shimmer)
+    "  float s = wPar.y * saturate(60 / max(V.z, 1));\n" // calmer far away (no shimmer); 60 m (was 30: the docks' far water went mirror-flat)
     "  float3 Nw = normalize(float3(-g.x * s, 1, -g.y * s));\n"
     "  float3 N = normalize(wVW[0].xyz * Nw.x + wVW[1].xyz * Nw.y + wVW[2].xyz * Nw.z);\n"
     "  float3 E = normalize(-V);\n"
     "  float ndv = saturate(dot(N, E));\n"
-    "  float fr = 0.02 + 0.98 * pow(1 - ndv, 5);\n"
+    // Fresnel, at most 0.6: owner "check the water in the Vratska docks" - looked at from the quay (a low angle) the water
+    // became a whole mirror of the floodlit fog and walls, pale as ice (the game's own water there is dark grey-blue)
+    "  float fr = min(0.02 + 0.98 * pow(1 - ndv, 5), 0.6);\n"
     "  float3 R = reflect(-E, N);\n"
     // the sky without screen reflections (HIGH): the fog's colour, darkened - the night mist is pale blue, and the river
     // reflecting it whole looked like a glowing sheet
@@ -108,9 +110,9 @@ const char *kWaterPS =
     "  float3 refl = sky;\n"
     "  float see = wDeep.w;\n"
     "  [branch] if (wPar.w > 0) {\n" // ULTRA: the scene in the water, marched along R through the depth copied before the water
-    "    float3 P = V; float st = 0.15 + V.z * 0.01; float hit = 0; float3 hc = sky; float2 last = toUV(V);\n"
-    "    [unroll] for (int k = 0; k < 24; k++) {\n"
-    "      P += R * st; st *= 1.16;\n"
+    "    float3 P = V; float st = 0.2 + V.z * 0.012; float hit = 0; float3 hc = sky; float2 last = toUV(V);\n"
+    "    [unroll] for (int k = 0; k < 16; k++) {\n" // (16 longer steps, was 24: the docks' water covers half the screen)
+    "      P += R * st; st *= 1.25;\n"
     "      float2 uv = toUV(P);\n"
     "      float in_s = (P.z > 0.3) * (uv.x > 0) * (uv.x < 1) * (uv.y > 0) * (uv.y < 1);\n"
     "      float sz = tex2Dlod(wDepth, float4(uv, 0, 0)).r;\n"
@@ -129,12 +131,17 @@ const char *kWaterPS =
     "  [unroll] for (int j = 0; j < 8; j++) {\n"
     "    float3 Ld = wL[2 * j].xyz - V; float dl = length(Ld); float3 L = Ld / max(dl, 0.01);\n"
     "    float rr = dot(R, L); float on = j < wN.x;\n"
-    "    float att = 1 / (1 + (dl / (abs(wL[2 * j].w) * 2.5 + 0.1)) * (dl / (abs(wL[2 * j].w) * 2.5 + 0.1)));\n"
-    "    spec += on * wL[2 * j + 1].rgb * att * (pow(saturate(rr), 300) * 3 + pow(saturate(rr), 24) * 0.25);\n"
+    // (the docks: floodlights a few metres off - their wide glow (pow 24 x 0.25, out to 2.5 reaches) paled the whole water by
+    // the quay; now a quarter of it, out to 1.5 reaches; the sharp streak stays)
+    "    float att = 1 / (1 + (dl / (abs(wL[2 * j].w) * 1.5 + 0.1)) * (dl / (abs(wL[2 * j].w) * 1.5 + 0.1)));\n"
+    "    spec += on * wL[2 * j + 1].rgb * att * (pow(saturate(rr), 300) * 3 + pow(saturate(rr), 24) * 0.06);\n"
     "  }\n"
     "  float4 tx = tex2D(wTex, I.t0.xy) * I.d0;\n"
-    "  float3 under = lerp(wDeep.rgb, tx.rgb, 0.4);\n"
-    "  float a = see * (1 - fr);\n" // the blend keeps this much of what is under the water (INVSRCALPHA / SRCALPHA)
+    // the game's own water is the base (its texture and its see-through alpha: dark at the Vratska docks, where the haze lies
+    // a few centimetres under the sheet - taken as clear shallow water, the harbour turned pale): ripples, reflections and
+    // glints go on top of it (the blend keeps tx.a of what is under: INVSRCALPHA / SRCALPHA)
+    "  float3 under = tx.rgb;\n"
+    "  float a = tx.a * (1 - fr);\n"
     // owner: "add the Crysis refraction and depth colour too" (ULTRA): what is under the water - the frame copied before it,
     // looked at through the ripples (a sample that lands on something in front of the water takes the one straight below),
     // dimmed by the water it is seen through: red goes first, then green (clear at the shore, murky blue-green deep down).
@@ -148,12 +155,23 @@ const char *kWaterPS =
     "    float keep = szr > V.z;\n"
     "    ruv = lerp(uv0, ruv, keep); szr = lerp(sz0, szr, keep);\n"
     "    float d = max(szr - V.z, 0);\n"
-    "    float3 T = exp(-d * float3(0.45, 0.11, 0.08) * wRef.y);\n"
-    "    under = tex2Dlod(wCol, float4(ruv, 0, 0)).rgb * T + wDeep.rgb * (1 - T);\n"
+    // (murky: the docks' seabed lies ~10 m down, drawn in the pale fog colour - (0.45, 0.11, 0.08) a metre let a third of its
+    // green and half its blue through: the harbour looked pale blue, the game's own water there is dark)
+    "    float3 T = exp(-d * float3(0.7, 0.4, 0.32) * wRef.y);\n"
+    "    under = tx.rgb * (1 - tx.a) + (tex2Dlod(wCol, float4(ruv, 0, 0)).rgb * T + wDeep.rgb * (1 - T)) * tx.a;\n"
     "    a = 0;\n"
     "  }\n"
-    "  float3 c = under * (1 - fr) + refl * fr * wPar.z + spec;\n"
-    "  c = lerp(fogColor.rgb, c, I.t7.x);\n"
+    "  float3 c = under * (1 - fr) + refl * float3(0.8, 0.85, 0.9) * fr * wPar.z + spec;\n"
+    // the game's fog only when the draw has it on (as the lit pass's pplFog): applied always, the docks' far water took the
+    // pale floodlit haze's colour - the game's own water there is not fogged
+    "  c = lerp(fogColor.rgb, c, wRef.z > 0 ? I.t7.x : 1);\n"
+    // tests: BLACK_PPL_WATER_DBG=1 - four strips across the screen: what is under the water, the reflection (x Fresnel), the
+    // glints, the fog's share (and the alpha in red)
+    "  if (wRef.w > 1.5) { const float3 Y = float3(0.3, 0.59, 0.11);\n" // =2: red what is under, green the reflection, blue the glints
+    "    c = float3(dot(under * (1 - fr), Y), dot(refl * float3(0.8, 0.85, 0.9) * fr * wPar.z, Y), dot(spec, Y)); a = 0; }\n"
+    "  else if (wRef.w > 0) { float sx = toUV(V).x;\n"
+    "    c = sx < 0.25 ? under * (1 - fr) : sx < 0.5 ? refl * fr : sx < 0.75 ? spec : float3(a, 1 - (wRef.z > 0 ? I.t7.x : 1), wPar.w);\n"
+    "    a = 0; }\n"
     "  return float4(c, a);\n"
     "}\n";
 
@@ -248,7 +266,7 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     const uint32_t f = g_frame_count.load();
     static const float size = env_num("BLACK_PPL_WATER_SIZE", 3.0f);   // the longest ripple (m)
     static const float waves = env_num("BLACK_PPL_WATER_WAVES", 0.12f); // their slope (0.35: blotchy reflections at a low angle)
-    static const float refl = env_num("BLACK_PPL_WATER_REFL", 1.0f);
+    static const float refl = env_num("BLACK_PPL_WATER_REFL", 0.8f);
     static const float see = env_num("BLACK_PPL_WATER_SEE", 0.35f);    // see-through looking straight down
     float k[26][4] = {};
     float lights[16][4] = {};
@@ -267,7 +285,8 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     k[7][0] = inv[0], k[7][1] = inv[1];
     static const float refr = env_num("BLACK_PPL_WATER_REFR", 0.04f); // the refraction's screen offset a unit of slope
     static const float murk = env_num("BLACK_PPL_WATER_MURK", 1.0f);  // how fast the depth takes the light (x the river's)
-    k[8][0] = refr, k[8][1] = murk;
+    static const float dbg = env_num("BLACK_PPL_WATER_DBG", 0.0f);
+    k[8][0] = refr, k[8][1] = murk, k[8][2] = render_state()[XRS_FOGENABLE] ? 1.0f : 0.0f, k[8][3] = dbg;
     memcpy(k[9], lights, sizeof lights);
     k[25][0] = (float)nl;
     d->SetPixelShaderConstantF(162, &k[0][0], 9);
