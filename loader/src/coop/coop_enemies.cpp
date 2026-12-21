@@ -1498,6 +1498,124 @@ void install_node_claim(void)
     for (int i = 5; i < 17; i++) code[i] = 0x90;
     logf("coop: node claim aggro installed at 0x1ACE21 (a move order's threat goes through the co-op choice; call %08x)", g_nc_fn);
 }
+// THE BRAIN'S CURRENT THREAT SLOT (owner 20261220, two-PC play on -246: "some enemies still seem to aggro only on the host on
+// spawn"). The manager picked the joiner for 169 of 173 first notices, yet fresh spawns turned to the host: at 788-795 s six new
+// enemies FIRST NOTICED the JOINER (the nearer, 8 m), and 4 s later (the hold) three switched JOINER -> HOST on "seen" (host 2,
+// joiner 0). 801e75a0's brain yaw was 99.6 deg = the bearing to the HOST (99.7), the joiner at 8.0 deg: it faced the host while
+// its target was the joiner, so the forward sight test saw only the host. CAUSE: the brain fights its CURRENT THREAT SLOT -
+// brain + 0x280 = an index into the 3 slots at brain + 0x160 (0x60 each: +0 registry index, +0xC score, +0x18 distance,
+// +0x20 last position) - ~40 AI functions (FUN_001a2c40, FUN_0019a460, FUN_001aa7a0 ...) aim, move and look at
+// brain + 0x280 * 0x60 + 0x178 / 0x180. FUN_001ab4a0 picks the slot (only while +0x280 == -1) and then copies its entity into
+// +0x2A8. coop_set_enemy_target wrote +0x2A8 alone: the slot stayed the one the game's own perception had filed - the host -
+// so the enemy kept looking, turning and walking toward the host. Now, when this manager has settled on a player and the
+// current slot holds someone else: that player is filed the game's way (FUN_001a7bd0 -> its slot, 0..2) and made the current
+// slot, and the behaviour is released for a new plan (what FUN_001ab4a0 does on its own switch). At most every 0.5 s per enemy.
+// COOP_AGGRO_SLOT=0 = off.
+static uint32_t coop_slot_entity(uint32_t link, int s)
+{
+    uint32_t R = *(volatile uint32_t *)(uintptr_t)0x2D1988;
+    if (s < 0 || s > 2 || R < 0x80000000 || R >= 0x84000000) return 0;
+    int ri = *(volatile int *)(uintptr_t)(link + 0x160 + s * 0x60);
+    if (ri < 0 || ri >= 4096 || *(volatile uint32_t *)(uintptr_t)(R + 0xFB0 + ri * 0xC) != 0) return 0;
+    return *(volatile uint32_t *)(uintptr_t)(R + 0xFB4 + ri * 0xC);
+}
+// ...and the game's own threat update must not undo it. FUN_001aef40 (each think) scores the 3 slots (FUN_0019f6e0, score
+// at slot +0xC) and, when the best slot is not the current one and the switch timer slots + 0x128 has run out (it restarts at
+// game time + [0x295C70]), makes the best one current (0x1AF010) - first run slot4: 801e48a0 went back to the squadmate's /
+// host's slot every ~3 s (71.3 / 74.7 / 77.7 s) and the pointing above fought it. Hook at 0x1AEFD0 (cmp edi, -1 / je, right
+// after the score loop; EDI = the best slot, EBP = the slots = brain + 0x160): when the game has a best slot and this enemy's
+// aggro choice is a player who is up and already sits in one of its slots, that slot is the best. "Nobody" (-1) stays the
+// game's. Host only, with the slot pointing (COOP_AGGRO_SLOT=0 = both off).
+volatile uint32_t g_sp2_best, g_sp2_resume, g_sp2_none;
+static int g_slot_on = -1;
+extern "C" int __cdecl coop_slot_pick(uint32_t base, int best)
+{
+    if (best < 0 || best > 2 || g_slot_on != 1 || g_cfg.coop_role != 1 || g_aggro_off == 1) return best;
+    uint32_t brain = *(volatile uint32_t *)(uintptr_t)(base + 0x130);
+    if (brain < 0x80000000 || brain >= 0x84000000 || base != brain + 0x160) return best;
+    uint32_t body = *(volatile uint32_t *)(uintptr_t)(brain + 0x8C);
+    Threat *th = coop_threat_get(body, false);
+    uint32_t want = th ? th->chosen : 0;
+    if (!want || coop_slot_entity(brain, best) == want) return best;
+    if (want != g_p10_gdst && want != *(volatile uint32_t *)(uintptr_t)0x2D45D4 + 0x30) return best;
+    if (*(volatile uint32_t *)(uintptr_t)(want + 0x384) != 0) return best;   // our choice is down: the game decides
+    for (int k = 0; k < 3; k++) {
+        if (coop_slot_entity(brain, k) != want) continue;
+        static uint32_t n;
+        if (n++ < 40 || (n % 200) == 0) {
+            uint32_t be = coop_slot_entity(brain, best);
+            logf("coop: aggro: enemy %08x - the game's threat update preferred slot %d (%s, score %.2f) - the aggro choice keeps slot %d (%s, score %.2f) (%u so far)",
+                 body, best, !be ? "none" : be == g_p10_gdst ? "JOINER" : be == *(volatile uint32_t *)(uintptr_t)0x2D45D4 + 0x30 ? "HOST" : "another",
+                 *(volatile float *)(uintptr_t)(base + best * 0x60 + 0xC), k, want == g_p10_gdst ? "JOINER" : "HOST",
+                 *(volatile float *)(uintptr_t)(base + k * 0x60 + 0xC), n);
+        }
+        return k;
+    }
+    return best;
+}
+__declspec(naked) void coop_thunk_slot_pick()   // at 0x1AEFD0
+{
+    __asm {
+        pushad
+        push edi
+        push ebp
+        call coop_slot_pick
+        add esp, 8
+        mov dword ptr [g_sp2_best], eax
+        popad
+        mov edi, dword ptr [g_sp2_best]
+        cmp edi, -1
+        je nobody
+        jmp dword ptr [g_sp2_resume]   // 0x1AEFD9
+    nobody:
+        jmp dword ptr [g_sp2_none]     // 0x1AF070
+    }
+}
+void install_slot_pick(void)
+{
+    char e[8] = {0};
+    g_slot_on = !(GetEnvironmentVariableA("COOP_AGGRO_SLOT", e, sizeof e) && e[0] == '0');
+    if (!g_slot_on) { logf("coop: aggro slot pick: OFF (COOP_AGGRO_SLOT=0)"); return; }
+    uint32_t site = xbe_va(0x001AEFD0);
+    auto *code = (uint8_t *)(uintptr_t)site;
+    static const uint8_t kExpect[5] = {0x83, 0xFF, 0xFF, 0x0F, 0x84};   // cmp edi, -1; je rel32
+    if (memcmp(code, kExpect, 5) != 0) { logf("coop: aggro slot pick: 001aefd0 bytes mismatch - not installed"); g_slot_on = 0; return; }
+    int32_t jrel; memcpy(&jrel, code + 5, 4);
+    g_sp2_none = site + 9 + jrel;
+    g_sp2_resume = site + 9;
+    code[0] = 0xE9;
+    int32_t rel = (int32_t)((uintptr_t)coop_thunk_slot_pick - (site + 5));
+    memcpy(code + 1, &rel, 4);
+    for (int k = 5; k < 9; k++) code[k] = 0x90;
+    logf("coop: aggro slot pick installed at 0x1AEFD0 (the game's threat update keeps the aggro choice's slot; nobody -> %08x)", g_sp2_none);
+}
+void coop_aggro_point_slot(uint32_t b, uint32_t link, uint32_t want, int widx, uint32_t i)
+{
+    if (g_slot_on != 1 || !want || widx < 0) return;   // install_slot_pick reads COOP_AGGRO_SLOT
+    int cur = *(volatile int *)(uintptr_t)(link + 0x280);
+    uint32_t cent = coop_slot_entity(link, cur);
+    if (cent == want) return;
+    static uint32_t pb[16]; static uint64_t pm[16];
+    int fs = (int)(i & 15);
+    uint64_t now = GetTickCount64();
+    if (pb[fs] != b) { pb[fs] = b; pm[fs] = 0; }
+    if (now - pm[fs] < 500) return;
+    pm[fs] = now;
+    g_ft_ecx = link + 0x160; g_ft_ent = want; g_ft_fn = xbe_va(0x001A7BD0);
+    coop_thunk_file_threat();
+    int s = (int)g_ft_ret;
+    static uint32_t n, nf;
+    if (s < 0 || s > 2 || coop_slot_entity(link, s) != want) {
+        if (nf++ < 30) logf("coop: aggro: enemy %08x - the %s could not be filed as a threat (-> %d); its slot stays %d", b, want == g_p10_gdst ? "JOINER" : "HOST", s, cur);
+        return;
+    }
+    *(volatile int *)(uintptr_t)(link + 0x280) = s;
+    coop_set_enemy_target(link, widx);   // the behaviour goes, a new plan against the new slot (FUN_001ab4a0's switch)
+    if (n++ < 120 || (n % 100) == 0)
+        logf("coop: aggro: enemy %08x threat slot %d (%s) -> %d (%s): it now looks / moves at its target (%u so far)", b, cur,
+             !cent ? "none" : cent == g_p10_gdst ? "JOINER" : cent == *(volatile uint32_t *)(uintptr_t)0x2D45D4 + 0x30 ? "HOST" : "another", s,
+             want == g_p10_gdst ? "JOINER" : "HOST", n);
+}
 void coop_aggro_log(void)
 {
     if (g_cfg.coop_role != 1) return;
@@ -1717,6 +1835,7 @@ void coop_aggro_log(void)
                 coop_set_enemy_target(link, want == me ? idx_host : idx_clone);
                 ent = want;
             }
+            if (want_ok) coop_aggro_point_slot(b, link, want, want == me ? idx_host : idx_clone, i);
             // the joiner chosen on HEARD or SEEN (this manager's tests): the AI files him as a threat the game's own way, so it
             // knows where he is (a hurt joiner is filed by the game's own damage code already). At most every 0.5 s per enemy.
             static int fte = -1;

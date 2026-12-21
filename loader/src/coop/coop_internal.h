@@ -824,6 +824,7 @@ bool coop_build_test(void);
 void coop_thunk_spawn_gate();
 void install_spawn_gate(void);
 void install_node_claim(void);
+void install_slot_pick(void);
 void coop_aggro_forget(uint32_t body, const char *why);
 void coop_call_spawn();
 bool coop_copy_joiner_ok(uint32_t o);
