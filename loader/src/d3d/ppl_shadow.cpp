@@ -834,7 +834,7 @@ bool ppl_lamp_hard_cube(const float wpos[3], float reach)
 // sent-state cache (forget_sent_state), and this one with it.
 namespace {
 IDirect3DBaseTexture9 *g_stage_tex[16];
-int g_stage_mode[16]; // 0 not known, 1 point (the cubes), 2 linear + clamp (the lamp map), 3 point + clamp (the scene depth)
+int g_stage_mode[16]; // 0 not known, 1 point (the cubes), 2 linear + clamp (the lamp map), 3 point + clamp (the scene depth), 4 linear + mips + wrap (the water's wave normals)
 bool g_stage_known[16];
 }
 
@@ -872,13 +872,14 @@ void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, in
         g_stage_tex[stage] = t, g_stage_known[stage] = true;
     }
     if (!t || g_stage_mode[stage] == mode) return;
-    const DWORD f = mode == 2 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+    const DWORD f = mode == 2 || mode == 4 ? D3DTEXF_LINEAR : D3DTEXF_POINT;
     d->SetSamplerState(stage, D3DSAMP_MINFILTER, f);
     d->SetSamplerState(stage, D3DSAMP_MAGFILTER, f);
-    d->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    if (mode >= 2) {
-        d->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-        d->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(stage, D3DSAMP_MIPFILTER, mode == 4 ? D3DTEXF_LINEAR : D3DTEXF_NONE);
+    if (mode >= 2) { // (4: linear, mip-mapped, repeating - the water's wave normals, ppl_water.cpp)
+        const DWORD a = mode == 4 ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
+        d->SetSamplerState(stage, D3DSAMP_ADDRESSU, a);
+        d->SetSamplerState(stage, D3DSAMP_ADDRESSV, a);
     }
     g_stage_mode[stage] = mode;
 }

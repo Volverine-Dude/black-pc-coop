@@ -21,9 +21,11 @@
 #include "d3d/vshader.h"
 #include "d3d/xd3d.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <vector>
 
 namespace xd3d {
 
@@ -82,6 +84,7 @@ const char *kWaterPS =
     "float4 wL[16] : register(c171);\n" // 8 world lights: view position, reach; colour
     "float4 wN : register(c187);\n"     // x: how many
     "sampler2D wTex : register(s0);\n"
+    "sampler2D wNrm : register(s13);\n"   // the wave normals (make_waves): x / z slope in r / g, 0.5 = flat, +-2 at 0 / 1
     "sampler2D wCol : register(s14);\n"
     "sampler2D wDepth : register(s15);\n"
     "struct PSIn { float4 d0 : COLOR0; float4 t0 : TEXCOORD0; float4 t4 : TEXCOORD4; float4 t7 : TEXCOORD7; };\n"
@@ -90,11 +93,13 @@ const char *kWaterPS =
     "  float3 V = I.t4.xyz;\n"
     "  float3 Pw = float3(dot(wVW[0].xyz, V) + wVW[0].w, dot(wVW[1].xyz, V) + wVW[1].w, dot(wVW[2].xyz, V) + wVW[2].w);\n"
     "  float t = wUp.w;\n"
-    // travelling waves: slope = frequency x amplitude, amplitude ~ 1 / frequency^2 (long waves tall, short ones low)
-    "  float2 p = Pw.xz * wPar.x, g = 0;\n"
-    "  const float4 W[6] = { float4(1, 0.3, 1.0, 0.9), float4(-0.4, 1, 1.7, 1.3), float4(0.7, -0.8, 2.9, 1.9),\n"
-    "                        float4(-1, -0.2, 4.3, 2.6), float4(0.2, 1, 6.7, 3.4), float4(0.9, 0.6, 9.1, 4.1) };\n"
-    "  [unroll] for (int i = 0; i < 6; i++) { float2 dir = normalize(W[i].xy); g += dir * cos(dot(dir, p) * W[i].z + t * W[i].w) / W[i].z; }\n"
+    // owner: "can we change the surface material of the water, its kinda slimmy ... crysis surface water material stills looks
+    // good": the surface is a tiling wave-spectrum normal map (make_waves) in three layers - about 10, 3.6 and 1.3 m across,
+    // drifting different ways - instead of six smooth sines (a slow gel-like swell). The mip-mapped map calms the far water.
+    "  float2 p = Pw.xz * wPar.x;\n"
+    "  float2 g = (tex2D(wNrm, p * 0.31 + t * float2(0.013, 0.007)).rg * 2 - 1) * 2\n"
+    "           + (tex2D(wNrm, p * 0.83 + float2(0.37, 0.11) + t * float2(-0.021, 0.017)).rg * 2 - 1) * 1.2\n"
+    "           + (tex2D(wNrm, p * 2.3 + float2(0.71, 0.53) + t * float2(0.043, -0.031)).rg * 2 - 1) * 0.7;\n"
     "  float s = wPar.y * saturate(60 / max(V.z, 1));\n" // calmer far away (no shimmer); 60 m (was 30: the docks' far water went mirror-flat)
     "  float3 Nw = normalize(float3(-g.x * s, 1, -g.y * s));\n"
     "  float3 N = normalize(wVW[0].xyz * Nw.x + wVW[1].xyz * Nw.y + wVW[2].xyz * Nw.z);\n"
@@ -141,7 +146,9 @@ const char *kWaterPS =
     // a few centimetres under the sheet - taken as clear shallow water, the harbour turned pale): ripples, reflections and
     // glints go on top of it (the blend keeps tx.a of what is under: INVSRCALPHA / SRCALPHA)
     "  float3 under = tx.rgb;\n"
-    "  float a = tx.a * (1 - fr);\n"
+    // (all of tx.a: what the game shows through its water stays whole - mission 6's opaque underlay with the low sun's
+    // glittering band, drawn just before the water sheet; the reflection replaced part of it and washed the band out)
+    "  float a = tx.a;\n"
     // owner: "add the Crysis refraction and depth colour too" (ULTRA): what is under the water - the frame copied before it,
     // looked at through the ripples (a sample that lands on something in front of the water takes the one straight below),
     // dimmed by the water it is seen through: red goes first, then green (clear at the shore, murky blue-green deep down).
@@ -165,6 +172,12 @@ const char *kWaterPS =
     // the game's fog only when the draw has it on (as the lit pass's pplFog): applied always, the docks' far water took the
     // pale floodlit haze's colour - the game's own water there is not fogged
     "  c = lerp(fogColor.rgb, c, wRef.z > 0 ? I.t7.x : 1);\n"
+    // ULTRA: never darker than the game's own water here (its sheet over what it covers) - mission 6's sun band under the
+    // water stays as bright as the game makes it (the screen reflection cannot show the sun's disc itself)
+    "  [branch] if (wPar.w > 0) {\n"
+    "    float3 gs = lerp(fogColor.rgb, tx.rgb, wRef.z > 0 ? I.t7.x : 1);\n"
+    "    c = max(c, gs * (1 - tx.a) + tex2Dlod(wCol, float4(toUV(V), 0, 0)).rgb * tx.a);\n"
+    "  }\n"
     // tests: BLACK_PPL_WATER_DBG=1 - four strips across the screen: what is under the water, the reflection (x Fresnel), the
     // glints, the fog's share (and the alpha in red)
     "  if (wRef.w > 1.5) { const float3 Y = float3(0.3, 0.59, 0.11);\n" // =2: red what is under, green the reflection, blue the glints
@@ -174,6 +187,75 @@ const char *kWaterPS =
     "    a = 0; }\n"
     "  return float4(c, a);\n"
     "}\n";
+
+IDirect3DTexture9 *g_nrm; // the wave normals (make_waves)
+bool g_nrm_failed;
+
+// A tiling 256 x 256 map of wave slopes (r: x, g: z; 0.5 flat, 0 / 1 = -2 / +2), with mips: 96 plane waves whose wave
+// numbers are whole numbers of the tile (so it repeats seamlessly), from all directions, amplitude ~ 1 / k^1.9 (a wave
+// spectrum: long waves tall, short ones low), random phases; scaled to an rms slope of 0.22. Made once (managed pool).
+bool make_waves(IDirect3DDevice9 *d)
+{
+    if (g_nrm) return true;
+    if (g_nrm_failed) return false;
+    constexpr int N = 256, K = 96;
+    struct Wave { float kx, ky, a, ph; } w[K];
+    uint32_t r = 0x2545F491u;
+    auto rnd = [&]() { r = r * 1664525u + 1013904223u; return (float)(r >> 8) / 16777216.0f; };
+    for (int i = 0; i < K; i++) {
+        const float k = 2.0f + 38.0f * rnd() * rnd();
+        const float an = 6.2831853f * rnd();
+        w[i].kx = std::round(k * std::cos(an)), w[i].ky = std::round(k * std::sin(an));
+        if (w[i].kx == 0 && w[i].ky == 0) w[i].kx = 1;
+        const float kk = std::sqrt(w[i].kx * w[i].kx + w[i].ky * w[i].ky);
+        w[i].a = (0.5f + rnd()) / std::pow(kk, 1.9f), w[i].ph = 6.2831853f * rnd();
+    }
+    std::vector<float> sx((size_t)N * N), sy((size_t)N * N);
+    double sum = 0;
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            float gx = 0, gy = 0;
+            for (int i = 0; i < K; i++) {
+                const float ph = 6.2831853f * (w[i].kx * x + w[i].ky * y) / N + w[i].ph;
+                const float c = std::cos(ph) * w[i].a * 6.2831853f;
+                gx += c * w[i].kx, gy += c * w[i].ky;
+            }
+            sx[(size_t)y * N + x] = gx, sy[(size_t)y * N + x] = gy;
+            sum += gx * gx + gy * gy;
+        }
+    const float scale = 0.22f / (float)std::sqrt(sum / ((double)N * N) + 1e-12);
+    for (size_t i = 0; i < sx.size(); i++) sx[i] *= scale, sy[i] *= scale;
+    if (FAILED(d->CreateTexture(N, N, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_nrm, nullptr))) {
+        g_nrm = nullptr, g_nrm_failed = true;
+        logf("[water] no texture for the wave normals - the water stays flat");
+        return false;
+    }
+    int n = N;
+    for (DWORD lv = 0; lv < g_nrm->GetLevelCount(); lv++) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(g_nrm->LockRect(lv, &lr, nullptr, 0))) {
+            for (int y = 0; y < n; y++) {
+                uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+                for (int x = 0; x < n; x++) {
+                    auto q = [](float v) { return (uint32_t)std::min(255.0f, std::max(0.0f, 127.5f + v * 63.75f)); };
+                    row[x] = 0xFF000000u | q(sx[(size_t)y * n + x]) << 16 | q(sy[(size_t)y * n + x]) << 8 | 0xFFu;
+                }
+            }
+            g_nrm->UnlockRect(lv);
+        }
+        if (n == 1) break;
+        const int h = n / 2; // the next level: 2 x 2 averages (slopes average)
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < h; x++) {
+                const size_t a = (size_t)(2 * y) * n + 2 * x, b2 = a + n;
+                sx[(size_t)y * h + x] = 0.25f * (sx[a] + sx[a + 1] + sx[b2] + sx[b2 + 1]);
+                sy[(size_t)y * h + x] = 0.25f * (sy[a] + sy[a + 1] + sy[b2] + sy[b2 + 1]);
+            }
+        n = h;
+    }
+    logf("[water] wave normals ready (%dx%d, %d waves, %u levels)", N, N, K, (unsigned)g_nrm->GetLevelCount());
+    return true;
+}
 
 } // namespace
 
@@ -265,7 +347,7 @@ void ppl_water_upload(IDirect3DDevice9 *d)
 {
     const uint32_t f = g_frame_count.load();
     static const float size = env_num("BLACK_PPL_WATER_SIZE", 3.0f);   // the longest ripple (m)
-    static const float waves = env_num("BLACK_PPL_WATER_WAVES", 0.12f); // their slope (0.35: blotchy reflections at a low angle)
+    static const float waves = env_num("BLACK_PPL_WATER_WAVES", 1.0f); // x the wave map's slopes (rms 0.22 a layer)
     static const float refl = env_num("BLACK_PPL_WATER_REFL", 0.8f);
     static const float see = env_num("BLACK_PPL_WATER_SEE", 0.35f);    // see-through looking straight down
     float k[26][4] = {};
@@ -291,6 +373,7 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     k[25][0] = (float)nl;
     d->SetPixelShaderConstantF(162, &k[0][0], 9);
     d->SetPixelShaderConstantF(171, &k[9][0], 17);
+    ppl_stage_bind(d, 13, make_waves(d) ? g_nrm : nullptr, 4);
     ppl_stage_bind(d, 14, ssr ? g_col : nullptr, 2);
     ppl_stage_bind(d, 15, ssr ? depth : nullptr, 3);
     g_stat[0]++;
