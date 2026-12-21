@@ -65,6 +65,28 @@ void ppl_depth_scene(IDirect3DSurface9 *ds);                         // the dept
 void ppl_depth_capture(IDirect3DSurface9 *ds, IDirect3DTexture9 *intz); // before a depth clear: copied if it is the scene's
 IDirect3DTexture9 *ppl_depth_tex(float rows[3][4]);                  // the last capture (nullptr: none) and its frame's world -> clip x / y / w rows
 bool ppl_depth_params(float rows[3][4], float ab[2]);                // ppl.cpp: this frame's world -> clip x / y / w rows, depth = A + B / w
+// ppl_mask.cpp: ULTRA's screen-space shadows and the tested lights' wall tests / level shadows, done once a frame into a
+// half-size mask (0: r world light, g the lamps' share taken, b slot lights, a depth; 1, 2: wall tests 0-7; 3: r wall
+// test 8, g the level shadow); the lit pixel shader reads it instead (BLACK_PPL_SSMASK=0: traces and taps as before)
+constexpr int kMaskLamps = 9; // ULTRA's tested lights
+struct PplMaskIn {
+    float sun[4];                          // world, toward the world light; w: 1 traced
+    float lp[kMaskLamps][4];               // tested lights' cubes: world position, reach (0: none)
+    float lb[kMaskLamps];                  // their brightness x fade (0: not a lamp)
+    float lr[kMaskLamps];                  // their lights' reach
+    IDirect3DBaseTexture9 *cube[kMaskLamps];
+    float sl[4][4];                        // slot lights that light: world position, reach (0: none)
+    float sw[4];                           // their brightness
+    float soft, glint_fr, env_share, env_len; // the lamps' size, a far glint's reach / reach, ENVSHADOW, ENVLEN
+    float ss_len, ss_thick, lampsh, hard;
+    int steps;
+};
+bool ppl_mask_on();
+void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
+IDirect3DTexture9 *ppl_mask_tex(float rows[3][4], float size[4], IDirect3DTexture9 *more[3]); // this frame's (nullptr: none)
+void ppl_mask_release();
+IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)
+IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.cpp: the lamp's sharp cube (ppl_lamp_hard_cube_bind's)
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
 void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode); // mode 1 point, 2 linear + clamp
 void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw

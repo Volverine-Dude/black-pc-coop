@@ -890,7 +890,10 @@ void ppl_lamp_cube_bind(IDirect3DDevice9 *d, int stage, int i)
     ppl_stage_bind(d, 6 + stage, on ? g_lc[i] : nullptr, 1);
 }
 
+IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i) { return i >= 0 && i < kLampCubes ? g_lc[i] : nullptr; }
+
 void ppl_lamp_hard_cube_bind(IDirect3DDevice9 *d) { ppl_stage_bind(d, 6, g_hc[g_hc_cur], 1); }
+IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex() { return g_hc[g_hc_cur]; }
 
 bool ppl_shadow_has(const float wpos[3])
 {
@@ -1029,6 +1032,7 @@ void ppl_release_targets()
 {
     ppl_lampmap_release();
     ppl_water_release();
+    ppl_mask_release();
     if (g_cube) g_cube->Release();
     if (g_cube_depth) g_cube_depth->Release();
     g_cube = nullptr;

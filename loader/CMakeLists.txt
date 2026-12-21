@@ -88,6 +88,7 @@ add_library(blackrt SHARED
   src/d3d/ppl.cpp
   src/d3d/ppl_shadow.cpp
   src/d3d/ppl_water.cpp
+  src/d3d/ppl_mask.cpp
   src/d3d/compiler.cpp
   src/d3d/shader_cache.cpp
   src/audio/dsound.cpp
