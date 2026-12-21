@@ -4601,21 +4601,23 @@ void ppl_upload(IDirect3DDevice9 *d)
     // after upload_ps_constants, which sends c0-c22 again on every draw.
     if (g_ppl_ps_sm3) { // ps_3_0: world lights 4-12 in c32-c40 (position, reach) / c41-c49 (colour), the fog switch c50
         // world lights 4-32: c70-c98 position + reach, c99-c127 colour, c128.x how many (the shader's loop stops there);
-        // 33-36: c137-c140 / c141-c144, c128.y how many (their own short loop, kSm3Tail)
-        static_assert(kSm3Extra == 33, "c70-c128 hold 29 lights, c137-c144 the last 4");
-        float x[59][4] = {}, y[8][4] = {};
+        // 33-36: c137-c140 / c141-c144, c128.y how many; 37-44: c145-c152 / c153-c160, c128.z how many (their own short
+        // loops, kSm3Tail / kSm3Tail2)
+        static_assert(kSm3Extra == 41, "c70-c128 hold 29 lights, c137-c144 4, c145-c160 the last 8");
+        float x[59][4] = {}, y[24][4] = {}; // y: c137-c160
         int ne = 0;
         for (int i = 0; i < 29; i++) x[i][3] = 1.0f;
         for (int i = 0; i < 4; i++) y[i][3] = 1.0f;
+        for (int i = 0; i < 8; i++) y[8 + i][3] = 1.0f;
         for (int i = 0; i < kSm3Extra && slots + i < g_vl_n; i++, ne++) {
             const ViewLight &v = g_vl[slots + i];
-            float *P = i < 29 ? x[i] : y[i - 29], *K = i < 29 ? x[29 + i] : y[4 + i - 29];
+            float *P = i < 29 ? x[i] : i < 33 ? y[i - 29] : y[8 + i - 33], *K = i < 29 ? x[29 + i] : i < 33 ? y[4 + i - 29] : y[16 + i - 33];
             memcpy(P, v.pos, 12), P[3] = v.spec_only ? -v.reach : v.reach;
             K[0] = v.col[0] * gain, K[1] = v.col[1] * gain, K[2] = v.col[2] * gain;
         }
-        x[58][0] = (float)std::min(ne, 29), x[58][1] = (float)std::max(ne - 29, 0);
+        x[58][0] = (float)std::min(ne, 29), x[58][1] = (float)std::min(std::max(ne - 29, 0), 4), x[58][2] = (float)std::max(ne - 33, 0);
         send_consts(d, true, 70, &x[0][0], 59);
-        send_consts(d, true, 137, &y[0][0], 8);
+        send_consts(d, true, 137, &y[0][0], 24);
         // c134 the lamp (view space, reach), c135 its shader light id (the cube wall test) and brightness, c136 its colour:
         // the strongest reflect-only light at the camera (g_vl is sorted by strength here) - it casts on ULTRA (v15c) and
         // lights (kLampLight: characters, the bumps' relief) on HIGH and ULTRA. Picked here, not per pixel: a "strongest so
@@ -4973,9 +4975,11 @@ const char *ppl_ps_decls(int mode)
                "float4 pplC[4] : register(c28);\n"
                "float4 pplL3[29] : register(c70);\n" // world lights 4-32: position, reach (ps_3_0; kSm3Extra)
                "float4 pplC3[29] : register(c99);\n" // their colour
-               "float4 pplN : register(c128);\n"     // x: how many of them, y: how many of 33-36
+               "float4 pplN : register(c128);\n"     // x: how many of them, y: how many of 33-36, z: of 37-44
                "float4 pplL4[4] : register(c137);\n" // world lights 33-36: position, reach (kSm3Tail)
                "float4 pplC4[4] : register(c141);\n" // their colour
+               "float4 pplL5[8] : register(c145);\n" // world lights 37-44: position, reach (kSm3Tail2)
+               "float4 pplC5[8] : register(c153);\n" // their colour
                "float4 pplFog : register(c50);\n"   // x: the game's fog is on (shader model 3 has no fixed-function fog)
                "float4 pplUpS : register(c51);\n"   // the view-space up (the lamp map; shader model 2 takes it from TEXCOORD7)
                "float4 pplSunS : register(c52);\n"  // the world light: view direction, strength (shader model 2: TEXCOORD4-7 .w)
@@ -5112,6 +5116,20 @@ static const char *kSm3Tail =
     "      add += pplC4[lq].rgb * a * (pplL4[lq].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(33 + lq);\n"
     "      }\n"
     "    }\n";
+// world lights 37-44 (owner: "with these optimizations we made, can we try to push the limit over 40"): an 8-light
+// array of their own - 8 compares a read, the 29's loop as it was (one array of 37 was 45.7 ms a frame on Windows)
+static const char *kSm3Tail2 =
+    "    [loop] for (int lr = 0; lr < 8; lr++) {\n"
+    "      if (lr >= pplN.z) break;\n"
+    "      float3 L = pplL5[lr].xyz - P; float d2 = dot(L, L); float r2 = pplL5[lr].w * pplL5[lr].w;\n"
+    "      [branch] if (d2 < r2) {\n"
+    "      float a = saturate(1 - d2 / r2); a *= a;\n"
+    "      L *= rsqrt(max(d2, 1e-6));\n"
+    "      float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
+    "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), GLINT_EXP) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
+    "      add += pplC5[lr].rgb * a * (pplL5[lr].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(37 + lr);\n"
+    "      }\n"
+    "    }\n";
 
 // The ps_3_0 epilogue (mode 2), and its LIGHTING ULTRA variant (mode 3: soft cube shadows, screen-space shadows)
 static std::string build_sm3(bool ultra)
@@ -5144,7 +5162,7 @@ static std::string build_sm3(bool ultra)
                  "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), GLINT_EXP) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
                  "      add += pplC3[lk].rgb * a * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + lk);\n"
                  "      }\n"
-                 "    }\n") + kSm3Tail);
+                 "    }\n") + kSm3Tail + kSm3Tail2);
     // ULTRA: the slot lights' loop runs as a loop (was unrolled 4 times: the screen-space trace and the soft cube would be
     // compiled 4 times over); only these lights - the player's flash and the 3 strongest at the camera - get the
     // screen-space shadow (a trace for each of up to 32 lights cost ~20 ms a frame at 3840x2160 in the m5 corridor)
@@ -5297,11 +5315,12 @@ std::string ppl_sm3_flat(const std::string &lit)
     char n[64];
     snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", ppl_flat_extra());
     rep("[loop] for (int lk = 0; lk < 29; lk++) {\n", n, true);
-    { // lights 33-36 (kSm3Tail, its LSVIS spelled out by now): never picked here
-        const char *h = "    [loop] for (int lq = 0; lq < 4; lq++) {\n", *t = "      }\n    }\n";
+    for (const char *h : {"    [loop] for (int lq = 0; lq < 4; lq++) {\n", "    [loop] for (int lr = 0; lr < 8; lr++) {\n"}) {
+        // lights 33-44 (kSm3Tail / kSm3Tail2, their LSVIS spelled out by now): never picked here
+        const char *t = "      }\n    }\n";
         const size_t a = s.find(h), e = a == std::string::npos ? a : s.find(t, a);
         if (e != std::string::npos) s.erase(a, e + strlen(t) - a);
-        else if (miss++ < 3) logf("[ppl] unrolled light pass: lights 33-36 were not found - check ppl_sm3_flat");
+        else if (miss++ < 3) logf("[ppl] unrolled light pass: lights past 32 were not found - check ppl_sm3_flat");
     }
     rep("ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit);", "ssv = 1;", s.find("pplDepth") != std::string::npos); // ULTRA only
     if (s.find("pplDepth") != std::string::npos) { // (the world light's and the lamp's too: no trace, no lamp weight)
