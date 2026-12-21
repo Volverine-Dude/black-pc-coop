@@ -784,7 +784,7 @@ struct ViewLight { float pos[3], reach, col[3], wpos[3]; bool steady, spec_only,
 int g_vl_n;
 
 int g_ls_kind[2]; // the wall-tested lights last frame: steady, transient (lamp_cubes_pick)
-ViewLight g_vl[32]; // owner: "can we increase the limits of the glint and make it much futher draw distance": 32 (was 12)
+ViewLight g_vl[kVl]; // owner: "can we increase the limits of the glint and make it much futher draw distance": 32 (was 12)
 
 // owner: "Drop sealed lights": lights whose wall-test cube shows them inside an object (lamp_cubes_pick) - no glint
 float g_sealed[64][3];
@@ -1202,6 +1202,8 @@ uint32_t g_gacc_frame;
 struct Glow { float pos[3], col[3], level, reach, vis, lastw, flick, gate, basey; uint32_t seen, born, flash_f, shot_f, kept; bool used, sparky, follow, on, fire, firetex;
               uint32_t first, lit, kept_n, effect_f; bool effect; }; // first: made; lit / kept_n: frames it gave a light / was held out of view; effect_f: the last frame an effect was at it (effect: ever) // kept: last frame held while out of view
 uint32_t g_spark_stat[2];
+uint32_t g_view_culled; // candidates left out: their reach wholly outside the view (light-frames)
+uint32_t g_steady_fading, g_steady_cut; // light-frames spent fading out of a slot; lights that lost one at once (no room)
 uint32_t g_steady_swaps; // steady lights newly picked (per-second log) // spark flashes made, frames a spark flash held a light slot
 // owner: "lets turn off the ppl on lamps and lamppost ... interior light ... turn them off too": lamps from light
 // cones are off (BLACK_PPL_LAMPS=1 brings them back), and a lasting glow lights only when it flickers (a fire: its
@@ -3686,7 +3688,7 @@ void frame_world_lights()
     // round too), unless another is 3x stronger: swapping the shadowed light frame to frame flickered
     // the picks of the last frame: a light picked then keeps a 1.6x bonus (close calls do not swap every frame), and a
     // steady light that was not picked fades in over ~8 frames instead of appearing at once
-    static float prev_w[32][3], prev_fade[32];
+    static float prev_w[kVl][3], prev_fade[kVl];
     static int prev_n;
     auto prev_of = [&](const float *w) {
         for (int q = 0; q < prev_n; q++) {
@@ -3695,6 +3697,46 @@ void frame_world_lights()
         }
         return -1;
     };
+    // owner: "how about we make the LIGHTING not render behind the player with a radius of 180 degrees": a light whose
+    // reach lies wholly outside the view (behind the camera, or past the screen's sides) cannot light a visible pixel -
+    // it gives up its slot to one that can. Its whole reach, not its centre: a lamp just behind the player still lights
+    // the floor ahead. 1 m to spare (3 m for a light picked last frame: no in / out at the edge as the view bobs).
+    // BLACK_PPL_VIEWCULL=0 off
+    {
+        static const bool cull = !(getenv("BLACK_PPL_VIEWCULL") && getenv("BLACK_PPL_VIEWCULL")[0] == '0');
+        const float px = g_inv_p00, py = g_inv_p11;
+        if (cull && px > 0.0f && py > 0.0f) {
+            const float nx = 1.0f / sqrtf(1.0f + px * px), ny = 1.0f / sqrtf(1.0f + py * py);
+            int out = 0;
+            for (int i = 0; i < n;) {
+                const float *v = c[i].v.pos;
+                const float m = c[i].v.reach + (prev_of(c[i].v.wpos) >= 0 ? 3.0f : 1.0f);
+                // the distance outside each side plane (|x| = z * px, |y| = z * py) and behind the eye
+                const bool gone = v[2] < -m || (fabsf(v[0]) - v[2] * px) * nx > m || (fabsf(v[1]) - v[2] * py) * ny > m;
+                if (gone) c[i] = c[--n], out++;
+                else i++;
+            }
+            g_view_culled += out;
+        }
+    }
+    // owner: "can we allow more light to be rendered at the same time, theres lots of flickering": a steady light that
+    // lost its slot went dark at once (only a new one faded in). Now it fades out over ~8 frames, holding its slot
+    // meanwhile: the leaving lights are taken out of the picks here and added after them (lv_*)
+    static float leave_w[kVl][3], leave_fd[kVl];
+    static int leave_n;
+    ViewLight lv_v[kVl];
+    float lv_fd[kVl];
+    int lv_n = 0;
+    for (int q = 0; q < leave_n; q++) {
+        const float fd = leave_fd[q] - 0.125f;
+        for (int i = 0; i < n; i++) {
+            float dx = c[i].v.wpos[0] - leave_w[q][0], dy = c[i].v.wpos[1] - leave_w[q][1], dz = c[i].v.wpos[2] - leave_w[q][2];
+            if (!c[i].v.steady || dx * dx + dy * dy + dz * dz >= 0.25f) continue;
+            if (fd > 0.0f) lv_v[lv_n] = c[i].v, lv_fd[lv_n++] = fd; // (gone from the candidates: out at once)
+            c[i] = c[--n]; // faded out: not picked again this frame either
+            break;
+        }
+    }
     int prev_alive = 0; // steady lights picked last frame that are still here
     for (int i = 0; i < n; i++) {
         c[i].was = prev_of(c[i].v.wpos) >= 0;
@@ -3726,21 +3768,24 @@ void frame_world_lights()
             c[kept] = c[--n];
         }
     }
-    // two slots for steady lights (lamps, fires) and one for transient ones (gunfire, explosions, sparks): a burst
-    // of gunfire cannot push a lamp out (it went dark and came back); a group uses the other's slots it does not need
+    // separate slots for steady lights (lamps, bulbs, lamp halos, fires) and transient ones (gunfire, explosions,
+    // sparks). owner: "lots of flickering": the groups used each other's free slots, so a lamp sat in a transient slot
+    // while no gun fired and each shot put it out (back over 8 frames as the flash died). owner: "can we separate these
+    // slots ? like for sparks, gunfire and explosion they have their own slot and lamps have also their own separate slot"
     {
         int st_tot = 0, tr_tot = 0, st = 0, tr = 0;
         for (int i = 0; i < g_vl_n; i++) (g_vl[i].steady ? st_tot : tr_tot)++, (g_vl[i].steady ? st : tr)++;
         for (int i = 0; i < n; i++) (c[i].v.steady ? st_tot : tr_tot)++;
-        // 5 slots: 3 held for steady lights, 2 for transient ones (level 2: 4, the head lamp takes one)
-        // shader model 3: 32 slots, 24 held for steady lights, 6 for transient ones (the rest to either; was 12: 6 / 4)
+        // owner: "can we increase the limits to have at least more slots for the flashes ?": 2 in 5 for transient lights -
+        // shader model 3 32 slots: 20 steady / 12 transient (was 24 / 6, 2 to either); Wine's unrolled form 28 (was 12:
+        // 6 / 4, 2 to either): 17 / 11; shader model 2 5 slots: 3 / 2 (level 5: the head lamp takes one)
         const int slots = ppl_max_slots();
-        const int tr_keep = slots > 12 ? 6 : slots > 5 ? 4 : 2, st_keep = slots > 12 ? 24 : slots > 5 ? 6 : 3;
-        const int st_max = slots - (tr_tot < tr_keep ? tr_tot : tr_keep), tr_max = slots - (st_tot < st_keep ? st_tot : st_keep);
+        const int tr_max = slots > 5 ? slots * 2 / 5 : 2, st_max = slots - tr_max;
         // new steady lights: only into slots left free by ones that are gone, plus one at a refresh (every 45 frames) -
         // the set changes one light at a time (it swapped several at once: flicker)
         const int st_new_max = std::max(0, std::min(st_max, st_tot) - prev_alive) + (f % 45 == 0 ? 1 : 0);
         int st_new = 0;
+        bool fresh[kVl] = {}; // a steady light new to the picks this frame
         while (g_vl_n < slots && n > 0) {
             int best = -1;
             for (int i = 0; i < n; i++) {
@@ -3749,16 +3794,42 @@ void frame_world_lights()
                 if (best < 0 || c[i].score > c[best].score) best = i;
             }
             if (best < 0) break;
-            if (c[best].v.steady && !c[best].was) st_new++;
+            if (c[best].v.steady && !c[best].was) st_new++, fresh[g_vl_n] = true;
             (c[best].v.steady ? st : tr)++;
             g_vl[g_vl_n++] = c[best].v;
             c[best] = c[--n];
         }
+        // the steady lights picked last frame that lost their slot now (still candidates): they start leaving
+        for (int i = 0; i < n && lv_n < kVl; i++) {
+            if (!c[i].v.steady || !c[i].was) continue;
+            const int q = prev_of(c[i].v.wpos);
+            if (q >= 0 && prev_fade[q] > 0.125f) lv_v[lv_n] = c[i].v, lv_fd[lv_n++] = prev_fade[q] - 0.125f;
+        }
+        // room for them: a new steady light waits (it comes in once a leaving one is out); then gunfire / sparks keep
+        // their slots and the faintest leaving light goes out at once (counted: g_steady_cut)
+        while (g_vl_n + lv_n > slots) {
+            int w = -1;
+            for (int i = g_vl_n - 1; i >= 0 && w < 0; i--)
+                if (fresh[i]) w = i;
+            if (w >= 0) {
+                for (int i = w; i + 1 < g_vl_n; i++) g_vl[i] = g_vl[i + 1], fresh[i] = fresh[i + 1];
+                g_vl_n--;
+                continue;
+            }
+            int lo = 0;
+            for (int i = 1; i < lv_n; i++)
+                if (lv_fd[i] < lv_fd[lo]) lo = i;
+            lv_v[lo] = lv_v[lv_n - 1], lv_fd[lo] = lv_fd[lv_n - 1], lv_n--;
+            g_steady_cut++;
+        }
     }
+    const int main_n = g_vl_n;
+    for (int i = 0; i < lv_n; i++) g_vl[g_vl_n++] = lv_v[i];
+    g_steady_fading += lv_n;
     for (int i = 0; i < g_vl_n; i++)
         if (g_vl[i].spark) { g_spark_stat[1]++; break; }
     {   // steady picks that changed since the last frame (window glints flickering: log per second)
-        static float last_w[32][3];
+        static float last_w[kVl][3];
         static int last_n;
         int changed = 0;
         for (int i = 0; i < g_vl_n; i++) {
@@ -3777,12 +3848,14 @@ void frame_world_lights()
     }
     keep_ok = g_vl_n > 0;
     if (keep_ok) memcpy(keep_w, g_vl[0].wpos, 12);
-    float new_fade[32];
+    float new_fade[kVl];
+    leave_n = 0;
     for (int i = 0; i < g_vl_n; i++) {
         int q = prev_of(g_vl[i].wpos);
-        float fd = g_vl[i].steady ? std::fmin((q >= 0 ? prev_fade[q] : 0.0f) + 0.125f, 1.0f) : 1.0f;
+        float fd = i >= main_n ? lv_fd[i - main_n] : g_vl[i].steady ? std::fmin((q >= 0 ? prev_fade[q] : 0.0f) + 0.125f, 1.0f) : 1.0f;
         for (int k = 0; k < 3; k++) g_vl[i].col[k] *= fd;
         new_fade[i] = fd;
+        if (i >= main_n) memcpy(leave_w[leave_n], g_vl[i].wpos, 12), leave_fd[leave_n++] = fd;
     }
     for (int i = 0; i < g_vl_n; i++) memcpy(prev_w[i], g_vl[i].wpos, 12), prev_fade[i] = new_fade[i];
     prev_n = g_vl_n;
@@ -3887,8 +3960,8 @@ void frame_world_lights()
              g_vp_rows[2][1], g_vp_rows[2][2], g_vp_rows[2][3], g_vp_eye[0], g_vp_eye[1], g_vp_eye[2]);
         logf("[ppl] glows: %u sprites caught so far, %u glows made, %u alive now | lamps: %u cone meshes (%u textured rays), %u lamps | lamp map: %u lights", g_glow_stat[0], g_glow_stat[1],
              g_glow_stat[2], g_lamp_stat[0], g_lamp_stat[2], g_lamp_stat[1], g_map_lights);
-        logf("[ppl] sparks: player rounds %u, spark flashes made %u, frames a spark held a slot %u | steady lights newly picked %u",
-             (unsigned)g_ppl_player_shots, g_spark_stat[0], g_spark_stat[1], g_steady_swaps);
+        logf("[ppl] sparks: player rounds %u, spark flashes made %u, frames a spark held a slot %u | steady lights newly picked %u, fading out %u light-frames, out at once %u | out of view %u light-frames",
+             (unsigned)g_ppl_player_shots, g_spark_stat[0], g_spark_stat[1], g_steady_swaps, g_steady_fading, g_steady_cut, g_view_culled);
         {   // the steady picks now (kind, world position) - for the window glints
             char sb[400];
             int sw = snprintf(sb, sizeof sb, "[ppl] steady picks:");
@@ -4041,9 +4114,9 @@ bool g_ppl_ps_sm3, g_ppl_sm3_want;
 // 3 has no fixed-function fog). BLACK_PPL_SM3=0: the shader model 2 pass (5 lights, 3 on bump-mapped surfaces).
 bool ppl_sm3_on() { static const bool on = !(getenv("BLACK_PPL_SM3") && getenv("BLACK_PPL_SM3")[0] == '0'); return on && ppl_med(); }
 bool g_ppl_flat;
-int ppl_max_slots() // (shader model 3 was 12; 5: the test head lamp; the unrolled form: 4 + kFlatExtra, ppl_sm3_flat)
+int ppl_max_slots() // (shader model 3 was 12, then 32; 5: the test head lamp; the unrolled form: 3 + kFlatExtra, ppl_sm3_flat)
 {
-    const int sm3 = g_ppl_flat ? 4 + kFlatExtra : 32;
+    const int sm3 = 3 + (g_ppl_flat ? ppl_flat_extra() : kSm3Extra); // (the unrolled form: was 4 + - one light picked and never drawn)
     return ppl_sm3_on() ? (ppl_level() >= 5 ? sm3 - 1 : sm3) : (ppl_level() >= 5 ? 4 : 5);
 }
 // The CO-OP page's LIGHTING (owner): 0 OFF; 1 LOW = the 0.9.0 lighting (muzzle flashes - the player's, the
@@ -4109,11 +4182,11 @@ bool g_ls_hard; // v15f: slot 0 is the lamp and its sharp cube is ready (sampler
 }
 
 // The lamp (kLampLight, c134-c136): the strongest reflect-only light at the camera (g_vl is sorted by strength), not a
-// spark, within the lights the shader gets (slots + 29). -1: none.
+// spark, within the lights the shader gets (slots + kSm3Extra). -1: none.
 static int lamp_pick()
 {
     const int slots = ppl_level() >= 5 ? 2 : 3; // (as ppl_upload)
-    for (int i = 0; i < g_vl_n && i < slots + 29; i++)
+    for (int i = 0; i < g_vl_n && i < slots + kSm3Extra; i++)
         if (g_vl[i].spec_only && !g_vl[i].spark) return i;
     return -1;
 }
@@ -4515,10 +4588,11 @@ void ppl_upload(IDirect3DDevice9 *d)
     // after upload_ps_constants, which sends c0-c22 again on every draw.
     if (g_ppl_ps_sm3) { // ps_3_0: world lights 4-12 in c32-c40 (position, reach) / c41-c49 (colour), the fog switch c50
         // world lights 4-32: c70-c98 position + reach, c99-c127 colour, c128.x how many (the shader's loop stops there)
+        static_assert(kSm3Extra == 29, "c70-c128 hold 29 lights");
         float x[59][4] = {};
         int ne = 0;
-        for (int i = 0; i < 29; i++) x[i][3] = 1.0f;
-        for (int i = 0; i < 29 && slots + i < g_vl_n; i++, ne++) {
+        for (int i = 0; i < kSm3Extra; i++) x[i][3] = 1.0f;
+        for (int i = 0; i < kSm3Extra && slots + i < g_vl_n; i++, ne++) {
             const ViewLight &v = g_vl[slots + i];
             memcpy(x[i], v.pos, 12), x[i][3] = v.spec_only ? -v.reach : v.reach;
             x[29 + i][0] = v.col[0] * gain, x[29 + i][1] = v.col[1] * gain, x[29 + i][2] = v.col[2] * gain;
@@ -4568,7 +4642,7 @@ void ppl_upload(IDirect3DDevice9 *d)
         for (int s = 0; s < kLsN; s++) {
             const int vi = g_ls_vl[s];
             float id = -1.0f;
-            if (vi >= 0 && vi < g_vl_n) id = vi < slots ? 1.0f + vi : vi - slots < 29 ? 4.0f + (vi - slots) : -1.0f;
+            if (vi >= 0 && vi < g_vl_n) id = vi < slots ? 1.0f + vi : vi - slots < kSm3Extra ? 4.0f + (vi - slots) : -1.0f;
             const int cb = id >= 0 ? g_ls_cube[s] : -1;
             if (cb >= 0) memcpy(lw[3 + s], g_ls_pos[cb], 12), lw[3 + s][3] = g_ls_reach[cb];
             else lw[3 + s][3] = 1.0f;
@@ -4880,7 +4954,7 @@ const char *ppl_ps_decls(int mode)
         return "float4 pplTex : register(c23);\n"
                "float4 pplL[4] : register(c24);\n"
                "float4 pplC[4] : register(c28);\n"
-               "float4 pplL3[29] : register(c70);\n" // world lights 4-32: position, reach (ps_3_0)
+               "float4 pplL3[29] : register(c70);\n" // world lights 4-32: position, reach (ps_3_0; kSm3Extra)
                "float4 pplC3[29] : register(c99);\n" // their colour
                "float4 pplN : register(c128);\n"     // x: how many of them
                "float4 pplFog : register(c50);\n"   // x: the game's fog is on (shader model 3 has no fixed-function fog)
@@ -5021,7 +5095,11 @@ static std::string build_sm3(bool ultra)
         if (p != std::string::npos) s.insert(p, t);
         else logf("[ppl] shader model 3 light pass: the lamp's light has no place (check build_sm3)");
     }
-    // world lights 4-32 (no shadow): a real loop that stops at the count in use, each light only where it reaches
+    // world lights 4-32 (no shadow): a real loop that stops at the count in use, each light only where it reaches.
+    // Not more (owner: "more slots for the flashes", 2026-12-20): Microsoft's compiler reads a constant array at a loop
+    // index through a compare per element (no relative addressing in its pixel shaders) - with 37 lights (c137 up) the
+    // m5 corridor took 45.7 ms a frame against 9.95 (32 temporaries, was 30); unrolled, Windows' D3D9 refused the
+    // shader (CreatePixelShader failed: those surfaces washed out white). The flashes got more of the 32 instead
     s.insert(at, "    [loop] for (int lk = 0; lk < 29; lk++) {\n"
                  "      if (lk >= pplN.x) break;\n"
                  "      float3 L = pplL3[lk].xyz - P; float d2 = dot(L, L); float r2 = pplL3[lk].w * pplL3[lk].w;\n"
@@ -5167,6 +5245,12 @@ static std::string build_sm3(bool ultra)
 // DXVK: a 6.3 s freeze, then 1.7 s stalls). So this form draws kFlatExtra world lights past the 4 slots (ppl_max_slots
 // picks that many: the strongest; the 29 were ~3700 instructions) and no screen-space shadows (~2750); the soft cube
 // shadows stay.
+int ppl_flat_extra()
+{
+    static const int n = getenv("BLACK_PPL_FLAT_LIGHTS") ? std::max(0, std::min(atoi(getenv("BLACK_PPL_FLAT_LIGHTS")), kSm3Extra)) : kFlatExtra;
+    return n;
+}
+
 std::string ppl_sm3_flat(const std::string &lit)
 {
     std::string s = lit;
@@ -5177,7 +5261,7 @@ std::string ppl_sm3_flat(const std::string &lit)
         else if (must && miss++ < 3) logf("[ppl] unrolled light pass: a piece was not found (%.40s) - check ppl_sm3_flat", a);
     };
     char n[64];
-    snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", kFlatExtra);
+    snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", ppl_flat_extra());
     rep("[loop] for (int lk = 0; lk < 29; lk++) {\n", n, true);
     rep("ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit);", "ssv = 1;", s.find("pplDepth") != std::string::npos); // ULTRA only
     if (s.find("pplDepth") != std::string::npos) { // (the world light's and the lamp's too: no trace, no lamp weight)

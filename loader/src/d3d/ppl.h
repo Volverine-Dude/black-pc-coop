@@ -71,11 +71,14 @@ const char *ppl_ps_decls(int mode);    // 0 base, 1: world lights 4-5 in c19-c22
 const char *ppl_ps_epilogue(int mode);
 bool ppl_sm3_on();                     // BLACK_PPL_SM3 (default on): lit draws as a vs_3_0 / ps_3_0 pair
 int ppl_max_slots();
-constexpr int kFlatExtra = 8;          // ppl_sm3_flat: the world lights past the 4 slots in the unrolled light pass
+constexpr int kSm3Extra = 29;          // the ps_3_0 light pass: the world lights past the 4 slots (pplL3; 37 tried: build_sm3)
+constexpr int kVl = 3 + kSm3Extra;     // the world lights picked a frame at most (g_vl)
+constexpr int kFlatExtra = 25;         // ppl_sm3_flat: the world lights past the 4 slots in the unrolled light pass (was 8)
+int ppl_flat_extra();                  // that count (BLACK_PPL_FLAT_LIGHTS: a test, 0-29)
 extern int g_ppl_low_n; // LIGHTING LOW: the lights this lit draw's shader has room for (2 or 6)
 std::string ppl_low_epilogue(int lights, bool extra); // LIGHTING LOW's light pass
 std::string ppl_sm3_flat(const std::string &lit); // the ps_3_0 light pass for Wine's compiler (no loops, no texCUBElod)
-extern bool g_ppl_flat;                // the light passes are in that form (pshader.cpp): ppl_max_slots picks 4 + kFlatExtra
+extern bool g_ppl_flat;                // the light passes are in that form (pshader.cpp): ppl_max_slots picks 3 + kFlatExtra
 bool ppl_med();                       // the CO-OP page's LIGHTING is MED (2) or more                   // world-light slots this frame (12 with shader model 3, else 5)
 extern bool g_ppl_ps_sm3;
 extern bool g_ppl_sm3_want;            // this draw may take the ps_3_0 light pass (draw.cpp: its vs_3_0 build exists)             // the bound pixel shader is the ps_3_0 light pass (pshader.cpp) // reads `res`, t0, I.tc0, I.tc4

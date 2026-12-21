@@ -136,7 +136,7 @@ IDirect3DPixelShader9 *ps_host_shader()
             if (!ok) ok = sm3 = compile_cached(ppl_sm3_flat(lit), "nv2a_psh", {"ps_3_0"}, code, err2);
             if (ok) g_ppl_flat = true;
             static int nff;
-            if (nff++ < 3) logf("[ppl] ps_3_0 light pass, unrolled form (%d world lights past the slots): %s", kFlatExtra,
+            if (nff++ < 3) logf("[ppl] ps_3_0 light pass, unrolled form (%d world lights past the slots): %s", ppl_flat_extra(),
                                 ok ? "compiled" : err2.c_str());
         }
         static int nf3;
