@@ -1960,7 +1960,12 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
             const bool med = ppl_med();
             const float *cached = nullptr;
             if (vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx, med ? &cached : nullptr)) {
-                if (cached) ppl_glow_capture(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1);
+                if (cached) {
+                    ppl_glow_capture(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1);
+                    // props (ppl_shadow.cpp prop_capture): their places are kept and settled ones captured from the copy too
+                    // (ppl_capture_done is true for every draw not in world space - without this no prop ever cast)
+                    ppl_prop_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, cached, 16 * ctx.vs->num_elements, shadow_key);
+                }
                 return;
             }
         }

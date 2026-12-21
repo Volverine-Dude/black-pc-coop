@@ -33,10 +33,13 @@ bool ppl_inv_proj(float *inv_p00, float *inv_p11);      // 1 / P00, 1 / P11 of t
 bool ppl_camera_eye(float eye[3]);                       // the frame's camera position (world)
 bool ppl_world_to_picture(const float X[3], float out[2]);   // a world point -> fractions of the picture; false = behind / no rows
 bool ppl_draw_in_world_space();
+bool ppl_draw_model_to_world(float m[3][4]); // a draw in its own space (a prop): its model -> world rows (this frame's pinned camera only)
 // ppl_shadow.cpp
 void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
                  uint32_t stride_bytes, uint64_t key);
 bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int *pos = nullptr); // ppl_capture needs no vertices from this draw
+void ppl_prop_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
+                      uint32_t stride_bytes, uint64_t key); // only ppl_capture's prop part (a geometry-cache draw: the level part is done)
 bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach);
 bool ppl_shadow_bind(IDirect3DDevice9 *d, const float wpos[3]);
 void ppl_release_targets();
@@ -71,7 +74,7 @@ const char *ppl_ps_decls(int mode);    // 0 base, 1: world lights 4-5 in c19-c22
 const char *ppl_ps_epilogue(int mode);
 bool ppl_sm3_on();                     // BLACK_PPL_SM3 (default on): lit draws as a vs_3_0 / ps_3_0 pair
 int ppl_max_slots();
-constexpr int kSm3Extra = 29;          // the ps_3_0 light pass: the world lights past the 4 slots (pplL3; 37 tried: build_sm3)
+constexpr int kSm3Extra = 33;          // the ps_3_0 light pass: the world lights past the 4 slots (pplL3 29 + pplL4 4: build_sm3)
 constexpr int kVl = 3 + kSm3Extra;     // the world lights picked a frame at most (g_vl)
 constexpr int kFlatExtra = 25;         // ppl_sm3_flat: the world lights past the 4 slots in the unrolled light pass (was 8)
 int ppl_flat_extra();                  // that count (BLACK_PPL_FLAT_LIGHTS: a test, 0-29)

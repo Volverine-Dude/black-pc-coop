@@ -25,10 +25,13 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" volatile uint8_t g_fov_viewmodel; // fov.cpp: set while the first-person gun list draws
+
 namespace xd3d {
 namespace {
 
-constexpr uint32_t kMaxTris = 400000;  // 14.4 MB of float3 positions
+constexpr uint32_t kMaxTris = 500000;  // 18 MB of float3 positions (was 400000: props take up to kPropTris of it)
+constexpr uint32_t kPropTris = 100000; // the props' share (prop_capture): never what fills the cache for the level
 constexpr uint32_t kCube = 512;
 constexpr uint32_t kExpireFrames = 1800; // 30 s at 60 fps
 
@@ -36,6 +39,8 @@ struct Entry {
     uint32_t first_tri, tris;
     uint32_t last_seen;
     float lo[3], hi[3];
+    bool prop, dead; // a prop's piece (prop_capture); taken out (it moved, or went while in view): no longer drawn
+    uint64_t key;    // its key in g_entries (compact)
 };
 
 std::unordered_map<uint64_t, Entry> g_entries;
@@ -63,7 +68,7 @@ uint32_t g_cube_seq, g_cube_tris;    // the cache changes it was made from (g_ch
 // since then lies within its reach.
 struct Change {
     uint32_t seq;
-    const Entry *e;
+    float lo[3], hi[3]; // the piece's box (not the piece: compact frees pieces)
 };
 std::vector<Change> g_changed;          // in order of seq
 uint32_t g_change_seq, g_changed_base;  // a cube drawn before g_changed_base misses changes no longer listed
@@ -72,11 +77,30 @@ uint32_t g_change_seq, g_changed_base;  // a cube drawn before g_changed_base mi
 // before v15g)
 uint32_t g_draw_new[3], g_draw_stale[3], g_kept[3];
 
+// owner: "props like barrels, crates and such should cast hard shadows too": a rigid prop (its own model matrix, not
+// skinned) that has kept one place for 20 frames goes into the cache as world-space triangles; each place of a mesh is
+// its own piece (the same barrel mesh is drawn at many places). A prop moving never settles. A piece whose prop has
+// not been drawn for 6 frames while its place is in view within 15 m (blown up, moved away) is taken out: the cubes in
+// its reach are drawn again without it. Out of view it stays (the cache's 30 s, like level geometry).
+// BLACK_PPL_PROPSHADOWS=0 off
+struct PropInst {
+    float m[3][4];  // model -> world
+    uint32_t first, last; // the frames it was first (in this place, unbroken) and last drawn here
+    Entry *e;       // its piece once captured
+    bool tiny;      // under 0.5 m: casts nothing worth a piece (never captured)
+};
+std::unordered_map<uint64_t, std::vector<PropInst>> g_props; // by the mesh's draw key
+uint32_t g_prop_run, g_prop_streak, g_prop_seq, g_prop_caps_frame, g_prop_caps;
+uint32_t g_prop_stat[3]; // pieces captured, taken out, places seen
+uint32_t g_prop_tris;    // props' triangles in the cache now (kPropTris)
+
 void reset_cache(const char *why)
 {
     if (!g_entries.empty()) logf("[ppl] shadow cache cleared (%s): %zu pieces, %u triangles", why, g_entries.size(), g_used_tris);
     g_entries.clear();
     g_order.clear();
+    g_props.clear(); // (their pieces are gone)
+    g_prop_tris = 0;
     g_used_tris = 0;
     g_changed.clear();
     g_changed_base = ++g_change_seq; // every cube is stale
@@ -88,14 +112,14 @@ void note_change(const Entry *e)
         g_changed_base = g_changed[8191].seq + 1;
         g_changed.erase(g_changed.begin(), g_changed.begin() + 8192);
     }
-    g_changed.push_back({++g_change_seq, e});
+    g_changed.push_back({++g_change_seq, {e->lo[0], e->lo[1], e->lo[2]}, {e->hi[0], e->hi[1], e->hi[2]}});
 }
 
-bool box_in_reach(const Entry &e, const float wpos[3], float reach)
+bool box_in_reach(const float lo[3], const float hi[3], const float wpos[3], float reach)
 {
-    const float dx = std::fmax(std::fmax(e.lo[0] - wpos[0], 0.0f), wpos[0] - e.hi[0]);
-    const float dy = std::fmax(std::fmax(e.lo[1] - wpos[1], 0.0f), wpos[1] - e.hi[1]);
-    const float dz = std::fmax(std::fmax(e.lo[2] - wpos[2], 0.0f), wpos[2] - e.hi[2]);
+    const float dx = std::fmax(std::fmax(lo[0] - wpos[0], 0.0f), wpos[0] - hi[0]);
+    const float dy = std::fmax(std::fmax(lo[1] - wpos[1], 0.0f), wpos[1] - hi[1]);
+    const float dz = std::fmax(std::fmax(lo[2] - wpos[2], 0.0f), wpos[2] - hi[2]);
     return dx * dx + dy * dy + dz * dz <= reach * reach;
 }
 
@@ -106,7 +130,7 @@ bool cube_stale(uint32_t &seq, uint32_t &tris, int kind, const float wpos[3], fl
 {
     if (seq < g_changed_base) return true;
     for (size_t k = g_changed.size(); k-- > 0 && g_changed[k].seq > seq;)
-        if (box_in_reach(*g_changed[k].e, wpos, reach)) return true;
+        if (box_in_reach(g_changed[k].lo, g_changed[k].hi, wpos, reach)) return true;
     seq = g_change_seq;
     if (tris != g_used_tris) g_kept[kind]++, tris = g_used_tris;
     return false;
@@ -236,34 +260,92 @@ bool ppl_capture_done(const VertexShader *vs, uint32_t count, uint64_t key, int 
     return false;
 }
 
-void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
-                 uint32_t stride_bytes, uint64_t key)
+// The cache is append-only: a piece expired (level geometry unseen 30 s), taken out or of a prop left 50 m behind kept its
+// triangles until the cache filled and was emptied - and the props' share (kPropTris) filled in a minute of the m5
+// corridor, after which no prop cast. Before that, the pieces still in use are moved together (the CPU copy, then the
+// buffer in one write); the cubes stay as drawn (a prop dropped for its distance counts as a change in its reach). At
+// most every 10 s. True: room was made.
+static bool compact(uint32_t f)
 {
-    int pe = -1;
-    if (!conv || ppl_capture_done(vs, count, key, &pe) || pe < 0) return;
+    static uint32_t last;
+    if (last && f - last < 600) return false;
+    last = f;
+    float eye[3];
+    const bool have_eye = ppl_camera_eye(eye);
+    float *dst = nullptr;
+    if (!g_vb || FAILED(g_vb->Lock(0, 0, (void **)&dst, 0)) || !dst) return false;
+    const uint32_t before = g_used_tris, pbefore = g_prop_tris;
+    static std::vector<const Entry *> order;
+    static std::vector<uint64_t> gone;
+    order.clear(), gone.clear();
+    uint32_t at = 0, ptris = 0;
+    for (const Entry *ce : g_order) { // (in buffer order: a piece only moves down)
+        Entry *e = const_cast<Entry *>(ce);
+        bool keep = !e->dead && f - e->last_seen <= kExpireFrames;
+        if (keep && e->prop && have_eye) {
+            const float dx = std::fmax(std::fmax(e->lo[0] - eye[0], 0.0f), eye[0] - e->hi[0]);
+            const float dy = std::fmax(std::fmax(e->lo[1] - eye[1], 0.0f), eye[1] - e->hi[1]);
+            const float dz = std::fmax(std::fmax(e->lo[2] - eye[2], 0.0f), eye[2] - e->hi[2]);
+            if (dx * dx + dy * dy + dz * dz > 2500.0f) keep = false, note_change(e);
+        }
+        if (!keep) {
+            e->dead = true;
+            gone.push_back(e->key);
+            continue;
+        }
+        if (e->first_tri != at) memmove(&g_cpu_pos[(size_t)at * 9], &g_cpu_pos[(size_t)e->first_tri * 9], (size_t)e->tris * 36);
+        e->first_tri = at;
+        at += e->tris;
+        if (e->prop) ptris += e->tris;
+        order.push_back(e);
+    }
+    memcpy(dst, g_cpu_pos.data(), (size_t)at * 36);
+    g_vb->Unlock();
+    for (auto &kv : g_props) // their places forget the freed pieces (a prop back within 40 m settles and is taken again)
+        for (PropInst &q : kv.second)
+            if (q.e && q.e->dead) q.e = nullptr, q.first = f;
+    for (uint64_t k : gone) g_entries.erase(k);
+    g_order.assign(order.begin(), order.end());
+    g_used_tris = at, g_prop_tris = ptris;
+    logf("[ppl] shadow cache compacted: %u -> %u triangles (props %u -> %u), %zu pieces freed, %zu kept", before, at, pbefore, ptris, gone.size(), order.size());
+    return at < before;
+}
+
+// A piece into the cache: the draw's triangles, through `m` (model -> world) for a prop
+static Entry *add_piece(uint64_t key, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv, uint32_t stride_bytes,
+                        int pe, const float (*m)[4])
+{
     const uint32_t f = g_frame_count.load();
     static std::vector<uint32_t> tri;
-    static std::vector<uint32_t> list;
     triangulate(xprim, count, tri);
-    if (tri.empty()) return;
+    if (tri.empty()) return nullptr;
     uint32_t ntri = (uint32_t)tri.size() / 3;
-    if (ntri > 60000) return;
-    if (!ensure_vb()) return;
-    if (g_used_tris + ntri > kMaxTris) reset_cache("cache full");
+    if (ntri > 60000) return nullptr;
+    if (!ensure_vb()) return nullptr;
+    auto full = [&] { return g_used_tris + ntri > kMaxTris || (m && g_prop_tris + ntri > kPropTris); };
+    if (full() && compact(f) && !full()) {}
+    else if (full()) {
+        if (m) return nullptr; // (a prop never empties the cache: prop_capture holds a place of g_props)
+        reset_cache("cache full");
+    }
+    if (m) g_prop_tris += ntri;
     float *dst = nullptr;
-    if (FAILED(g_vb->Lock(g_used_tris * 36, ntri * 36, (void **)&dst, 0)) || !dst) return;
-    Entry e = {g_used_tris, ntri, f, {1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+    if (FAILED(g_vb->Lock(g_used_tris * 36, ntri * 36, (void **)&dst, 0)) || !dst) return nullptr;
+    Entry e = {g_used_tris, ntri, f, {1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, m != nullptr, false, key};
     uint32_t sf = stride_bytes / 4;
     if (g_cpu_pos.size() < (size_t)(g_used_tris + ntri) * 9) g_cpu_pos.resize((size_t)(g_used_tris + ntri) * 9);
     float *cpu = g_cpu_pos.data() + (size_t)g_used_tris * 9;
     for (uint32_t k = 0; k < tri.size(); k++) {
         uint32_t v = idx ? idx[tri[k]] - first : tri[k];
         const float *p = conv + (size_t)v * sf + pe * 4;
+        float w[3] = {p[0], p[1], p[2]};
+        if (m)
+            for (int c = 0; c < 3; c++) w[c] = m[c][0] * p[0] + m[c][1] * p[1] + m[c][2] * p[2] + m[c][3];
         for (int c = 0; c < 3; c++) {
-            dst[k * 3 + c] = p[c];
-            cpu[k * 3 + c] = p[c];
-            if (p[c] < e.lo[c]) e.lo[c] = p[c];
-            if (p[c] > e.hi[c]) e.hi[c] = p[c];
+            dst[k * 3 + c] = w[c];
+            cpu[k * 3 + c] = w[c];
+            if (w[c] < e.lo[c]) e.lo[c] = w[c];
+            if (w[c] > e.hi[c]) e.hi[c] = w[c];
         }
     }
     g_vb->Unlock();
@@ -271,6 +353,142 @@ void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, ui
     auto ins = g_entries.emplace(key, e);
     g_order.push_back(&ins.first->second); // unordered_map nodes keep their addresses on rehash
     note_change(&ins.first->second);
+    return &ins.first->second;
+}
+
+// Once a frame (the frame's first prop draw): pieces whose prop went while in view are taken out; places not seen for a
+// while are forgotten
+static void props_frame(uint32_t f)
+{
+    g_prop_streak = g_prop_run + 1 == f ? g_prop_streak + 1 : 0; // frames in a row with props drawn (no pause, no load)
+    g_prop_run = f;
+    float rows[3][4], inv[2];
+    const bool view = g_prop_streak >= 8 && ppl_world_rows(rows, inv);
+    for (auto it = g_props.begin(); it != g_props.end();) {
+        auto &v = it->second;
+        for (size_t i = 0; i < v.size();) {
+            PropInst &p = v[i];
+            bool drop = false;
+            if (!p.e) drop = f - p.last > 120;
+            else if (f - p.last > kExpireFrames) drop = true; // its piece expires in the cache
+            else if (view && f - p.last > 6) {
+                const Entry &e = *p.e;
+                const float c[3] = {(e.lo[0] + e.hi[0]) * 0.5f, (e.lo[1] + e.hi[1]) * 0.5f, (e.lo[2] + e.hi[2]) * 0.5f};
+                const float r = 0.5f * sqrtf((e.hi[0] - e.lo[0]) * (e.hi[0] - e.lo[0]) + (e.hi[1] - e.lo[1]) * (e.hi[1] - e.lo[1]) +
+                                             (e.hi[2] - e.lo[2]) * (e.hi[2] - e.lo[2]));
+                float vw[3];
+                if (ppl_world_to_view(c, vw) && vw[2] - r > 0.5f && vw[2] < 15.0f && fabsf(vw[0]) + r < vw[2] * inv[0] && fabsf(vw[1]) + r < vw[2] * inv[1]) {
+                    p.e->dead = true;
+                    note_change(p.e);
+                    g_prop_stat[1]++;
+                    drop = true;
+                }
+            }
+            if (drop) v[i] = v.back(), v.pop_back();
+            else i++;
+        }
+        if (v.empty()) it = g_props.erase(it);
+        else ++it;
+    }
+    static uint32_t next;
+    if (f >= next) {
+        if (next) logf("[ppl] prop shadows in the last minute: %u pieces captured, %u taken out, %u new places; now %zu meshes, %u of %u triangles", g_prop_stat[0],
+                       g_prop_stat[1], g_prop_stat[2], g_props.size(), g_prop_tris, kPropTris);
+        memset(g_prop_stat, 0, sizeof g_prop_stat);
+        next = f + 3600;
+    }
+}
+
+// A draw not in world space: a rigid prop's place is tracked (and its piece captured once it has settled). False: not a
+// prop - the level path decides.
+static bool prop_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
+                         uint32_t stride_bytes, uint64_t key)
+{
+    static const bool off = getenv("BLACK_PPL_PROPSHADOWS") && getenv("BLACK_PPL_PROPSHADOWS")[0] == '0';
+    if (off || !ppl_med() || !vs || count < 3) return false;
+    if (g_fov_viewmodel) return true; // the first-person gun and arms (they follow the camera)
+    const uint32_t *rs = render_state();
+    if (rs[XRS_ALPHABLENDENABLE] || !rs[XRS_ZWRITEENABLE]) return false;
+    int pe = -1;
+    for (uint32_t i = 0; i < vs->num_elements; i++) {
+        if (vs->elements[i].reg == 1 || vs->elements[i].reg == 4) return false; // skinned (blend weights / indices): characters
+        if (vs->elements[i].reg == 0) pe = vs->elements[i].xtype == 0x32 || vs->elements[i].xtype == 0x42 ? (int)i : -2;
+    }
+    if (pe < 0 || ppl_draw_in_world_space()) return false;
+    float m[3][4];
+    if (!ppl_draw_model_to_world(m)) return true;
+    const float s = sqrtf(m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]);
+    if (!(s > 0.25f && s < 4.0f)) return true; // the sky (thousands of times bigger), squashed effects
+    float eye[3];
+    if (!ppl_camera_eye(eye)) return true;
+    const float ex = m[0][3] - eye[0], ey = m[1][3] - eye[1], ez = m[2][3] - eye[2];
+    if (ex * ex + ey * ey + ez * ez < 2.25f) return true; // at the camera: the first-person gun and arms
+    // within 40 m of the camera: the game draws props across the whole level (the m5 corridor: ~1200 pieces a minute
+    // from everywhere filled the cache's 400k triangles twice in 3 minutes)
+    if (ex * ex + ey * ey + ez * ez > 1600.0f) return true;
+    const uint32_t f = g_frame_count.load();
+    if (g_prop_run != f) props_frame(f);
+    auto &v = g_props[key];
+    PropInst *p = nullptr;
+    for (PropInst &q : v) {
+        bool same = true;
+        for (int i = 0; i < 3 && same; i++)
+            for (int j = 0; j < 4 && same; j++) same = fabsf(q.m[i][j] - m[i][j]) < (j == 3 ? 0.03f : 0.01f);
+        if (same) { p = &q; break; }
+    }
+    if (!p) {
+        if (v.size() < 64) v.push_back({{}, f, f, nullptr, false}), memcpy(v.back().m, m, sizeof m), g_prop_stat[2]++;
+        return true;
+    }
+    if (f - p->last > 3) p->first = f; // away meanwhile: settles again
+    p->last = f;
+    if (p->e) {
+        if (f - p->e->last_seen > kExpireFrames) note_change(p->e); // back: the cubes drawn meanwhile lack it
+        p->e->last_seen = f;
+        return true;
+    }
+    if (p->tiny || f - p->first < 20) return true;
+    { // its size (world): small things (bolts, cans, shells) are left out
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        const uint32_t sf = stride_bytes / 4;
+        for (uint32_t k = 0; k < count; k++) {
+            const float *q = conv + (size_t)(idx ? idx[k] - first : k) * sf + pe * 4;
+            for (int c = 0; c < 3; c++) {
+                const float w = m[c][0] * q[0] + m[c][1] * q[1] + m[c][2] * q[2] + m[c][3];
+                lo[c] = std::fmin(lo[c], w), hi[c] = std::fmax(hi[c], w);
+            }
+        }
+        if (std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) < 0.5f) {
+            p->tiny = true;
+            return true;
+        }
+    }
+    if (g_prop_caps_frame != f) g_prop_caps_frame = f, g_prop_caps = 0;
+    if (g_prop_caps >= 8) return true; // (a room full of props: spread over a few frames)
+    g_prop_caps++;
+    p->e = add_piece(key ^ 0x9E3779B97F4A7C15ull * ++g_prop_seq, xprim, idx, count, first, conv, stride_bytes, pe, m);
+    if (p->e) {
+        g_prop_stat[0]++;
+        static uint32_t logged;
+        if (logged++ < 30)
+            logf("[ppl] prop shadow: piece at %.1f %.1f %.1f, %u triangles, %.1f x %.1f x %.1f m", m[0][3], m[1][3], m[2][3], p->e->tris, p->e->hi[0] - p->e->lo[0],
+                 p->e->hi[1] - p->e->lo[1], p->e->hi[2] - p->e->lo[2]);
+    }
+    return true;
+}
+
+void ppl_prop_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
+                      uint32_t stride_bytes, uint64_t key)
+{
+    if (conv) prop_capture(vs, xprim, idx, count, first, conv, stride_bytes, key);
+}
+
+void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
+                 uint32_t stride_bytes, uint64_t key)
+{
+    int pe = -1;
+    if (!conv || prop_capture(vs, xprim, idx, count, first, conv, stride_bytes, key) || ppl_capture_done(vs, count, key, &pe) || pe < 0) return;
+    add_piece(key, xprim, idx, count, first, conv, stride_bytes, pe, nullptr);
 }
 
 // Renders the level cache's pieces within `reach` of `wpos` into a distance cube (shared by the strongest light's cube and
@@ -314,11 +532,12 @@ static uint32_t render_into(IDirect3DCubeTexture9 *cube, IDirect3DSurface9 *dept
     static std::vector<std::pair<uint32_t, uint32_t>> run;
     run.clear();
     for (const Entry *e : g_order) {
-        if (f - e->last_seen > kExpireFrames) continue;
+        if (e->dead || f - e->last_seen > kExpireFrames) continue;
         float dx = std::fmax(std::fmax(e->lo[0] - wpos[0], 0.0f), wpos[0] - e->hi[0]);
         float dy = std::fmax(std::fmax(e->lo[1] - wpos[1], 0.0f), wpos[1] - e->hi[1]);
         float dz = std::fmax(std::fmax(e->lo[2] - wpos[2], 0.0f), wpos[2] - e->hi[2]);
         if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+        if (e->prop && dx * dx + dy * dy + dz * dz < 0.09f) continue; // the light's own fixture (a lamp drawn as a prop): it would shade everything
         if (!run.empty() && run.back().first + run.back().second == e->first_tri) run.back().second += e->tris;
         else run.push_back({e->first_tri, e->tris});
         tris += e->tris;
@@ -409,7 +628,7 @@ static uint32_t sealed_cpu_pct(const float wpos[3])
     const float *vb = g_cpu_pos.data();
     if (g_cpu_pos.size() < (size_t)g_used_tris * 9) return 0;
     for (const Entry *e : g_order) {
-        if (f - e->last_seen > kExpireFrames) continue;
+        if (e->prop || f - e->last_seen > kExpireFrames) continue; // (level geometry: a lamp on a crate is not sealed in)
         float dx = std::fmax(std::fmax(e->lo[0] - wpos[0], 0.0f), wpos[0] - e->hi[0]);
         float dy = std::fmax(std::fmax(e->lo[1] - wpos[1], 0.0f), wpos[1] - e->hi[1]);
         float dz = std::fmax(std::fmax(e->lo[2] - wpos[2], 0.0f), wpos[2] - e->hi[2]);
