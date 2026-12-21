@@ -1953,9 +1953,17 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         uint32_t mn, mx;
         index_range(pIndexData, VertexCount, &mn, &mx);
         const uint64_t shadow_key = ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount;
-        // LIGHTING LOW only needs the vertices of a piece its shadows have not seen; MED and up read them at every draw
+        // The geometry cache: LIGHTING only needs the vertices of a piece its shadows have not seen; MED and up also run
+        // their glow / bulb / light-cone checks on every draw's vertices - from the cache entry's CPU copy, no conversion
         // (a draw with body blood's pick takes the converted path below: the pick redraws those vertices)
-        if (!ppl_med() && !g_pick_this && !g_bake_this && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !debug_frame_active() && vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx)) return;
+        if (!g_pick_this && !g_bake_this && !debug_frame_active() && ppl_capture_done(ctx.vs, VertexCount, shadow_key)) {
+            const bool med = ppl_med();
+            const float *cached = nullptr;
+            if (vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx, med ? &cached : nullptr)) {
+                if (cached) ppl_glow_capture(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1);
+                return;
+            }
+        }
         if (getenv("BLACK_LOD_PROBE") && blood_skinned(ctx.vs)) {   // tests: skinned vertices and draws per 300 frames (LOD on / off)
             static uint64_t verts, draws;
             static uint32_t lastf;

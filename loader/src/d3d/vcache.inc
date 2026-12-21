@@ -7,10 +7,14 @@
 // address would have drawn the old one's buffer for up to 3 frames. While level files are read and for kVcLoadFrames
 // after (g_level_io_frame, kernel/k_file.cpp) every piece is hashed at every draw again; after a pause in level drawing
 // (a load screen) the cache starts again.
-// BLACK_VCACHE=0 turns it off. Not used with LIGHTING at MED or more (which reads the converted vertices of every draw).
+// BLACK_VCACHE=0 turns it off. With LIGHTING at MED or more, whose glow / bulb / light-cone checks read the converted
+// vertices of every draw, an entry also keeps a CPU copy of them (vc_draw's cpu_out): the checks read that copy and the draw
+// takes the static buffer, instead of every vertex being converted and sent again each frame (BLACK_VCACHE_PPL=0: those
+// levels draw the old way, for comparisons).
 
 struct VcVerts {
     IDirect3DVertexBuffer9 *vb = nullptr;
+    std::vector<float> cpu; // the converted vertices, kept for the lighting's checks (LIGHTING MED and up)
     uint64_t hash = 0;
     uint32_t stable = 0, changes = 0, checked = ~0u, retry = 0, bytes = 0;
     bool seen = false;
@@ -65,8 +69,10 @@ void vc_clear()
     g_vc_bytes = 0;
 }
 
-// Draws from the cache. False: the caller draws the old way.
-bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16_t *idx, uint32_t mn, uint32_t mx)
+// Draws from the cache. False: the caller draws the old way. cpu_out (LIGHTING MED and up): the entry keeps a CPU copy of
+// its converted vertices (16 bytes an element, vertex mn first) and *cpu_out points at it after a cached draw.
+bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16_t *idx, uint32_t mn, uint32_t mx,
+             const float **cpu_out = nullptr)
 {
     static const bool off = [] {
         const char *e = getenv("BLACK_VCACHE");
@@ -75,7 +81,14 @@ bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16
         return o;
     }();
     const uint32_t ne = vs->num_elements;
-    if (off || !ne || ne >= 16 || mx < mn) return false;
+    static const bool ppl_off = [] {
+        const char *e = getenv("BLACK_VCACHE_PPL");
+        bool o = e && e[0] == '0';
+        if (o) logf("[draw] geometry cache: not used with LIGHTING MED and up (BLACK_VCACHE_PPL=0)");
+        return o;
+    }();
+    if (cpu_out) *cpu_out = nullptr;
+    if (off || (cpu_out && ppl_off) || !ne || ne >= 16 || mx < mn) return false;
     const Prim p = conv_prim(xprim, nidx);
     if (!p.count) return true;
     const uint32_t count = mx - mn + 1, stride = 16 * ne, frame = g_frame_count.load(std::memory_order_relaxed);
@@ -132,11 +145,19 @@ bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16
                     v.vb->Release();
                     v.vb = nullptr;
                     g_vc_bytes -= v.bytes;
+                    v.bytes = 0;
+                    std::vector<float>().swap(v.cpu);
                 }
             }
         }
     }
     if (v.stable < kVcReady) return false;
+    if (cpu_out && v.vb && v.cpu.empty()) { // made before the lighting needed a copy (LIGHTING raised in the menus): again
+        v.vb->Release();
+        v.vb = nullptr;
+        g_vc_bytes -= v.bytes;
+        v.bytes = 0;
+    }
 
     // the indices, rebased to the first vertex (exact: their hash is part of the key)
     const uint64_t ikey = vc_mix(vc_mix(vc_hash(idx, nidx * 2), (uint64_t)mn << 32 | nidx), xprim);
@@ -178,8 +199,13 @@ bool vc_draw(const VertexShader *vs, uint32_t xprim, uint32_t nidx, const uint16
         vb->Unlock();
         v.vb = vb;
         v.bytes = count * stride;
+        if (cpu_out) {
+            v.cpu.assign(g_conv.begin(), g_conv.begin() + (size_t)count * ne * 4);
+            v.bytes += count * stride; // the copy counts against the cache's size too
+        }
         g_vc_bytes += v.bytes;
     }
+    if (cpu_out) *cpu_out = v.cpu.data();
     perf::add_draw(count, 0);
     set_decl(d, decl_for(vs));
     d->SetStreamSource(0, v.vb, 0, stride); // every time: the ...UP draws unbind both
