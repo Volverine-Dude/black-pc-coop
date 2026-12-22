@@ -1234,6 +1234,8 @@ uint32_t g_steady_fading, g_steady_cut; // light-frames spent fading out of a sl
 constexpr float kSwapStep = 1.0f / 24.0f;
 int g_lamp_cur = -1;     // the lamp this frame (lamp_pick), -1: none
 float g_lamp_fade;       // its share, 0-1
+int g_lamp_old = -1;     // the lamp it took over from, fading out meanwhile (lamp_old_pick), -1: none
+float g_lamp2_fade;      // its share, 0-1 (g_lamp_fade + g_lamp2_fade = 1 during a change)
 float g_sh_fade = 1.0f;  // slot 1's shadow, 0-1
 uint32_t g_lamp_changes, g_shadow_changes;
 double g_lamp_fade_sum, g_sh_fade_sum; uint32_t g_fade_frames; // (per-second log: their mean share) // the lamp (lamp_pick: characters' lamp light, its hard shadows) / slot 1's shadowed light: picked anew (per-second log)
@@ -3895,32 +3897,41 @@ void frame_world_lights()
     }
     for (int i = 0; i < g_vl_n; i++) memcpy(prev_w[i], g_vl[i].wpos, 12), prev_fade[i] = new_fade[i];
     prev_n = g_vl_n;
-    {   // the lamp (kLampLight, its hard shadows): held on, faded at a change (g_lamp_fade)
-        static float cur_w[3];
-        static bool have;
+    {   // the lamp (kLampLight: characters' lamp light, the bumps' relief): held on; a lamp 2.5x stronger takes over
+        // while the old one fades out at the same time (g_lamp_old / g_lamp2_fade - owner on -262: "the shadows still
+        // flickers and light still swap": the old one faded out first, then the new one in, so the light dipped at every
+        // lamp passed - 40 changes on the corridor route), and each is held 1.5 s at least (it went back and forth)
+        static float cur_w[3], old_w[3];
+        static bool have, have_old;
+        static uint32_t held;
         auto strength = [](const ViewLight &v) {
             return (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * v.reach * v.reach / std::fmax(v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2], 1.0f);
         };
         const int best = lamp_best();
         const int lim = (ppl_level() >= 5 ? 2 : 3) + kSm3Extra;
-        int ci = -1;
-        for (int i = 0; have && i < g_vl_n && i < lim && ci < 0; i++) {
-            const float dx = g_vl[i].wpos[0] - cur_w[0], dy = g_vl[i].wpos[1] - cur_w[1], dz = g_vl[i].wpos[2] - cur_w[2];
-            if (g_vl[i].spec_only && !g_vl[i].spark && dx * dx + dy * dy + dz * dz < 0.25f) ci = i;
-        }
-        static bool leaving;
-        if (ci >= 0 && best >= 0 && best != ci && strength(g_vl[best]) > 2.5f * strength(g_vl[ci])) leaving = true; // fading out first
-        if (ci < 0) g_lamp_fade = 0.0f; // gone (it faded as it left its slot): the strongest comes in
-        else if (leaving) g_lamp_fade -= kSwapStep;
-        else g_lamp_fade = std::fmin(g_lamp_fade + kSwapStep, 1.0f);
-        if (ci < 0 || g_lamp_fade <= 0.0f) {
-            leaving = false;
-            ci = best, g_lamp_fade = 0.0f;
+        auto find = [&](const float *w) {
+            for (int i = 0; i < g_vl_n && i < lim; i++) {
+                const float dx = g_vl[i].wpos[0] - w[0], dy = g_vl[i].wpos[1] - w[1], dz = g_vl[i].wpos[2] - w[2];
+                if (g_vl[i].spec_only && !g_vl[i].spark && dx * dx + dy * dy + dz * dz < 0.25f) return i;
+            }
+            return -1;
+        };
+        int ci = have ? find(cur_w) : -1, oi = have_old ? find(old_w) : -1;
+        held++;
+        if (ci < 0) { // gone (it faded as it left its slot): the strongest comes in
+            ci = best, g_lamp_fade = 0.0f, held = 0;
             if (ci >= 0) memcpy(cur_w, g_vl[ci].wpos, 12);
+        } else if (best >= 0 && best != ci && held >= 90 && oi < 0 && strength(g_vl[best]) > 2.5f * strength(g_vl[ci])) {
+            memcpy(old_w, cur_w, 12), oi = ci, g_lamp2_fade = g_lamp_fade; // the old one fades out from where it is
+            memcpy(cur_w, g_vl[best].wpos, 12), ci = best, g_lamp_fade = 0.0f, held = 0;
         }
-        have = ci >= 0;
-        g_lamp_cur = ci;
-        if (ci >= 0) g_lamp_fade_sum += g_lamp_fade, g_sh_fade_sum += std::fmax(g_sh_fade, 0.0f), g_fade_frames++;
+        g_lamp2_fade = oi >= 0 && oi != ci ? std::fmax(g_lamp2_fade - kSwapStep, 0.0f) : 0.0f;
+        if (g_lamp2_fade <= 0.0f) oi = -1;
+        // (the unrolled form - Wine - has one lamp: the new one waits until the old one is out, as before)
+        g_lamp_fade = ci < 0 ? 0.0f : g_ppl_flat && oi >= 0 ? 0.0f : std::fmin(g_lamp_fade + kSwapStep, 1.0f);
+        have = ci >= 0, have_old = oi >= 0;
+        g_lamp_cur = ci, g_lamp_old = oi;
+        if (ci >= 0) g_lamp_fade_sum += g_lamp_fade + g_lamp2_fade, g_sh_fade_sum += std::fmax(g_sh_fade, 0.0f), g_fade_frames++;
     }
     {   // owner: "the light still come on and off ... it make the shadows flickers because it constantly switch between lights"
         static float lw[3], sw[3];
@@ -4300,6 +4311,7 @@ static int lamp_best()
 }
 // the lamp this frame (frame_world_lights: held on, faded at a change - g_lamp_fade)
 static int lamp_pick() { return g_lamp_cur < g_vl_n ? g_lamp_cur : -1; }
+static int lamp_old_pick() { return g_lamp_old < g_vl_n && g_lamp2_fade > 0.0f ? g_lamp_old : -1; } // (fading out)
 
 static void lamp_cubes_pick()
 {
@@ -4310,7 +4322,9 @@ static void lamp_cubes_pick()
     g_ls_hard = false;
     if (off || !ppl_sm3_on()) return;
     const uint32_t f = g_frame_count.load();
-    const int lsn = ppl_ultra_shader() ? kLsN - 1 : kLsN; // ULTRA: sampler 15 holds the scene depth
+    // ULTRA: sampler 15 holds the scene depth (9); with the shadow mask the lit shader reads no cube: all 10, in a stable set
+    const bool mask = ppl_ultra_shader() && ppl_mask_on();
+    const int lsn = ppl_ultra_shader() && !mask ? kLsN - 1 : kLsN;
     int cand[kLsN];
     float cd[kLsN];
     int nc = 0;
@@ -4334,7 +4348,61 @@ static void lamp_cubes_pick()
         }
         lst[at] = i;
     }
-    {
+    // the shadow mask (ULTRA): a stable set (owner on -262: "the shadows still flickers and light still swap" - the nearest 9
+    // were picked anew each frame: a lamp walked past lost its wall test and its shadows at once, and gunfire took up to 3
+    // of them in fights, pushing lamps out on every burst). Now 8 places for steady lights, 2 for gunfire / sparks /
+    // explosions; a tested lamp counts as 1.4x nearer (it stays until another is clearly nearer), and one that is to go
+    // fades out (24 frames) while it keeps its place - the new one comes in after it (fading in)
+    static float ms_w[kLsN][3], ms_f[kLsN];
+    static bool ms_out[kLsN];
+    static int ms_n;
+    float ms_fade_of[kVl];
+    for (int i = 0; i < kVl; i++) ms_fade_of[i] = 1.0f;
+    if (mask) {
+        auto at_of = [&](const float *w) {
+            for (int i = 0; i < g_vl_n; i++) {
+                const float dx = g_vl[i].wpos[0] - w[0], dy = g_vl[i].wpos[1] - w[1], dz = g_vl[i].wpos[2] - w[2];
+                if (g_vl[i].steady && dx * dx + dy * dy + dz * dz < 0.25f) return i;
+            }
+            return -1;
+        };
+        const int cap = std::max(0, lsn - 2 - nc); // steady places (the lamp has slot 0)
+        bool was[kVl] = {};
+        for (int k = 0; k < ms_n; k++) {
+            const int i = at_of(ms_w[k]);
+            if (i >= 0 && !ms_out[k]) was[i] = true;
+        }
+        float key[kVl];
+        for (int k = 0; k < nst; k++) {
+            const float *q = g_vl[st[k]].pos;
+            key[k] = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) * (was[st[k]] ? 0.5f : 1.0f);
+        }
+        for (int k = 1; k < nst; k++) // (by the biased distance)
+            for (int j = k; j > 0 && key[j - 1] > key[j]; j--) std::swap(key[j - 1], key[j]), std::swap(st[j - 1], st[j]);
+        bool want[kVl] = {};
+        for (int k = 0; k < nst && k < cap; k++) want[st[k]] = true;
+        float nw[kLsN][3], nf[kLsN];
+        bool nout[kLsN];
+        int nn = 0;
+        bool placed[kVl] = {};
+        for (int k = 0; k < ms_n && nn < cap; k++) { // the set so far: kept (fading in), or going (fading out)
+            const int i = at_of(ms_w[k]);
+            if (i < 0 || i == lamp || placed[i]) continue; // (gone: its light already faded out of its slot)
+            const bool out = ms_out[k] || !want[i];
+            const float fd = out ? ms_f[k] - kSwapStep : std::fmin(ms_f[k] + kSwapStep, 1.0f);
+            if (fd <= 0.0f) continue;
+            memcpy(nw[nn], g_vl[i].wpos, 12), nf[nn] = fd, nout[nn++] = out, placed[i] = true;
+        }
+        for (int k = 0; k < nst && nn < cap; k++) // new ones, nearest first, into the places left
+            if (want[st[k]] && !placed[st[k]]) memcpy(nw[nn], g_vl[st[k]].wpos, 12), nf[nn] = kSwapStep, nout[nn++] = false, placed[st[k]] = true;
+        memcpy(ms_w, nw, sizeof nw), memcpy(ms_f, nf, sizeof nf), memcpy(ms_out, nout, sizeof nout), ms_n = nn;
+        for (int k = 0; k < ms_n && nc < lsn; k++) {
+            const int i = at_of(ms_w[k]);
+            if (i >= 0) ms_fade_of[i] = ms_f[k], cand[nc] = i, cd[nc++] = 0.0f;
+        }
+        for (int ti = 0; ti < ntr && ti < 2 && nc < lsn; ti++) cand[nc] = tr[ti], cd[nc++] = 0.0f;
+    } else {
+        ms_n = 0;
         const int tr_n = std::min(ntr, 3), st_n = std::min(nst, lsn - nc - tr_n);
         int si = 0, ti = 0;
         while (si < st_n && nc < lsn) cand[nc] = st[si++], cd[nc++] = 0.0f;
@@ -4389,6 +4457,7 @@ static void lamp_cubes_pick()
                 if (dx * dx + dy * dy + dz * dz < 0.25f) fd = pf[k];
             }
             fd = std::fmin(fd + kSwapStep, 1.0f);
+            if (mask && g_ls_vl[q] != lamp) fd = g_vl[g_ls_vl[q]].steady ? ms_fade_of[g_ls_vl[q]] : 1.0f; // (the stable set's own fade)
             g_ls_fade[q] = fd;
             memcpy(nw[nn], w, 12), nf[nn++] = fd;
         }
@@ -4439,7 +4508,10 @@ void ppl_frame_prepare(const VertexShader *vs)
     g_vp_pin = f;
     frame_world_lights();
     static const bool off = getenv("BLACK_PPL_SHADOWS") && getenv("BLACK_PPL_SHADOWS")[0] == '0';
-    if (!off && g_vl_n && !g_vl[0].spark) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
+    // ULTRA with the shadow mask: the cube only for gunfire and explosions (the lamps' shadows are the mask's, each its own;
+    // a lamp in slot 1 swapped the cube from lamp to lamp and to every burst of gunfire and back - 53 times on the corridor route)
+    const bool cube_flash_only = ppl_ultra_shader() && ppl_mask_on();
+    if (!off && g_vl_n && !g_vl[0].spark && !(cube_flash_only && g_vl[0].steady)) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
     if (!off) lamp_cubes_pick();
     mask_frame();
 }
@@ -4842,14 +4914,16 @@ void ppl_upload(IDirect3DDevice9 *d)
         static const float envdbg = env_f("BLACK_PPL_ENVDBG", 0.0f);
         float lm[3][4] = {{0, 0, 0, 1.0f}, {-1.0f, 0, 0, envdbg}, {}};
         const ViewLight *cast = nullptr;
-        const int li = lamp_pick();
+        int li = lamp_pick();
+        float lfade = g_lamp_fade;
+        if (g_ppl_flat && lamp_old_pick() >= 0) li = lamp_old_pick(), lfade = g_lamp2_fade; // (one lamp: the old one while it fades out)
         if (li >= 0) {
             const ViewLight &v = g_vl[li];
             memcpy(lm[0], v.pos, 12), lm[0][3] = v.reach;
             lm[1][0] = li < slots ? 1.0f + li : 4.0f + (li - slots);
-            lm[1][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain * g_lamp_fade;
+            lm[1][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain * lfade;
             lm[1][2] = g_ls_vl[0] != li || g_ls_cube[0] < 0 ? 0.0f : 2.0f / (g_ls_hard ? (float)ppl_lamp_hard_res() : 256.0f); // its texel (m a metre)
-            for (int q = 0; q < 3; q++) lm[2][q] = v.col[q] * gain * g_lamp_fade;
+            for (int q = 0; q < 3; q++) lm[2][q] = v.col[q] * gain * lfade;
             cast = &v;
         }
         static float cast_w[3] = {1e9f, 1e9f, 1e9f};
@@ -4861,6 +4935,18 @@ void ppl_upload(IDirect3DDevice9 *d)
                  sqrtf(lm[0][0] * lm[0][0] + lm[0][1] * lm[0][1] + lm[0][2] * lm[0][2]), lm[1][2] > 0 ? "on" : "off (no cube)");
         }
         send_consts(d, true, 134, &lm[0][0], 3);
+        {   // c45-c47 the lamp it took over from, fading out (kLampLight2; no hard cube of its own)
+            float l2[3][4] = {{0, 0, 0, 1.0f}, {-1.0f, 0, 0, 0}, {}};
+            const int lo = lamp_old_pick();
+            if (lo >= 0) {
+                const ViewLight &v = g_vl[lo];
+                memcpy(l2[0], v.pos, 12), l2[0][3] = v.reach;
+                l2[1][0] = lo < slots ? 1.0f + lo : 4.0f + (lo - slots);
+                l2[1][1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain * g_lamp2_fade;
+                for (int q = 0; q < 3; q++) l2[2][q] = v.col[q] * gain * g_lamp2_fade;
+            }
+            send_consts(d, true, 45, &l2[0][0], 3);
+        }
         const float fog[4] = {render_state()[XRS_FOGENABLE] ? 1.0f : 0.0f, 0, 0, 0};
         send_consts(d, true, 50, fog, 1);
         float us[2][4] = {};
@@ -5233,7 +5319,7 @@ static const char *kMaskUp =
     "  float2 b; float4 k = pplMkW(Pw, b);\n"
     "  [branch] if (k.x + k.y + k.z + k.w > 0.5) {\n"
     "    l0 = pplMkS(pplMask1, b, k); l1 = pplMkS(pplMask2, b, k);\n"
-    "    float4 m3 = pplMkS(pplMask3, b, k); l2.x = m3.x; ek = m3.y;\n"
+    "    float4 m3 = pplMkS(pplMask3, b, k); l2.xy = m3.xz; ek = m3.y;\n"
     "    sb = pplSS.x > 0 ? pplMkS(pplMask, b, k).b : 1;\n"
     "  }\n"
     "}\n";
@@ -5303,6 +5389,9 @@ const char *ppl_ps_decls(int mode)
                "}\n"
                "float4 pplLm : register(c134);\n"    // the lamp (the strongest reflect-only light here): view-space position, reach
                "float4 pplLmI : register(c135);\n"   // x: its shader light id (-1: none), y: its brightness
+               "float4 pplLm2 : register(c45);\n"    // the lamp it took over from, fading out: as pplLm / pplLmI / pplLmC (kLampLight2)
+               "float4 pplLmI2 : register(c46);\n"
+               "float4 pplLmC2 : register(c47);\n"
                "float4 pplLmC : register(c136);\n"   // its colour (kLampLight)
                "samplerCUBE pplShadow : register(s4);\n"
                "sampler2D pplMap : register(s5);\n"
@@ -5478,6 +5567,13 @@ static std::string build_sm3(bool ultra)
         std::string t = kLampLight;
         const size_t q = t.find(" LAMP_SHADOW");
         t.replace(q, 12, !ultra ? "" : ppl_mask_on() ? " * lmv" : " * (kl > ks ? sv : 1)");
+        { // the lamp it took over from, fading out (c45-c47; its hard-cube branch never runs: pplLmI2.z is 0)
+            std::string t2 = t;
+            static const char *const r2[3][2] = {{"pplLmI", "pplLmI2"}, {"pplLmC", "pplLmC2"}, {"pplLm.", "pplLm2."}};
+            for (const auto &r : r2)
+                for (size_t at = 0; (at = t2.find(r[0], at)) != std::string::npos; at += strlen(r[1])) t2.replace(at, strlen(r[0]), r[1]);
+            t += "      // lamp2 {\n" + t2 + "      // } lamp2\n";
+        }
         if (p != std::string::npos) s.insert(p, t);
         else logf("[ppl] shader model 3 light pass: the lamp's light has no place (check build_sm3)");
     }
@@ -5695,6 +5791,10 @@ std::string ppl_sm3_flat(const std::string &lit)
                             "float4 pplN2 : register(c161);"}) {
         const size_t a = s.find(dcl);
         if (a != std::string::npos) s.erase(a, strlen(dcl));
+    }
+    { // no second lamp (kLampLight2): with it and the shadow mask's reads the unrolled form ran Wine + DXVK at 35 % speed
+        const size_t a = s.find("      // lamp2 {\n"), e = a == std::string::npos ? a : s.find("      // } lamp2\n", a);
+        if (e != std::string::npos) s.erase(a, e + strlen("      // } lamp2\n") - a);
     }
     rep("ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit);", "ssv = 1;", s.find("pplDepth") != std::string::npos); // ULTRA only
     if (s.find("pplDepth") != std::string::npos) { // (the world light's and the lamp's too: no trace, no lamp weight)

@@ -68,7 +68,7 @@ bool ppl_depth_params(float rows[3][4], float ab[2]);                // ppl.cpp:
 // ppl_mask.cpp: ULTRA's screen-space shadows and the tested lights' wall tests / level shadows, done once a frame into a
 // half-size mask (0: r world light, g the lamps' share taken, b slot lights, a depth; 1, 2: wall tests 0-7; 3: r wall
 // test 8, g the level shadow); the lit pixel shader reads it instead (BLACK_PPL_SSMASK=0: traces and taps as before)
-constexpr int kMaskLamps = 9; // ULTRA's tested lights
+constexpr int kMaskLamps = 10; // ULTRA's tested lights (with the mask: all 10)
 struct PplMaskIn {
     float sun[4];                          // world, toward the world light; w: 1 traced
     float lp[kMaskLamps][4];               // tested lights' cubes: world position, reach (0: none)

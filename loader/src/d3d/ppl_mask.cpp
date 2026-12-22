@@ -6,11 +6,11 @@
 // and again for each pixel drawn over. Now one full-screen pass a frame, at the depth copy's size (half the screen),
 // does it all once per texel into 4 RGBA16F targets:
 //   0: r the world light's visibility; g the share of the baked light the lamps' screen-space shadows take - every
-//      tested lamp (up to 9, with their fades) adds its own: lamp x falloff x facing x brightness x its wall test x
+//      tested lamp (up to 10, with their fades) adds its own: lamp x falloff x facing x brightness x its wall test x
 //      (1 - its ray's visibility) - so two lamps give two shadows (they overlap, none switches off); b the slot lights'
 //      visibility (the player's flash, gunfire, explosions, fires), weighted by their light; a the view depth
 //   1, 2: the tested lights' wall tests 0-3, 4-7 (pplLsSoft, as the lit shader did)
-//   3: r wall test 8, g the level shadow of all tested lamps (ENVT: 1 - what their cubes' blockers take)
+//   3: r wall test 8, g the level shadow of all tested lamps (ENVT: 1 - what their cubes' blockers take), b wall test 9
 // in the depth copy's frame; the lit pixel shader reprojects into it (as the traces did) and blends the 4 texels around
 // whose depth is its own. Pattern from deferred shadow masks rendered at half size and upsampled across depth (e.g.
 // DigitalRune's ShadowMaskRenderer). BLACK_PPL_SSMASK=0: the per-pixel traces and taps as before.
@@ -52,7 +52,7 @@ const char *kMaskPS =
     "sampler2D Z : register(s0);\n"
     "samplerCUBE C0 : register(s1); samplerCUBE C1 : register(s2); samplerCUBE C2 : register(s3); samplerCUBE C3 : register(s4);\n"
     "samplerCUBE C4 : register(s5); samplerCUBE C5 : register(s6); samplerCUBE C6 : register(s7); samplerCUBE C7 : register(s8);\n"
-    "samplerCUBE C8 : register(s9);\n"
+    "samplerCUBE C8 : register(s9); samplerCUBE C9 : register(s10);\n"
     "float4 PV[3] : register(c0);\n"  // the depth's frame: world -> clip x, y, w
     "float4 IA : register(c3);\n"     // world = IA (x w) + IB (y w) + IC w + ID (x, y: clip / w); ID = the eye
     "float4 IB : register(c4);\n"
@@ -60,12 +60,12 @@ const char *kMaskPS =
     "float4 ID : register(c6);\n"
     "float4 SS : register(c7);\n"     // x: the lamps' size (m, their penumbrae), y: ray length (m), z: thickness (m), w: a far glint's reach / reach
     "float4 SUN : register(c8);\n"    // world, toward the world light; w: 1 traced
-    "float4 LP[9] : register(c9);\n"  // the tested lights' cubes: world position, reach (0: none)
-    "float4 LB[3] : register(c18);\n" // their brightness x fade (0: not a lamp - no level / screen-space shadow)
-    "float4 LR[3] : register(c21);\n" // their lights' reach
-    "float4 SL[4] : register(c24);\n" // the slot lights that light: world position, reach
-    "float4 SW : register(c28);\n"    // their brightness (0: none)
-    "float4 K : register(c29);\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
+    "float4 LP[10] : register(c9);\n" // the tested lights' cubes: world position, reach (0: none)
+    "float4 LB[3] : register(c19);\n" // their brightness x fade (0: not a lamp - no level / screen-space shadow)
+    "float4 LR[3] : register(c22);\n" // their lights' reach
+    "float4 SL[4] : register(c25);\n" // the slot lights that light: world position, reach
+    "float4 SW : register(c29);\n"    // their brightness (0: none)
+    "float4 K : register(c30);\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
     "float2 Rot(float2 p, float2 rc) { return float2(p.x * rc.x - p.y * rc.y, p.x * rc.y + p.y * rc.x); }\n"
     // as ppl.cpp pplSsVis: the ray stepped through the depth; a step behind the stored surface by less than the
     // thickness is in an object's shadow, near ones count more; depths under 0.9 m (the gun and arms) do not cast
@@ -133,7 +133,7 @@ const char *kMaskPS =
     "    float T = 0, envk = 1;\n"
     MK_LAMP(0, 0, x, o.c1, x) MK_LAMP(1, 0, y, o.c1, y) MK_LAMP(2, 0, z, o.c1, z) MK_LAMP(3, 0, w, o.c1, w)
     MK_LAMP(4, 1, x, o.c2, x) MK_LAMP(5, 1, y, o.c2, y) MK_LAMP(6, 1, z, o.c2, z) MK_LAMP(7, 1, w, o.c2, w)
-    MK_LAMP(8, 2, x, o.c3, x)
+    MK_LAMP(8, 2, x, o.c3, x) MK_LAMP(9, 2, y, o.c3, z)
     "    o.c0.g = saturate(T); o.c3.g = envk;\n"
     "    float num = 0, den = 0;\n"
     "    [unroll] for (int i = 0; i < 4; i++) {\n"
@@ -264,7 +264,7 @@ void ppl_mask_build(const PplMaskIn &in)
         d->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
     };
     samp(0, dt);
-    float c[30][4] = {};
+    float c[31][4] = {};
     memcpy(c[0], rows, sizeof rows);
     memcpy(c[3], inv, sizeof inv);
     c[7][0] = in.soft, c[7][1] = in.ss_len, c[7][2] = in.ss_thick, c[7][3] = in.glint_fr;
@@ -272,16 +272,16 @@ void ppl_mask_build(const PplMaskIn &in)
     for (int q = 0; q < kMaskLamps; q++) {
         const bool on = in.cube[q] && in.lp[q][3] > 0.0f;
         if (on) memcpy(c[9 + q], in.lp[q], 16), samp(1 + q, in.cube[q]);
-        c[18 + q / 4][q % 4] = on ? in.lb[q] : 0.0f;
-        c[21 + q / 4][q % 4] = on && in.lr[q] > 0.0f ? in.lr[q] : 1.0f;
+        c[19 + q / 4][q % 4] = on ? in.lb[q] : 0.0f;
+        c[22 + q / 4][q % 4] = on && in.lr[q] > 0.0f ? in.lr[q] : 1.0f;
     }
     for (int i = 0; i < 4; i++) {
-        memcpy(c[24 + i], in.sl[i], 16);
-        if (!(c[24 + i][3] > 0.0f)) c[24 + i][3] = 1.0f;
-        c[28][i] = in.sl[i][3] > 0.0f ? in.sw[i] : 0.0f;
+        memcpy(c[25 + i], in.sl[i], 16);
+        if (!(c[25 + i][3] > 0.0f)) c[25 + i][3] = 1.0f;
+        c[29][i] = in.sl[i][3] > 0.0f ? in.sw[i] : 0.0f;
     }
-    c[29][0] = in.lampsh, c[29][1] = in.hard, c[29][2] = in.env_share, c[29][3] = in.env_len;
-    d->SetPixelShaderConstantF(0, &c[0][0], 30);
+    c[30][0] = in.lampsh, c[30][1] = in.hard, c[30][2] = in.env_share, c[30][3] = in.env_len;
+    d->SetPixelShaderConstantF(0, &c[0][0], 31);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     const float x0 = -0.5f, y0 = -0.5f, x1 = (float)g_mk_w - 0.5f, y1 = (float)g_mk_h - 0.5f;
     const float quad[4][6] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
