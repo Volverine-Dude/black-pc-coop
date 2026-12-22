@@ -756,16 +756,20 @@ bool ppl_lamp_cube_sealed(int i) { return i >= 0 && i < kLampCubes && g_lc_valid
 // ---- The lamps' shadow atlas (stage 2) ----
 // owner: "build stage 2" (after the clustered lights: every light drawn, but only the 10 tested lamps had a wall test
 // and a level shadow - the rest none, and a lamp leaving the tested set lost them at once). Every lamp gets its map:
-// the level geometry around it as the distance in metres (1e6: nothing within its reach that way), turned into an octahedral tile (every direction
+// the level geometry around it as the distance in metres (60000: nothing within its reach that way), turned into an octahedral tile (every direction
 // in one square: |x| + |y| + |z| = 1 folded onto the plane) of one R32F 4096 x 4096 texture - 256 tiles of 256 x 256.
 // A lamp's map is drawn once (a cube, then converted into its tile) and kept: again only when its reach's geometry
 // changed (cube_stale - the destructible walls and props: new pieces at once, pieces no longer drawn after the cache's
 // expiry), at most kAtPerFrame a frame; the tile least recently asked for goes first when all are taken.
 namespace {
-constexpr uint32_t kAtTex = 4096, kAtTile = 256, kAtRow = kAtTex / kAtTile, kAtTiles = kAtRow * kAtRow;
+// owner on -266: "also noticed blocky shadows" (a level shadow's edge in stairs on a wall): the tiles were 256 (~0.8 degree a
+// texel: 7 cm at 5 m, read with one tap) - now 512 in an R16F 8192 x 8192 (128 MB; metres to ~1 cm at 20 m), drawn through
+// a 512 cube, and the mask pass filters 2 x 2 texels
+constexpr uint32_t kAtTex = 8192, kAtTile = 512, kAtCube = 512, kAtRow = kAtTex / kAtTile, kAtTiles = kAtRow * kAtRow;
 constexpr int kAtPerFrame = 2;
 IDirect3DTexture9 *g_at;
 IDirect3DCubeTexture9 *g_at_cube; // the cube each tile is drawn through
+IDirect3DSurface9 *g_at_depth;     // its depth (kAtCube)
 IDirect3DPixelShader9 *g_at_ps;
 bool g_at_failed;
 struct AtTile { float pos[3], reach; uint32_t seq, tris, used, ready; bool valid; } g_att[kAtTiles];
@@ -778,7 +782,7 @@ const char *kOctPS =
     "  float3 n = float3(e, 1 - abs(e.x) - abs(e.y));\n"
     "  if (n.z < 0) n.xy = (1 - abs(n.yx)) * (n.xy >= 0 ? 1 : -1);\n"
     "  float z = texCUBE(C, n).r;\n"
-    "  return (z >= 0.999 ? 1e6 : z * K.x).xxxx;\n"
+    "  return (z >= 0.999 ? 60000 : z * K.x).xxxx;\n"
     "}\n";
 }
 
@@ -794,18 +798,19 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
     if (!g_at) {
         std::vector<uint8_t> code;
         std::string errors;
-        if (FAILED(d->CreateTexture(kAtTex, kAtTex, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_at, nullptr)) ||
-            FAILED(d->CreateCubeTexture(kLampCube, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_at_cube, nullptr)) ||
-            (!g_lc_depth && FAILED(d->CreateDepthStencilSurface(kLampCube, kLampCube, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &g_lc_depth, nullptr))) ||
+        if (FAILED(d->CreateTexture(kAtTex, kAtTex, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R16F, D3DPOOL_DEFAULT, &g_at, nullptr)) ||
+            FAILED(d->CreateCubeTexture(kAtCube, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_at_cube, nullptr)) ||
+            FAILED(d->CreateDepthStencilSurface(kAtCube, kAtCube, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &g_at_depth, nullptr)) ||
             !compile_cached(kOctPS, "ppl_oct_ps", {"ps_2_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_at_ps))) {
             g_at_failed = true;
             logf("[ppl] shadow atlas: not made (%s) - the tested lamps only", errors.c_str());
             if (g_at) g_at->Release(), g_at = nullptr;
             if (g_at_cube) g_at_cube->Release(), g_at_cube = nullptr;
+            if (g_at_depth) g_at_depth->Release(), g_at_depth = nullptr;
             return -1;
         }
         memset(g_att, 0, sizeof g_att);
-        logf("[ppl] shadow atlas: %ux%u R32F, %u tiles of %u", kAtTex, kAtTex, kAtTiles, kAtTile);
+        logf("[ppl] shadow atlas: %ux%u R16F, %u tiles of %u", kAtTex, kAtTex, kAtTiles, kAtTile);
     }
     int t = -1, lru = 0;
     for (int i = 0; i < (int)kAtTiles; i++) {
@@ -822,7 +827,8 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
         grown = reach > g_att[t].reach * 1.25f; // (drawn again over the new reach; the old map serves meanwhile)
         draw = grown || cube_stale(g_att[t].seq, g_att[t].tris, 1, g_att[t].pos, g_att[t].reach); // (destruction / new pieces within its reach)
     }
-    if (draw && g_at_drawn < kAtPerFrame) {
+    static const int per_frame = getenv("BLACK_PPL_ATLAS_PER_FRAME") ? std::max(1, atoi(getenv("BLACK_PPL_ATLAS_PER_FRAME"))) : kAtPerFrame; // (tests)
+    if (draw && g_at_drawn < per_frame) {
         g_at_drawn++;
         const bool again = t >= 0;
         if (t >= 0 && !grown) reach = g_att[t].reach;
@@ -834,7 +840,7 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
             memcpy(g_att[t].pos, wpos, 12), g_att[t].reach = reach, g_att[t].ready = f;
         }
         size_t nruns = 0;
-        render_into(g_at_cube, g_lc_depth, kLampCube, wpos, reach, nruns); // (puts the targets back, resets the state caches)
+        render_into(g_at_cube, g_at_depth, kAtCube, wpos, reach, nruns); // (puts the targets back, resets the state caches)
         // its tile: the cube folded into the octahedral square
         IDirect3DSurface9 *s = nullptr, *old_rt = nullptr, *old_z = nullptr;
         D3DVIEWPORT9 old_vp;
@@ -1183,7 +1189,8 @@ void ppl_release_targets()
     g_lc_depth = nullptr;
     if (g_at) g_at->Release();
     if (g_at_cube) g_at_cube->Release();
-    g_at = nullptr, g_at_cube = nullptr;
+    if (g_at_depth) g_at_depth->Release();
+    g_at = nullptr, g_at_cube = nullptr, g_at_depth = nullptr;
     for (AtTile &a : g_att) a.valid = false;
     for (int k = 0; k < kHc; k++) {
         if (g_hc[k]) g_hc[k]->Release();

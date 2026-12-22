@@ -87,9 +87,9 @@ bool ppl_mask_on();
 void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
 IDirect3DTexture9 *ppl_mask_tex(float rows[3][4], float size[4], IDirect3DTexture9 *more[3]); // this frame's (nullptr: none)
 void ppl_mask_release();
-// ppl_shadow.cpp: the lamps' shadow atlas (stage 2): an octahedral tile (256 x 256) of a 4096 x 4096 R32F texture per lamp,
+// ppl_shadow.cpp: the lamps' shadow atlas (stage 2): an octahedral tile (512 x 512) of an 8192 x 8192 R16F texture per lamp,
 // drawn once, again when its reach's geometry changes; -1: none yet (at most 2 drawn a frame). fade: 0-1 as it comes in
-constexpr int kAtlasPerRow = 16, kAtlasTilePx = 256;
+constexpr int kAtlasPerRow = 16, kAtlasTilePx = 512;
 int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach); // tile_reach: the reach it was drawn for
 IDirect3DTexture9 *ppl_atlas_tex();
 IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)

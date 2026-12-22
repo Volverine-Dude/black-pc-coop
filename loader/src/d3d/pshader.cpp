@@ -113,6 +113,10 @@ IDirect3DPixelShader9 *ps_host_shader()
             if (ok) blood = 2;
             else { static int nb3; if (nb3++ < 3) logf("[blood] ps_3_0 light pass with body blood did not compile (without it): %s", errors.c_str()); }
         }
+        { // (tests: BLACK_PPL_DUMPLIT=<file> - the first light pass, as compiled, to a file)
+            static bool dl;
+            if (!dl && getenv("BLACK_PPL_DUMPLIT")) { dl = true; if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPLIT"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp); }
+        }
         if (!ok && !flat_only) ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
         // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
         // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell

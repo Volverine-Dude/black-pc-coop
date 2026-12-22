@@ -808,6 +808,7 @@ static float far_t(const ViewLight &v)
 int g_vl_n;
 
 int g_ls_kind[2]; // the wall-tested lights last frame: steady, transient (lamp_cubes_pick)
+int g_world_slots = 3; // the world slots this frame (frame_world_lights: with the clustered pass only transient lights, 0-3)
 ViewLight g_vl[kVl]; // owner: "can we increase the limits of the glint and make it much futher draw distance": 32 (was 12)
 
 // owner: "Drop sealed lights": lights whose wall-test cube shows them inside an object (lamp_cubes_pick) - no glint
@@ -3897,6 +3898,22 @@ void frame_world_lights()
     }
     for (int i = 0; i < g_vl_n; i++) memcpy(prev_w[i], g_vl[i].wpos, 12), prev_fade[i] = new_fade[i];
     prev_n = g_vl_n;
+    // owner: "can we drop the light depending on the slot and go back to regions ?" -> "perhaps only use explosions, sparks
+    // and muzzle flash with the slots" -> "bullet sparks too in the slots": with the clustered pass the 3 world slots hold
+    // only transient lights (the strongest 3: gunfire, explosions, bullet sparks - their cube shadow, soft wall test and
+    // ray), every steady light (lamps, bulbs, halos, fires) the lists - none moves between a slot and the lists any more
+    // (they were drawn a little differently there). g_world_slots: how many slots this frame (0-3); g_vl: those first
+    g_world_slots = ppl_level() >= 5 ? 2 : 3;
+    if (ppl_clustered()) {
+        ViewLight tmp[kVl];
+        int nt = 0, k = 0;
+        for (int i = 0; i < g_vl_n && nt < 3; i++)
+            if (!g_vl[i].steady) tmp[k++] = g_vl[i], nt++;
+        for (int i = 0, t2 = 0; i < g_vl_n; i++)
+            if (g_vl[i].steady || t2++ >= nt) tmp[k++] = g_vl[i];
+        memcpy(g_vl, tmp, sizeof(ViewLight) * g_vl_n);
+        g_world_slots = nt;
+    }
     {   // the lamp (kLampLight: characters' lamp light, the bumps' relief): held on; a lamp 2.5x stronger takes over
         // while the old one fades out at the same time (g_lamp_old / g_lamp2_fade - owner on -262: "the shadows still
         // flickers and light still swap": the old one faded out first, then the new one in, so the light dipped at every
@@ -3908,7 +3925,7 @@ void frame_world_lights()
             return (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * v.reach * v.reach / std::fmax(v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2], 1.0f);
         };
         const int best = lamp_best();
-        const int lim = (ppl_level() >= 5 ? 2 : 3) + extra_cap();
+        const int lim = g_world_slots + extra_cap();
         auto find = [&](const float *w) {
             for (int i = 0; i < g_vl_n && i < lim; i++) {
                 const float dx = g_vl[i].wpos[0] - w[0], dy = g_vl[i].wpos[1] - w[1], dz = g_vl[i].wpos[2] - w[2];
@@ -4313,7 +4330,7 @@ float g_ls_fade[kLsN]; // each tested light's level shadow, 0-1: fades in as it 
 // spark, within the lights the shader gets (slots + kSm3Extra). -1: none.
 static int lamp_best()
 {
-    const int slots = ppl_level() >= 5 ? 2 : 3; // (as ppl_upload)
+    const int slots = g_world_slots; // (as ppl_upload)
     for (int i = 0; i < g_vl_n && i < slots + extra_cap(); i++)
         if (g_vl[i].spec_only && !g_vl[i].spark) return i;
     return -1;
@@ -4524,7 +4541,7 @@ void ppl_frame_prepare(const VertexShader *vs)
     const bool cube_flash_only = ppl_ultra_shader() && ppl_mask_on();
     if (!off && g_vl_n && !g_vl[0].spark && !(cube_flash_only && g_vl[0].steady)) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
     if (!off) lamp_cubes_pick();
-    if (ppl_clustered()) cluster_build(host3d::dev(), ppl_level() >= 5 ? 2 : 3, env_f("BLACK_PPL_GAIN", 1.0f)); // (the mask pass reads its lists)
+    if (ppl_clustered()) cluster_build(host3d::dev(), g_world_slots, env_f("BLACK_PPL_GAIN", 1.0f)); // (the mask pass reads its lists)
     mask_frame();
 }
 
@@ -4568,7 +4585,7 @@ static void mask_frame()
     auto lum = [](float r, float g, float b) { return 0.299f * r + 0.587f * g + 0.114f * b; };
     PplMaskIn in = {};
     memcpy(in.sun, g_sun, 12), in.sun[3] = sunsh > 0.0f && g_sun_w > 0.0f ? 1.0f : 0.0f;
-    const int slots = ppl_level() >= 5 ? 2 : 3; // (as ppl_upload)
+    const int slots = g_world_slots; // (as ppl_upload)
     for (int q = 0; q < kMaskLamps && q < kLsN; q++) { // (as ppl_upload's c56-c68: lights the shader gets, with a cube)
         const int vi = g_ls_vl[q];
         if (vi < 0 || vi >= g_vl_n || vi >= slots + extra_cap()) continue;
@@ -4906,7 +4923,10 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
         }
         float *P = T[4 * i], *K = T[4 * i + 1], *W = T[4 * i + 2], *X = T[4 * i + 3];
         memcpy(P, v.pos, 12), P[3] = v.spec_only ? -r : r;
-        K[0] = v.col[0] * g, K[1] = v.col[1] * g, K[2] = v.col[2] * g, K[3] = ex;
+        K[0] = v.col[0] * g, K[1] = v.col[1] * g, K[2] = v.col[2] * g;
+        // stage 3: K.w = floor(its own reach x 10) x 64 + its glint's sharpness (< 64): the lamp light on characters and the
+        // bumps' relief reach as far as the light itself (its glint further)
+        K[3] = floorf(std::fmin(v.reach, 400.0f) * 10.0f) * 64.0f + std::fmin(ex, 63.0f);
         // stage 2: its map in the shadow atlas (lamps: steady lights; gunfire and sparks pass too fast) - the wall test for
         // the lights past the tested 10 and every lamp's level shadow (the mask pass)
         memcpy(W, v.wpos, 12), W[3] = tested[slots + i] ? -2.0f : -1.0f; // (W.w: -2 tested, -1 no map, else its tile + its fade-in x 0.99)
@@ -5019,7 +5039,7 @@ void ppl_upload(IDirect3DDevice9 *d)
     if (fol_tint && g_draw_foliage) C[0][3] = 0.35f; // BLACK_PPL_FOLIAGE=2: the draws lit as foliage, magenta
     // slots 1-3: the strongest world lights here (explosions, other characters' muzzle flashes); level 2 keeps
     // slot 3 for the head lamp (at the eye, 14 m reach, dim cool white)
-    int slots = ppl_level() >= 5 ? 2 : 3; // (5: the test head lamp takes slot 3; was 4 before ULTRA)
+    int slots = g_world_slots; // (5: the test head lamp takes slot 3; was 4 before ULTRA; the clustered pass: transient lights only, 0-3)
     for (int i = 0; i < g_vl_n && i < slots; i++) {
         memcpy(L[1 + i], g_vl[i].pos, 12);
         L[1 + i][3] = g_vl[i].spec_only ? -g_vl[i].reach : g_vl[i].reach;
@@ -5042,6 +5062,9 @@ void ppl_upload(IDirect3DDevice9 *d)
         ppl_stage_bind(d, 10, ct, 3);
         ppl_stage_bind(d, 11, ppl_atlas_tex(), 3); // stage 2: the lamps' shadow atlas
         send_consts(d, true, 48, &g_cl_consts[0][0], 2);
+    } else if (g_ppl_ps_sm3 && ppl_ultra_shader()) { // (no clustered pass: c49.x 0 - the held lamp lights, kLampLight)
+        static const float z[2][4] = {};
+        send_consts(d, true, 48, &z[0][0], 2);
     }
     if (g_ppl_ps_sm3) { // ps_3_0: world lights 4-12 in c32-c40 (position, reach) / c41-c49 (colour), the fog switch c50
         // world lights 4-32: c70-c98 position + reach, c99-c127 colour, c128.x how many (the shader's loop stops there);
@@ -5463,15 +5486,20 @@ static const char *kUltraDecls =
 static const char *kMaskUp =
     "float4 pplMk : register(c44);\n" // the mask's size, 1 / size
     // where the pixel falls in the mask (b: the texel up-left of it) and the 4 texels' weights (0: no mask / off screen)
+    // owner on -266: "the shadow mask cant keep up with player movements" - the mask is the last frame's view: what this
+    // frame sees beyond it (walking forward, the floor at the bottom corners; turning, a side strip) got no shadow and no
+    // wall test, a lighter wedge cut along the last view's edge. Now it takes the mask's nearest edge texels there
+    // (their depth not compared), as screen-space reprojection does for what the last frame did not see.
     "float4 pplMkW(float3 Pw, out float2 b) {\n"
     "  float4 S = float4(Pw, 1); float w = dot(pplPV[2], S);\n"
     "  float2 uv = float2(dot(pplPV[0], S), dot(pplPV[1], S)) / max(w, 0.05) * float2(0.5, -0.5) + 0.5;\n"
-    "  float2 t = uv * pplMk.xy - 0.5; float2 f = frac(t); b = (t - f + 0.5) * pplMk.zw;\n"
+    "  float seen = w > 0.05 && all(abs(uv - 0.5) < 0.5);\n"
+    "  float2 t = clamp(saturate(uv) * pplMk.xy - 0.5, 0, pplMk.xy - 2); float2 f = frac(t); b = (t - f + 0.5) * pplMk.zw;\n"
     "  float4 k = 0;\n"
-    "  [branch] if (pplMk.x > 0 && w > 0.05 && all(abs(uv - 0.5) < 0.5)) {\n"
+    "  [branch] if (pplMk.x > 0) {\n"
     "    float4 d = float4(tex2Dlod(pplMask, float4(b, 0, 0)).a, tex2Dlod(pplMask, float4(b + float2(pplMk.z, 0), 0, 0)).a,\n"
     "                      tex2Dlod(pplMask, float4(b + float2(0, pplMk.w), 0, 0)).a, tex2Dlod(pplMask, float4(b + pplMk.zw, 0, 0)).a);\n"
-    "    float4 e = abs(d - w) / (0.01 * w + 0.02);\n"
+    "    float4 e = abs(d - w) / (0.01 * w + 0.02) * seen;\n"
     "    k = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y) / (1 + 16 * e * e) + 1e-6;\n"
     "    k /= dot(k, 1);\n"
     "  }\n"
@@ -5514,12 +5542,12 @@ const char *ppl_ps_decls(int mode)
                     x += "float4 pplCl0 : register(c48);\n" // the clustered lights: P00, P11, the depth slice's scale and bias
                          "float4 pplCl1 : register(c49);\n" // x: on
                          "float2 pplClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n"
-                         // the shadow atlas: direction d from the lamp folded into its octahedral tile t (16 x 16 tiles of 256)
+                         // the shadow atlas: direction d from the lamp folded into its octahedral tile t (16 x 16 tiles of 512)
                          "float2 pplAtUV(float3 d, float t) {\n"
                          "  d /= abs(d.x) + abs(d.y) + abs(d.z) + 1e-9;\n"
                          "  float2 e = d.z >= 0 ? d.xy : (1 - abs(d.yx)) * (d.xy >= 0 ? 1 : -1);\n"
                          "  float ty = floor(t / 16);\n"
-                         "  return (float2(t - ty * 16, ty) * 256 + clamp((e * 0.5 + 0.5) * 256, 0.5, 255.5)) / 4096;\n"
+                         "  return (float2(t - ty * 16, ty) * 512 + clamp((e * 0.5 + 0.5) * 512, 0.5, 511.5)) / 8192;\n"
                          "}\n";
                 for (int i = 1; i <= 8; i++) { // s7-s14: no cubes (the wall tests come from the mask: s7-s9)
                     char k2[64], r2[64];
@@ -5773,7 +5801,7 @@ static std::string cl_body(const char *acc) // one light from the texture (id), 
                        "          {\n"
                        "            float4 Wd = tex2Dlod(pplClT, float4(pplClUV(id * 4 + 2), 0, 0));\n"
                        "            [branch] if (Wd.w < -1.5) wv = LSVIS(4 + id);\n"
-                       "            else [branch] if (Wd.w >= 0) {\n" // (the atlas in metres: 1e6 where nothing is within reach)
+                       "            else [branch] if (Wd.w >= 0) {\n" // (the atlas in metres: 60000 where nothing is within reach)
                        "              float3 sd = Pw - Wd.xyz; float sl = length(sd); float tf = floor(Wd.w);\n"
                        "              wv = lerp(1, tex2Dlod(pplAt, float4(pplAtUV(sd, tf), 0, 0)).r > sl - 0.1 - 0.03 * sl, (Wd.w - tf) / 0.99);\n"
                        "            }\n"
@@ -5786,8 +5814,16 @@ static std::string cl_body(const char *acc) // one light from the texture (id), 
                        "          float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
                        "          float3 H = normalize(L + V);\n"
                        "          float sp = pow(saturate(dot(Nb, H)), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n"
-                       "          float spb = pow(saturate(dot(Nb, H)), Kd.w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
+                       "          float kq = floor(Kd.w / 64);\n"
+                       "          float spb = pow(saturate(dot(Nb, H)), Kd.w - kq * 64) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
                        "          ") + acc + " += Kd.rgb * a * (Ld.w > 0 ? t0.rgb * ndl + sp : spb);\n"
+                       // stage 3 (owner: "build stage 3"): every lamp lights characters and gives the bumps their relief, as
+                       // kLampLight did for the one held lamp (it changed lamp as the player walked: crossfaded, still a swap)
+                       "          [branch] if (Ld.w < 0) {\n"
+                       "            float rq = kq * 0.1; float f1 = saturate(1 - d2 / (rq * rq)); f1 *= f1 * wv;\n"
+                       "            " + acc + " += Kd.rgb * f1 * (chr > 0 ? t0.rgb * (saturate(dot(N, L) * 0.35 + 0.65) * LAMPCHR_K * (pplTex.z > -1.5))\n"
+                       "                                                : res.rgb * ((saturate(dot(Nb, L)) - saturate(dot(N, L))) * LAMPRELIEF_K));\n"
+                       "          }\n"
                        "          }\n"
                        "          }\n";
 }
@@ -5842,6 +5878,21 @@ static std::string build_sm3(bool ultra)
             for (const auto &r : r2)
                 for (size_t at = 0; (at = t2.find(r[0], at)) != std::string::npos; at += strlen(r[1])) t2.replace(at, strlen(r[0]), r[1]);
             t += "      // lamp2 {\n" + t2 + "      // } lamp2\n";
+            if (ultra && ppl_clustered_text())
+                t = // stage 3: the slot lights' lamp light (the 3 strongest - most often the lamp the held one was; the clustered
+                    // loop gives every other lamp's): a lamp moving between a slot and the lists keeps its light
+                    "      [branch] if (pplCl1.x > 0) {\n"
+                    "        [unroll] for (int ls = 1; ls < 4; ls++) {\n"
+                    "          float3 L1 = pplL[ls].xyz - P; float d1 = dot(L1, L1); float r1 = pplL[ls].w;\n"
+                    "          [branch] if (r1 < 0 && d1 < r1 * r1) {\n"
+                    "            float f1 = saturate(1 - d1 / (r1 * r1)); f1 *= f1 * pplTex.w * LSVIS(ls);\n"
+                    "            L1 *= rsqrt(max(d1, 1e-6)); float n1 = dot(N, L1);\n"
+                    "            res.rgb = saturate(res.rgb + f1 * pplC[ls].rgb * (chr > 0 ? t0.rgb * (saturate(n1 * 0.35 + 0.65) * LAMPCHR_K * (pplTex.z > -1.5))\n"
+                    "                                                                   : res.rgb * ((saturate(dot(Nb, L1)) - saturate(n1)) * LAMPRELIEF_K)));\n"
+                    "          }\n"
+                    "        }\n"
+                    "      }\n"
+                    "      [branch] if (pplCl1.x <= 0) { // (the held lamp: only without the clustered pass - stage 3 lights with every lamp)\n" + t + "      }\n";
         }
         if (p != std::string::npos) s.insert(p, t);
         else logf("[ppl] shader model 3 light pass: the lamp's light has no place (check build_sm3)");

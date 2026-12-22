@@ -45,7 +45,7 @@ IDirect3DPixelShader9 *g_mk_ps;
     "      float3 d = LP[" #q "].xyz - Pw; float d2 = dot(d, d); float r = LR[" #h "]." #c ";\n"                               \
     "      float f = saturate(1 - d2 / (r * r)); f *= f;\n"                                                                    \
     "      float s = K.x * saturate(2 * f * saturate(dot(N, d) * rsqrt(max(d2, 1e-6)) * 4) * LB[" #h "]." #c " * v);\n"        \
-    "      [branch] if (cast && s > 0.01) { float t = Trace(Pw, LP[" #q "].xyz, jit); t = K.y > 0 ? t >= K.y : t; T += s * (1 - t); }\n" \
+    "      [branch] if (cast && CQ.x <= 0 && s > 0.01) { float t = Trace(Pw, LP[" #q "].xyz, jit); t = K.y > 0 ? t >= K.y : t; T += s * (1 - t); }\n" \
     "    }\n"
 
 const char *kMaskPS =
@@ -72,11 +72,19 @@ const char *kMaskPS =
     "float4 CP : register(c31);\n"   // P00, P11, the depth slice's scale and bias
     "float4 CQ : register(c32);\n"   // x: on
     "float2 ClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n"
-    "float2 AtUV(float3 d, float t) {\n"
+    // the atlas, filtered: the 4 texels around the direction compared with ref, blended bilinearly (was one texel: stairs on
+    // walls); zo: the nearest texel's distance (m)
+    "float AtVis(float3 d, float t, float ref, out float zo) {\n"
     "  d /= abs(d.x) + abs(d.y) + abs(d.z) + 1e-9;\n"
     "  float2 e = d.z >= 0 ? d.xy : (1 - abs(d.yx)) * (d.xy >= 0 ? 1 : -1);\n"
     "  float ty = floor(t / 16);\n"
-    "  return (float2(t - ty * 16, ty) * 256 + clamp((e * 0.5 + 0.5) * 256, 0.5, 255.5)) / 4096;\n"
+    "  float2 p = clamp((e * 0.5 + 0.5) * 512 - 0.5, 0, 510.999); float2 f = frac(p);\n"
+    "  float2 o = (float2(t - ty * 16, ty) * 512 + p - f + 0.5) / 8192; const float s = 1.0 / 8192;\n"
+    "  float4 z = float4(tex2Dlod(AT, float4(o, 0, 0)).r, tex2Dlod(AT, float4(o + float2(s, 0), 0, 0)).r,\n"
+    "                    tex2Dlod(AT, float4(o + float2(0, s), 0, 0)).r, tex2Dlod(AT, float4(o + float2(s, s), 0, 0)).r);\n"
+    "  zo = f.x < 0.5 ? (f.y < 0.5 ? z.x : z.z) : (f.y < 0.5 ? z.y : z.w);\n"
+    "  float4 v = z > ref;\n"
+    "  return AT_PCF ? lerp(lerp(v.x, v.y, f.x), lerp(v.z, v.w, f.x), f.y) : (zo > ref);\n"
     "}\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
     "float2 Rot(float2 p, float2 rc) { return float2(p.x * rc.x - p.y * rc.y, p.x * rc.y + p.y * rc.x); }\n"
     // as ppl.cpp pplSsVis: the ray stepped through the depth; a step behind the stored surface by less than the
@@ -151,6 +159,7 @@ const char *kMaskPS =
     "      float2 ct = clamp(floor((nd * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
     "      float cz = clamp(floor(log(max(w, 0.05)) * CP.z + CP.w), 0, 15);\n"
     "      float4 hd = tex2Dlod(CLT, float4(ClUV(2048 + ct.x + 32 * (ct.y + 18 * cz)), 0, 0));\n"
+    "      float4 bs = 0; float3 bp0 = 0, bp1 = 0, bp2 = 0;\n" // the 3 strongest lamps' shares (and the 4th's, w), their positions
     "      [loop] for (int lj = 0; lj < 64; lj += 4) {\n"
     "        if (lj >= hd.y) break;\n"
     "        float4 ids = tex2Dlod(CLT, float4(ClUV(11264 + (hd.x + lj) * 0.25), 0, 0));\n"
@@ -159,12 +168,29 @@ const char *kMaskPS =
     "          float id = ids.x; ids = ids.yzwx;\n"
     "          float4 Wd = tex2Dlod(CLT, float4(ClUV(id * 4 + 2), 0, 0)), Xd = tex2Dlod(CLT, float4(ClUV(id * 4 + 3), 0, 0));\n"
     "          float3 sd = Pw - Wd.xyz; float sl = length(sd);\n"
-    "          [branch] if (Xd.y > 0 && Wd.w >= 0 && sl < Xd.x) {\n" // (the atlas in metres; 1e6: nothing within reach)
-    "            float zm = tex2Dlod(AT, float4(AtUV(sd, floor(Wd.w)), 0, 0)).r;\n"
-    "            envk *= 1 - EnvK(zm > sl - 0.1 - 0.03 * sl, min(zm / Xd.x, 1), float4(Wd.xyz, Xd.x), Xd.y * Xd.w, Pw, N);\n"
+    "          float fq = saturate(1 - sl * sl / (Xd.x * Xd.x)); fq *= fq;\n"
+    "          float pre = 2 * fq * saturate(dot(N, -sd) / max(sl, 1e-4) * 4) * Xd.y * max(K.x, K.z);\n"
+    // (a lamp too faint here - facing away, at the edge of its reach - reads no atlas: its share would be < 0.5 %)
+    "          [branch] if (Xd.y > 0 && Wd.w >= 0 && sl < Xd.x && pre > 0.005) {\n" // (the atlas in metres; 60000: nothing within reach)
+    "            float zm; float vis = AtVis(sd, floor(Wd.w), sl - 0.1 - 0.03 * sl, zm);\n"
+    "            if (Xd.z < 0.5) envk *= 1 - EnvK(vis, min(zm / Xd.x, 1), float4(Wd.xyz, Xd.x), Xd.y * Xd.w, Pw, N);\n"
+    // stage 3: its screen-space shadow's share here (as the tested lamps': falloff x facing x brightness x its wall test,
+    // fading in with its map) - the 3 strongest at this texel get a ray (was: the 8 nearest tested lamps, for the screen)
+    "            float f = saturate(1 - sl * sl / (Xd.x * Xd.x)); f *= f;\n"
+    "            float s = K.x * saturate(2 * f * saturate(dot(N, -sd) / max(sl, 1e-4) * 4) * Xd.y * vis * (Wd.w - floor(Wd.w)) / 0.99);\n"
+    "            [flatten] if (s > bs.z) {\n"
+    "              bs.w = bs.z;\n"
+    "              [flatten] if (s > bs.x) bs.xyz = float3(s, bs.xy), bp2 = bp1, bp1 = bp0, bp0 = Wd.xyz;\n"
+    "              else [flatten] if (s > bs.y) bs.yz = float2(s, bs.y), bp2 = bp1, bp1 = Wd.xyz;\n"
+    "              else bs.z = s, bp2 = Wd.xyz;\n"
+    "            } else bs.w = max(bs.w, s);\n"
     "          }\n"
     "        }\n"
     "      }\n"
+    // their rays; the third's weight eases out as the fourth comes level (a lamp entering the 3 does not pop its shadow in)
+    "      [branch] if (cast && bs.x > 0.01) { float t = Trace(Pw, bp0, jit); t = K.y > 0 ? t >= K.y : t; T += bs.x * (1 - t); }\n"
+    "      [branch] if (cast && bs.y > 0.01) { float t = Trace(Pw, bp1, jit); t = K.y > 0 ? t >= K.y : t; T += bs.y * (1 - t); }\n"
+    "      [branch] if (cast && bs.z > 0.01) { float t = Trace(Pw, bp2, jit); t = K.y > 0 ? t >= K.y : t; T += bs.z * (1 - t) * saturate((bs.z - bs.w) / max(bs.z * 0.5, 1e-4)); }\n"
     "    }\n"
     "    o.c0.g = saturate(T); o.c3.g = envk;\n"
     "    float num = 0, den = 0;\n"
@@ -243,6 +269,8 @@ void ppl_mask_build(const PplMaskIn &in)
         char v[16];
         snprintf(v, sizeof v, "%d", in.steps);
         for (size_t q; (q = src.find("SS_STEPS")) != std::string::npos;) src.replace(q, 8, v);
+        const char *pcf = getenv("BLACK_PPL_ATPCF") && getenv("BLACK_PPL_ATPCF")[0] == '0' ? "false" : "true"; // (tests: =0 one atlas tap)
+        for (size_t q; (q = src.find("AT_PCF")) != std::string::npos;) src.replace(q, 6, pcf);
         std::vector<uint8_t> code;
         std::string errors;
         if (!compile_cached(src, "ppl_mask_ps", {"ps_3_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_mk_ps))) {
