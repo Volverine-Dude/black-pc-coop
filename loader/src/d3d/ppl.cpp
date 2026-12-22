@@ -4478,6 +4478,8 @@ static void lamp_cubes_pick()
 }
 
 static void mask_frame(); // (below)
+static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float gain); // (below)
+static void cluster_mask_inputs(PplMaskIn &in);
 
 void ppl_frame_prepare(const VertexShader *vs)
 {
@@ -4522,6 +4524,7 @@ void ppl_frame_prepare(const VertexShader *vs)
     const bool cube_flash_only = ppl_ultra_shader() && ppl_mask_on();
     if (!off && g_vl_n && !g_vl[0].spark && !(cube_flash_only && g_vl[0].steady)) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
     if (!off) lamp_cubes_pick();
+    if (ppl_clustered()) cluster_build(host3d::dev(), ppl_level() >= 5 ? 2 : 3, env_f("BLACK_PPL_GAIN", 1.0f)); // (the mask pass reads its lists)
     mask_frame();
 }
 
@@ -4593,6 +4596,7 @@ static void mask_frame()
     in.ss_len = ss_len, in.ss_thick = ss_thick, in.lampsh = lampsh, in.hard = hard, in.steps = steps;
     static const float soft_ls = env_f("BLACK_PPL_SOFT_LAMP", 0.15f), envs = env_f("BLACK_PPL_ENVSHADOW", 0.6f), envl = env_f("BLACK_PPL_ENVLEN", 4.0f);
     in.soft = soft_ls, in.glint_fr = glint_far(1), in.env_share = envs, in.env_len = envl;
+    cluster_mask_inputs(in); // stage 2: every lamp's level shadow from the atlas, through the lists
     ppl_mask_build(in);
     static uint32_t lamps, slots_n, frames;
     for (int q = 0; q < kMaskLamps; q++) lamps += in.lb[q] > 0.0f;
@@ -4833,8 +4837,10 @@ extern int g_ps19; // pshader.h
 
 // ---- The clustered light pass (ppl_clustered): the lights past the slots in a texture, a list per screen region ----
 // One A32B32G32R32F texture, 1024 x 64 (kCl*), rebuilt once a frame (after frame_world_lights):
-//   texels 0-1023: light i at 2i (view position, reach - negative: reflect-only) and 2i + 1 (colour x gain, glint sharpness),
-//     as the constant places had them (far glints' longer reach and sharper lobe included);
+//   texels 0-2047: light i at 4i (view position, reach - negative: reflect-only), 4i + 1 (colour x gain, glint sharpness),
+//     as the constant places had them (far glints' longer reach and sharper lobe included), 4i + 2 (world position, its
+//     shadow-atlas tile + 0.99 x its fade-in, -1: none, -2: one of the tested lights - the mask's soft wall test serves;
+//     stage 2), 4i + 3 (the tile's reach, its level-shadow brightness - lamps only - 1 if tested, the tile's fade-in);
 //   from kClHead: one texel per region (x + kClX (y + kClY z)): its list's start (in indices, a multiple of 4) and length;
 //   from kClIdx: the lists, 4 light numbers a texel.
 // Regions: kClX x kClY screen tiles x kClZ depth slices (exponential, 0.5 m to 400 m). A light goes into every region
@@ -4842,20 +4848,26 @@ extern int g_ps19; // pshader.h
 // slices of its depth range (that alone filled regions past kClMax: 35000 entries a frame dropped in the corridor);
 // strongest first, kClMax a region at most.
 constexpr int kClW = 1024, kClH = 64, kClX = 32, kClY = 18, kClZ = 16, kClMax = 64;
-constexpr int kClHead = 1024, kClIdx = kClHead + kClX * kClY * kClZ;
+constexpr int kClHead = 2048, kClIdx = kClHead + kClX * kClY * kClZ;
 constexpr float kClZn = 0.5f, kClZf = 400.0f;
 namespace {
 IDirect3DTexture9 *g_cl_tex;
 bool g_cl_failed;
 uint32_t g_cl_frame = ~0u;
 float g_cl_consts[2][4]; // c48: P00, P11, slice scale, slice bias; c49: x on
-struct ClStat { uint64_t lights, entries, full, frames; } g_cl_stat;
+struct ClStat { uint64_t lights, entries, full, frames, tiles; } g_cl_stat;
 }
 void ppl_cluster_release()
 {
     if (g_cl_tex) g_cl_tex->Release();
     g_cl_tex = nullptr;
     g_cl_frame = ~0u;
+}
+static void cluster_mask_inputs(PplMaskIn &in)
+{
+    if (!ppl_clustered() || !g_cl_tex || !(g_cl_consts[1][0] > 0.0f) || g_cl_frame != g_frame_count.load()) return;
+    in.cl = g_cl_tex, in.atlas = ppl_atlas_tex();
+    memcpy(in.cl_consts, g_cl_consts[0], 16);
 }
 static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float gain)
 {
@@ -4875,6 +4887,10 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
     const float p00 = 1.0f / g_inv_p00, p11 = 1.0f / g_inv_p11;
     const float zk = (float)kClZ / logf(kClZf / kClZn), zb = -logf(kClZn) * zk;
     const int nl = std::max(0, std::min(g_vl_n - slots, kClExtra));
+    bool tested[kVl] = {}; // (the tested lights: the mask's soft wall test and level shadow)
+    for (int q = 0; q < kLsN; q++)
+        if (g_ls_vl[q] >= 0 && g_ls_vl[q] < kVl && g_ls_cube[q] >= 0) tested[g_ls_vl[q]] = true;
+    uint32_t tiles = 0;
     static uint16_t cnt[kClX * kClY * kClZ];
     static uint16_t lst[kClX * kClY * kClZ][kClMax];
     memset(cnt, 0, sizeof cnt);
@@ -4888,9 +4904,25 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
             const float t = far_t(v);
             r *= 1.0f + (glint_far(1) - 1.0f) * t, ex += (glint_far(2) - ex) * t, g *= 1.0f + (glint_far(3) - 1.0f) * t;
         }
-        float *P = T[2 * i], *K = T[2 * i + 1];
+        float *P = T[4 * i], *K = T[4 * i + 1], *W = T[4 * i + 2], *X = T[4 * i + 3];
         memcpy(P, v.pos, 12), P[3] = v.spec_only ? -r : r;
         K[0] = v.col[0] * g, K[1] = v.col[1] * g, K[2] = v.col[2] * g, K[3] = ex;
+        // stage 2: its map in the shadow atlas (lamps: steady lights; gunfire and sparks pass too fast) - the wall test for
+        // the lights past the tested 10 and every lamp's level shadow (the mask pass)
+        memcpy(W, v.wpos, 12), W[3] = tested[slots + i] ? -2.0f : -1.0f; // (W.w: -2 tested, -1 no map, else its tile + its fade-in x 0.99)
+        X[2] = tested[slots + i] ? 1.0f : 0.0f;
+        if (v.steady && !v.spark) {
+            float fd = 0.0f, tr = v.reach;
+            const int at = ppl_atlas_tile(v.wpos, v.reach, &fd, &tr);
+            if (at >= 0) {
+                if (W[3] == -1.0f) W[3] = (float)at + 0.99f * fd;
+                X[0] = tr, X[3] = fd;
+                // its level shadow x its wall gate: a lamp in the next room has none of its light in this room's bake - its wall
+                // took a share of the baked light up to ENVLEN behind it (with every lamp that darkened floors by the walls)
+                if (v.spec_only) X[1] = (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * gain * v.wvis;
+                tiles++;
+            }
+        }
         if (K[0] + K[1] + K[2] <= 0.0f) continue;
         const float px = v.pos[0], py = v.pos[1], pz = v.pos[2];
         if (pz + r < 0.05f) continue; // behind the eye
@@ -4947,10 +4979,10 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
     g_cl_tex->UnlockRect(0);
     g_cl_consts[0][0] = p00, g_cl_consts[0][1] = p11, g_cl_consts[0][2] = zk, g_cl_consts[0][3] = zb;
     g_cl_consts[1][0] = 1.0f, g_cl_consts[1][2] = (float)nl;
-    g_cl_stat.lights += nl, g_cl_stat.entries += entries, g_cl_stat.full += full, g_cl_stat.frames++;
+    g_cl_stat.lights += nl, g_cl_stat.entries += entries, g_cl_stat.full += full, g_cl_stat.frames++, g_cl_stat.tiles += tiles;
     if (g_cl_stat.frames == 600) {
-        logf("[ppl] clustered lights: %.1f lights a frame, %.0f region entries, %.1f dropped (a region full)", g_cl_stat.lights / 600.0,
-             g_cl_stat.entries / 600.0, g_cl_stat.full / 600.0);
+        logf("[ppl] clustered lights: %.1f lights a frame (%.1f with a shadow-atlas map), %.0f region entries, %.1f dropped (a region full)",
+             g_cl_stat.lights / 600.0, g_cl_stat.tiles / 600.0, g_cl_stat.entries / 600.0, g_cl_stat.full / 600.0);
         g_cl_stat = {};
     }
     return g_cl_tex;
@@ -5008,6 +5040,7 @@ void ppl_upload(IDirect3DDevice9 *d)
     if (g_ppl_ps_sm3 && ppl_clustered()) { // the lights past the slots: the clustered texture (s10), c48-c49
         IDirect3DTexture9 *ct = cluster_build(d, slots, gain);
         ppl_stage_bind(d, 10, ct, 3);
+        ppl_stage_bind(d, 11, ppl_atlas_tex(), 3); // stage 2: the lamps' shadow atlas
         send_consts(d, true, 48, &g_cl_consts[0][0], 2);
     }
     if (g_ppl_ps_sm3) { // ps_3_0: world lights 4-12 in c32-c40 (position, reach) / c41-c49 (colour), the fog switch c50
@@ -5480,12 +5513,20 @@ const char *ppl_ps_decls(int mode)
                 if (ppl_clustered_text())
                     x += "float4 pplCl0 : register(c48);\n" // the clustered lights: P00, P11, the depth slice's scale and bias
                          "float4 pplCl1 : register(c49);\n" // x: on
-                         "float2 pplClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n";
+                         "float2 pplClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n"
+                         // the shadow atlas: direction d from the lamp folded into its octahedral tile t (16 x 16 tiles of 256)
+                         "float2 pplAtUV(float3 d, float t) {\n"
+                         "  d /= abs(d.x) + abs(d.y) + abs(d.z) + 1e-9;\n"
+                         "  float2 e = d.z >= 0 ? d.xy : (1 - abs(d.yx)) * (d.xy >= 0 ? 1 : -1);\n"
+                         "  float ty = floor(t / 16);\n"
+                         "  return (float2(t - ty * 16, ty) * 256 + clamp((e * 0.5 + 0.5) * 256, 0.5, 255.5)) / 4096;\n"
+                         "}\n";
                 for (int i = 1; i <= 8; i++) { // s7-s14: no cubes (the wall tests come from the mask: s7-s9)
                     char k2[64], r2[64];
                     snprintf(k2, sizeof k2, "samplerCUBE pplLS%d : register(s%d);\n", i, 6 + i);
                     snprintf(r2, sizeof r2, i <= 3 ? "sampler2D pplMask%d : register(s%d);\n" : "", i, 6 + i);
                     if (i == 4 && ppl_clustered_text()) snprintf(r2, sizeof r2, "sampler2D pplClT : register(s10);\n"); // (the clustered lights)
+                    if (i == 5 && ppl_clustered_text()) snprintf(r2, sizeof r2, "sampler2D pplAt : register(s11);\n"); // (the shadow atlas)
                     const size_t a = s.find(k2);
                     if (a != std::string::npos) s.replace(a, strlen(k2), r2);
                 }
@@ -5717,31 +5758,51 @@ static std::string const_loops()
 }
 // the clustered pass (ppl_clustered, cluster_build): the pixel's region from its view position, then its list - each light
 // read from the texture (no constant array: no compare per element). Marked for ppl_sm3_flat (the constant places back)
+// BLACK_PPL_CLDBG (tests): 1 every light as well, red where the lists differ; 2 red where a wall test (the atlas, the
+// tested lights' soft one) blocks a light's reach, green the light the lists add
+static int cl_dbg() { static const int v = getenv("BLACK_PPL_CLDBG") ? atoi(getenv("BLACK_PPL_CLDBG")) : 0; return v; }
 static std::string cl_body(const char *acc) // one light from the texture (id), into acc
 {
-    return std::string("          float4 Ld = tex2Dlod(pplClT, float4(pplClUV(id * 2), 0, 0)), Kd = tex2Dlod(pplClT, float4(pplClUV(id * 2 + 1), 0, 0));\n"
+    // (the wall test first, to one number: Wd / Xd are out before the shading's temporaries - with all of them live the
+    // ULTRA pass ran out of registers, X4505; a light behind a wall here is not shaded at all)
+    return std::string("          float4 Ld = tex2Dlod(pplClT, float4(pplClUV(id * 4), 0, 0));\n"
                        "          float3 L = Ld.xyz - P; float d2 = dot(L, L); float r2 = Ld.w * Ld.w;\n"
                        "          [branch] if (d2 < r2) {\n"
-                       "          float a = saturate(1 - d2 / r2); a *= a;\n"
+                       // its wall test: a tested light's soft one (the mask), else its atlas map's (one tap; fading in), else none
+                       "          float wv = 1;\n"
+                       "          {\n"
+                       "            float4 Wd = tex2Dlod(pplClT, float4(pplClUV(id * 4 + 2), 0, 0));\n"
+                       "            [branch] if (Wd.w < -1.5) wv = LSVIS(4 + id);\n"
+                       "            else [branch] if (Wd.w >= 0) {\n" // (the atlas in metres: 1e6 where nothing is within reach)
+                       "              float3 sd = Pw - Wd.xyz; float sl = length(sd); float tf = floor(Wd.w);\n"
+                       "              wv = lerp(1, tex2Dlod(pplAt, float4(pplAtUV(sd, tf), 0, 0)).r > sl - 0.1 - 0.03 * sl, (Wd.w - tf) / 0.99);\n"
+                       "            }\n"
+                       "          }\n"
+                       + std::string(cl_dbg() == 2 ? "          adbg += (1 - wv) * saturate(1 - d2 / r2);\n" : "") +
+                       "          [branch] if (wv > 0.001) {\n"
+                       "          float4 Kd = tex2Dlod(pplClT, float4(pplClUV(id * 4 + 1), 0, 0));\n"
+                       "          float a = saturate(1 - d2 / r2); a *= a * wv;\n"
                        "          L *= rsqrt(max(d2, 1e-6));\n"
                        "          float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
-                       "          float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n"
-                       "          float spb = pow(saturate(dot(Nb, normalize(L + V))), Kd.w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
-                       "          ") + acc + " += Kd.rgb * a * (Ld.w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + id);\n"
+                       "          float3 H = normalize(L + V);\n"
+                       "          float sp = pow(saturate(dot(Nb, H)), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n"
+                       "          float spb = pow(saturate(dot(Nb, H)), Kd.w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
+                       "          ") + acc + " += Kd.rgb * a * (Ld.w > 0 ? t0.rgb * ndl + sp : spb);\n"
+                       "          }\n"
                        "          }\n";
 }
 static const std::string kClLoop = [] {
     std::string s =
     "    // cl {\n"
     "    [branch] if (pplCl1.x > 0) {\n"
-    "      float3 acl = 0;\n"
+    "      float3 acl = 0; float adbg = 0;\n"
     "      float2 cn = P.xy * pplCl0.xy / max(P.z, 0.05);\n"
     "      float2 ct = clamp(floor((cn * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
     "      float cz = clamp(floor(log(max(P.z, 0.05)) * pplCl0.z + pplCl0.w), 0, 15);\n"
-    "      float4 hd = tex2Dlod(pplClT, float4(pplClUV(1024 + ct.x + 32 * (ct.y + 18 * cz)), 0, 0));\n"
+    "      float4 hd = tex2Dlod(pplClT, float4(pplClUV(2048 + ct.x + 32 * (ct.y + 18 * cz)), 0, 0));\n"
     "      [loop] for (int lj = 0; lj < 64; lj += 4) {\n"
     "        if (lj >= hd.y) break;\n"
-    "        float4 ids = tex2Dlod(pplClT, float4(pplClUV(10240 + (hd.x + lj) * 0.25), 0, 0));\n"
+    "        float4 ids = tex2Dlod(pplClT, float4(pplClUV(11264 + (hd.x + lj) * 0.25), 0, 0));\n"
     "        [loop] for (int lu = 0; lu < 4; lu++) {\n"
     "          if (lj + lu >= hd.y) break;\n"
     "          float id = ids.x; ids = ids.yzwx;\n" + cl_body("acl") +
@@ -5750,8 +5811,8 @@ static const std::string kClLoop = [] {
     "      add += acl;\n";
     // BLACK_PPL_CLDBG=1 (tests): every light in the texture as well, ignoring the lists - red where the two differ
     // (a light missing from this pixel's region), green: how much the lights add here
-    static const bool dbg = getenv("BLACK_PPL_CLDBG") && getenv("BLACK_PPL_CLDBG")[0] == '1';
-    if (dbg)
+    if (cl_dbg() == 2) s += "      add = float3(saturate(adbg), saturate(dot(acl, 1) * 2), 0) * 2;\n";
+    if (cl_dbg() == 1)
         s += "      float3 abf = 0;\n"
              "      [loop] for (int lb2 = 0; lb2 < 512; lb2++) {\n"
              "        if (lb2 >= pplCl1.z) break;\n"
@@ -5900,6 +5961,16 @@ static std::string build_sm3(bool ultra)
         const char *b = "(pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;";
         size_t a3 = s.find(b);
         if (a3 != std::string::npos) s.replace(a3, strlen(b), "(pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh * LSVIS(li);");
+        if (ultra && ppl_clustered_text()) { // stage 2: the lamps' wall tests read before the clustered loop - lsv is not kept live
+            // through it (with the atlas test in the loop the pass ran out of registers, X4505)
+            const size_t c0 = s.find("    // cl {\n");
+            if (c0 != std::string::npos) {
+                static const char *const rl[2][2] = {{"LSVIS(pplLmI.x)", "lmvis"}, {"LSVIS(pplLmI2.x)", "lmvis2"}};
+                for (const auto &r : rl)
+                    for (size_t q = c0; (q = s.find(r[0], q)) != std::string::npos;) s.replace(q, strlen(r[0]), r[1]);
+                s.insert(c0, "    float lmvis = LSVIS(pplLmI.x), lmvis2 = LSVIS(pplLmI2.x);\n");
+            }
+        }
         const char *m = "LSVIS(";
         for (size_t a4; (a4 = s.find(m)) != std::string::npos;) { // LSVIS(x) -> the cube that is for light x, or 1
             size_t e = s.find(')', a4);
@@ -5913,7 +5984,7 @@ static std::string build_sm3(bool ultra)
     {
         const char *k = "    res.rgb = saturate(res.rgb + add * pplTex.w);\n";
         size_t a5 = s.find(k);
-        if (a5 != std::string::npos)
+        if (a5 != std::string::npos && !(ultra && ppl_clustered_text())) // (BLACK_PPL_LAMPWALLS=2; not with stage 2: it kept lsv live)
             s.insert(a5 + strlen(k),
                      "    if (pplLsDbg.x > 0) {\n"
                      "      float4 dl[3] = {float4(0, 0, 0, 0), float4(0, 0, 0, 0), float4(0, 0, 0, 0)};\n"

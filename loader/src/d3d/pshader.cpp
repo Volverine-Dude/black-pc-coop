@@ -141,6 +141,9 @@ IDirect3DPixelShader9 *ps_host_shader()
         }
         static int nf3;
         if (!ok && nf3++ < 3) logf("[ppl] ps_3_0 light pass compile failed, shader model 2 instead: %s", errors.c_str());
+        if (!ok && nf3 <= 1 && getenv("BLACK_PPL_DUMPFAIL")) { // (tests: the light pass that did not compile, to a file)
+            if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPFAIL"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp);
+        }
     }
     if (!ok && ppl_this_draw()) { // ddx/ddy: ps_2_a; on failure the plain translation below
         std::string lit = psh_to_hlsl(def, cube, true);

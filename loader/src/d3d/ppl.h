@@ -80,11 +80,18 @@ struct PplMaskIn {
     float soft, glint_fr, env_share, env_len; // the lamps' size, a far glint's reach / reach, ENVSHADOW, ENVLEN
     float ss_len, ss_thick, lampsh, hard;
     int steps;
+    IDirect3DTexture9 *cl = nullptr, *atlas = nullptr; // stage 2: the clustered lights' texture and the shadow atlas (every lamp's level shadow)
+    float cl_consts[4] = {};                          // P00, P11, the depth slice's scale and bias
 };
 bool ppl_mask_on();
 void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
 IDirect3DTexture9 *ppl_mask_tex(float rows[3][4], float size[4], IDirect3DTexture9 *more[3]); // this frame's (nullptr: none)
 void ppl_mask_release();
+// ppl_shadow.cpp: the lamps' shadow atlas (stage 2): an octahedral tile (256 x 256) of a 4096 x 4096 R32F texture per lamp,
+// drawn once, again when its reach's geometry changes; -1: none yet (at most 2 drawn a frame). fade: 0-1 as it comes in
+constexpr int kAtlasPerRow = 16, kAtlasTilePx = 256;
+int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach); // tile_reach: the reach it was drawn for
+IDirect3DTexture9 *ppl_atlas_tex();
 IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)
 IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.cpp: the lamp's sharp cube (ppl_lamp_hard_cube_bind's)
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change

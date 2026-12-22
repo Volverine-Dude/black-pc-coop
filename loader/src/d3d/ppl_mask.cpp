@@ -65,7 +65,19 @@ const char *kMaskPS =
     "float4 LR[3] : register(c22);\n" // their lights' reach
     "float4 SL[4] : register(c25);\n" // the slot lights that light: world position, reach
     "float4 SW : register(c29);\n"    // their brightness (0: none)
-    "float4 K : register(c30);\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
+    "float4 K : register(c30);\n"
+    // stage 2: the clustered lights' texture (s11: lists, world positions, shadow-atlas tiles) and the atlas (s12) - the level
+    // shadow of every lamp past the tested ones
+    "sampler2D CLT : register(s11); sampler2D AT : register(s12);\n"
+    "float4 CP : register(c31);\n"   // P00, P11, the depth slice's scale and bias
+    "float4 CQ : register(c32);\n"   // x: on
+    "float2 ClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n"
+    "float2 AtUV(float3 d, float t) {\n"
+    "  d /= abs(d.x) + abs(d.y) + abs(d.z) + 1e-9;\n"
+    "  float2 e = d.z >= 0 ? d.xy : (1 - abs(d.yx)) * (d.xy >= 0 ? 1 : -1);\n"
+    "  float ty = floor(t / 16);\n"
+    "  return (float2(t - ty * 16, ty) * 256 + clamp((e * 0.5 + 0.5) * 256, 0.5, 255.5)) / 4096;\n"
+    "}\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
     "float2 Rot(float2 p, float2 rc) { return float2(p.x * rc.x - p.y * rc.y, p.x * rc.y + p.y * rc.x); }\n"
     // as ppl.cpp pplSsVis: the ray stepped through the depth; a step behind the stored surface by less than the
     // thickness is in an object's shadow, near ones count more; depths under 0.9 m (the gun and arms) do not cast
@@ -134,6 +146,26 @@ const char *kMaskPS =
     MK_LAMP(0, 0, x, o.c1, x) MK_LAMP(1, 0, y, o.c1, y) MK_LAMP(2, 0, z, o.c1, z) MK_LAMP(3, 0, w, o.c1, w)
     MK_LAMP(4, 1, x, o.c2, x) MK_LAMP(5, 1, y, o.c2, y) MK_LAMP(6, 1, z, o.c2, z) MK_LAMP(7, 1, w, o.c2, w)
     MK_LAMP(8, 2, x, o.c3, x) MK_LAMP(9, 2, y, o.c3, z)
+    "    [branch] if (CQ.x > 0) {\n" // every other lamp in this texel's region: its atlas map's level shadow
+    "      float2 nd = float2(uv.x * 2 - 1, 1 - uv.y * 2);\n"
+    "      float2 ct = clamp(floor((nd * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
+    "      float cz = clamp(floor(log(max(w, 0.05)) * CP.z + CP.w), 0, 15);\n"
+    "      float4 hd = tex2Dlod(CLT, float4(ClUV(2048 + ct.x + 32 * (ct.y + 18 * cz)), 0, 0));\n"
+    "      [loop] for (int lj = 0; lj < 64; lj += 4) {\n"
+    "        if (lj >= hd.y) break;\n"
+    "        float4 ids = tex2Dlod(CLT, float4(ClUV(11264 + (hd.x + lj) * 0.25), 0, 0));\n"
+    "        [loop] for (int lu = 0; lu < 4; lu++) {\n"
+    "          if (lj + lu >= hd.y) break;\n"
+    "          float id = ids.x; ids = ids.yzwx;\n"
+    "          float4 Wd = tex2Dlod(CLT, float4(ClUV(id * 4 + 2), 0, 0)), Xd = tex2Dlod(CLT, float4(ClUV(id * 4 + 3), 0, 0));\n"
+    "          float3 sd = Pw - Wd.xyz; float sl = length(sd);\n"
+    "          [branch] if (Xd.y > 0 && Wd.w >= 0 && sl < Xd.x) {\n" // (the atlas in metres; 1e6: nothing within reach)
+    "            float zm = tex2Dlod(AT, float4(AtUV(sd, floor(Wd.w)), 0, 0)).r;\n"
+    "            envk *= 1 - EnvK(zm > sl - 0.1 - 0.03 * sl, min(zm / Xd.x, 1), float4(Wd.xyz, Xd.x), Xd.y * Xd.w, Pw, N);\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
     "    o.c0.g = saturate(T); o.c3.g = envk;\n"
     "    float num = 0, den = 0;\n"
     "    [unroll] for (int i = 0; i < 4; i++) {\n"
@@ -264,7 +296,7 @@ void ppl_mask_build(const PplMaskIn &in)
         d->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
     };
     samp(0, dt);
-    float c[31][4] = {};
+    float c[33][4] = {};
     memcpy(c[0], rows, sizeof rows);
     memcpy(c[3], inv, sizeof inv);
     c[7][0] = in.soft, c[7][1] = in.ss_len, c[7][2] = in.ss_thick, c[7][3] = in.glint_fr;
@@ -281,7 +313,11 @@ void ppl_mask_build(const PplMaskIn &in)
         c[29][i] = in.sl[i][3] > 0.0f ? in.sw[i] : 0.0f;
     }
     c[30][0] = in.lampsh, c[30][1] = in.hard, c[30][2] = in.env_share, c[30][3] = in.env_len;
-    d->SetPixelShaderConstantF(0, &c[0][0], 31);
+    if (in.cl && in.atlas) { // stage 2
+        samp(11, in.cl), samp(12, in.atlas);
+        memcpy(c[31], in.cl_consts, 16), c[32][0] = 1.0f;
+    }
+    d->SetPixelShaderConstantF(0, &c[0][0], 33);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     const float x0 = -0.5f, y0 = -0.5f, x1 = (float)g_mk_w - 0.5f, y1 = (float)g_mk_h - 0.5f;
     const float quad[4][6] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
