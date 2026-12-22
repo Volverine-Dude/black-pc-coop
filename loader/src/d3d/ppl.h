@@ -106,7 +106,10 @@ const char *ppl_ps_epilogue(int mode);
 bool ppl_sm3_on();                     // BLACK_PPL_SM3 (default on): lit draws as a vs_3_0 / ps_3_0 pair
 int ppl_max_slots();
 constexpr int kSm3Extra = 61;          // the ps_3_0 light pass: the world lights past the 4 slots (pplL3 29 + pplL4 4 + pplL5 8 + pplL6 8 + pplL7 8 + pplL8 4: build_sm3)
-constexpr int kVl = 3 + kSm3Extra;     // the world lights picked a frame at most (g_vl)
+constexpr int kClExtra = 509;          // the clustered light pass (LIGHTING ULTRA with the shadow mask): every world light past the slots, from a texture
+constexpr int kVl = 3 + kClExtra;      // the world lights picked a frame at most (g_vl)
+bool ppl_clustered();                  // that pass in use: the lights in a texture with per-region lists (BLACK_PPL_CLUSTER=0: the 61 constant places)
+void ppl_cluster_release();
 constexpr int kFlatExtra = 25;         // ppl_sm3_flat: the world lights past the 4 slots in the unrolled light pass (was 8)
 int ppl_flat_extra();                  // that count (BLACK_PPL_FLAT_LIGHTS: a test, 0-29)
 extern int g_ppl_low_n; // LIGHTING LOW: the lights this lit draw's shader has room for (2 or 6)

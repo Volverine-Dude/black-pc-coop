@@ -2457,7 +2457,7 @@ void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride
     if (m) ppl_glow_sprites(&wpos[0][0], 4, ce >= 0 ? &col[0][0] : nullptr, 4, m);
 }
 
-static int lamp_pick(), lamp_best(); // (below, outside this namespace)
+static int lamp_pick(), lamp_best(), extra_cap(); // (below, outside this namespace)
 namespace {
 
 // Last frame's sprite clusters -> tracked glows (called once a frame, before the lights are picked)
@@ -3908,7 +3908,7 @@ void frame_world_lights()
             return (0.299f * v.col[0] + 0.587f * v.col[1] + 0.114f * v.col[2]) * v.reach * v.reach / std::fmax(v.pos[0] * v.pos[0] + v.pos[1] * v.pos[1] + v.pos[2] * v.pos[2], 1.0f);
         };
         const int best = lamp_best();
-        const int lim = (ppl_level() >= 5 ? 2 : 3) + kSm3Extra;
+        const int lim = (ppl_level() >= 5 ? 2 : 3) + extra_cap();
         auto find = [&](const float *w) {
             for (int i = 0; i < g_vl_n && i < lim; i++) {
                 const float dx = g_vl[i].wpos[0] - w[0], dy = g_vl[i].wpos[1] - w[1], dz = g_vl[i].wpos[2] - w[2];
@@ -4206,9 +4206,18 @@ bool g_ppl_ps_sm3, g_ppl_sm3_want;
 // 3 has no fixed-function fog). BLACK_PPL_SM3=0: the shader model 2 pass (5 lights, 3 on bump-mapped surfaces).
 bool ppl_sm3_on() { static const bool on = !(getenv("BLACK_PPL_SM3") && getenv("BLACK_PPL_SM3")[0] == '0'); return on && ppl_med(); }
 bool g_ppl_flat;
+// owner: "there is improvement but still has light swap and shadow swap, look on the internet about shader model 3 per
+// pixel lighting to see if we can render all lights" -> "Build stage 1": the lights past the slots no longer compete for
+// 61 constant places (the strongest ~64 of ~100 candidates in the m5 corridor were picked each frame, so lamps swapped in
+// and out as the player moved). LIGHTING ULTRA with the shadow mask: every candidate light goes into a texture with a
+// list per screen region (clustered shading: Olsson et al. 2012, Persson 2013 - lists built on the CPU), and the pixel
+// shader loops over its region's list only. Wine's unrolled form keeps the constant places. BLACK_PPL_CLUSTER=0: off
+bool ppl_clustered_text() { static const bool off = getenv("BLACK_PPL_CLUSTER") && getenv("BLACK_PPL_CLUSTER")[0] == '0'; return !off && ppl_ultra_shader() && ppl_mask_on(); }
+bool ppl_clustered() { return !g_ppl_flat && ppl_clustered_text(); }
+static int extra_cap() { return ppl_clustered() ? kClExtra : kSm3Extra; } // the lights past the slots the shader gets
 int ppl_max_slots() // (shader model 3 was 12, then 32; 5: the test head lamp; the unrolled form: 3 + kFlatExtra, ppl_sm3_flat)
 {
-    const int sm3 = 3 + (g_ppl_flat ? ppl_flat_extra() : kSm3Extra); // (the unrolled form: was 4 + - one light picked and never drawn)
+    const int sm3 = 3 + (g_ppl_flat ? ppl_flat_extra() : extra_cap()); // (the unrolled form: was 4 + - one light picked and never drawn)
     return ppl_sm3_on() ? (ppl_level() >= 5 ? sm3 - 1 : sm3) : (ppl_level() >= 5 ? 4 : 5);
 }
 // The CO-OP page's LIGHTING (owner): 0 OFF; 1 LOW = the 0.9.0 lighting (muzzle flashes - the player's, the
@@ -4305,7 +4314,7 @@ float g_ls_fade[kLsN]; // each tested light's level shadow, 0-1: fades in as it 
 static int lamp_best()
 {
     const int slots = ppl_level() >= 5 ? 2 : 3; // (as ppl_upload)
-    for (int i = 0; i < g_vl_n && i < slots + kSm3Extra; i++)
+    for (int i = 0; i < g_vl_n && i < slots + extra_cap(); i++)
         if (g_vl[i].spec_only && !g_vl[i].spark) return i;
     return -1;
 }
@@ -4559,7 +4568,7 @@ static void mask_frame()
     const int slots = ppl_level() >= 5 ? 2 : 3; // (as ppl_upload)
     for (int q = 0; q < kMaskLamps && q < kLsN; q++) { // (as ppl_upload's c56-c68: lights the shader gets, with a cube)
         const int vi = g_ls_vl[q];
-        if (vi < 0 || vi >= g_vl_n || vi >= slots + kSm3Extra) continue;
+        if (vi < 0 || vi >= g_vl_n || vi >= slots + extra_cap()) continue;
         const int cb = g_ls_cube[q];
         if (cb < 0) continue;
         const ViewLight &v = g_vl[vi];
@@ -4822,6 +4831,131 @@ void ppl_before_present(IDirect3DDevice9 *d, int w, int h)
 // from its clip position, so skinned arms and the gun work like level geometry and no world matrix is needed.
 extern int g_ps19; // pshader.h
 
+// ---- The clustered light pass (ppl_clustered): the lights past the slots in a texture, a list per screen region ----
+// One A32B32G32R32F texture, 1024 x 64 (kCl*), rebuilt once a frame (after frame_world_lights):
+//   texels 0-1023: light i at 2i (view position, reach - negative: reflect-only) and 2i + 1 (colour x gain, glint sharpness),
+//     as the constant places had them (far glints' longer reach and sharper lobe included);
+//   from kClHead: one texel per region (x + kClX (y + kClY z)): its list's start (in indices, a multiple of 4) and length;
+//   from kClIdx: the lists, 4 light numbers a texel.
+// Regions: kClX x kClY screen tiles x kClZ depth slices (exponential, 0.5 m to 400 m). A light goes into every region
+// whose view-space box its sphere (its glint's reach) touches - first test: the screen rectangle of its box and the
+// slices of its depth range (that alone filled regions past kClMax: 35000 entries a frame dropped in the corridor);
+// strongest first, kClMax a region at most.
+constexpr int kClW = 1024, kClH = 64, kClX = 32, kClY = 18, kClZ = 16, kClMax = 64;
+constexpr int kClHead = 1024, kClIdx = kClHead + kClX * kClY * kClZ;
+constexpr float kClZn = 0.5f, kClZf = 400.0f;
+namespace {
+IDirect3DTexture9 *g_cl_tex;
+bool g_cl_failed;
+uint32_t g_cl_frame = ~0u;
+float g_cl_consts[2][4]; // c48: P00, P11, slice scale, slice bias; c49: x on
+struct ClStat { uint64_t lights, entries, full, frames; } g_cl_stat;
+}
+void ppl_cluster_release()
+{
+    if (g_cl_tex) g_cl_tex->Release();
+    g_cl_tex = nullptr;
+    g_cl_frame = ~0u;
+}
+static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float gain)
+{
+    const uint32_t f = g_frame_count.load();
+    if (g_cl_frame == f) return g_cl_tex;
+    g_cl_frame = f;
+    g_cl_consts[1][0] = 0.0f;
+    if (g_cl_failed || !(g_inv_p00 > 0.0f) || !(g_inv_p11 > 0.0f)) return nullptr;
+    if (!g_cl_tex && FAILED(d->CreateTexture(kClW, kClH, 1, D3DUSAGE_DYNAMIC, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &g_cl_tex, nullptr))) {
+        g_cl_failed = true;
+        logf("[ppl] clustered lights: no A32B32G32R32F texture - the constant places");
+        return nullptr;
+    }
+    static std::vector<float> tx(kClW * kClH * 4);
+    std::fill(tx.begin(), tx.end(), 0.0f);
+    float (*T)[4] = reinterpret_cast<float (*)[4]>(tx.data());
+    const float p00 = 1.0f / g_inv_p00, p11 = 1.0f / g_inv_p11;
+    const float zk = (float)kClZ / logf(kClZf / kClZn), zb = -logf(kClZn) * zk;
+    const int nl = std::max(0, std::min(g_vl_n - slots, kClExtra));
+    static uint16_t cnt[kClX * kClY * kClZ];
+    static uint16_t lst[kClX * kClY * kClZ][kClMax];
+    memset(cnt, 0, sizeof cnt);
+    uint32_t entries = 0, full = 0;
+    float sz[kClZ + 1]; // the slices' depths
+    for (int z = 0; z <= kClZ; z++) sz[z] = z == 0 ? 0.0f : z == kClZ ? 1e6f : kClZn * expf(z / zk);
+    for (int i = 0; i < nl; i++) {
+        const ViewLight &v = g_vl[slots + i];
+        float r = v.reach, g = gain, ex = glint_far(0);
+        if (v.spec_only) { // (as the constant places: far glints reach further, sharper, a little brighter)
+            const float t = far_t(v);
+            r *= 1.0f + (glint_far(1) - 1.0f) * t, ex += (glint_far(2) - ex) * t, g *= 1.0f + (glint_far(3) - 1.0f) * t;
+        }
+        float *P = T[2 * i], *K = T[2 * i + 1];
+        memcpy(P, v.pos, 12), P[3] = v.spec_only ? -r : r;
+        K[0] = v.col[0] * g, K[1] = v.col[1] * g, K[2] = v.col[2] * g, K[3] = ex;
+        if (K[0] + K[1] + K[2] <= 0.0f) continue;
+        const float px = v.pos[0], py = v.pos[1], pz = v.pos[2];
+        if (pz + r < 0.05f) continue; // behind the eye
+        int x0 = 0, x1 = kClX - 1, y0 = 0, y1 = kClY - 1;
+        const float zn = pz - r, zf = pz + r;
+        if (zn > 0.1f) { // the box's screen rectangle (else: it reaches the eye - the whole screen)
+            const float ax = std::fmin((px - r) / zn, (px - r) / zf) * p00, bx = std::fmax((px + r) / zn, (px + r) / zf) * p00;
+            const float ay = std::fmin((py - r) / zn, (py - r) / zf) * p11, by = std::fmax((py + r) / zn, (py + r) / zf) * p11;
+            if (ax > 1.0f || bx < -1.0f || ay > 1.0f || by < -1.0f) continue; // off screen
+            x0 = std::max(0, (int)floorf((ax * 0.5f + 0.5f) * kClX)), x1 = std::min(kClX - 1, (int)floorf((bx * 0.5f + 0.5f) * kClX));
+            y0 = std::max(0, (int)floorf((-by * 0.5f + 0.5f) * kClY)), y1 = std::min(kClY - 1, (int)floorf((-ay * 0.5f + 0.5f) * kClY));
+        }
+        const int z0 = std::max(0, std::min(kClZ - 1, (int)floorf(logf(std::fmax(zn, 0.05f)) * zk + zb)));
+        const int z1 = std::max(0, std::min(kClZ - 1, (int)floorf(logf(std::fmax(zf, 0.05f)) * zk + zb)));
+        const float r2 = r * r;
+        for (int z = z0; z <= z1; z++) {
+            const float za = sz[z], zc = sz[z + 1];
+            const float dz = pz < za ? za - pz : pz > zc ? pz - zc : 0.0f;
+            if (dz * dz >= r2) continue;
+            for (int y = y0; y <= y1; y++) {
+                // the region's box: the tile's rays (ndc / P) over the slice's depths
+                const float ny0 = 1.0f - 2.0f * (y + 1) / kClY, ny1 = 1.0f - 2.0f * y / kClY;
+                const float ya = std::fmin(std::fmin(ny0 * za, ny0 * zc), std::fmin(ny1 * za, ny1 * zc)) / p11;
+                const float yb = std::fmax(std::fmax(ny0 * za, ny0 * zc), std::fmax(ny1 * za, ny1 * zc)) / p11;
+                const float dy = py < ya ? ya - py : py > yb ? py - yb : 0.0f;
+                if (dz * dz + dy * dy >= r2) continue;
+                // the tiles in this row whose box meets [px - rr, px + rr] (rr: the sphere's half-width left here): a tile's
+                // box runs from nx0 (zc if nx0 < 0, else za) / P00 to nx1 (za if nx1 < 0, else zc) / P00 - both rise with x
+                const float rr = sqrtf(r2 - dz * dz - dy * dy), qa = px - rr, qb = px + rr;
+                const float t1 = qa > 0.0f ? qa * p00 / zc : qa * p00 / std::fmax(za, 1e-3f); // nx1 > t1
+                const float t0 = qb > 0.0f ? qb * p00 / std::fmax(za, 1e-3f) : qb * p00 / zc; // nx0 < t0
+                const int xa = std::max(x0, (int)floorf((t1 + 1.0f) * kClX * 0.5f)), xb = std::min(x1, (int)ceilf((t0 + 1.0f) * kClX * 0.5f) - 1);
+                for (int x = xa; x <= xb; x++) {
+                    const int c = x + kClX * (y + kClY * z);
+                    if (cnt[c] < kClMax) lst[c][cnt[c]++] = (uint16_t)i, entries++;
+                    else full++;
+                }
+            }
+        }
+    }
+    int at = 0; // in indices
+    const int cap = (kClW * kClH - kClIdx) * 4;
+    for (int c = 0; c < kClX * kClY * kClZ; c++) {
+        int n = cnt[c];
+        if (at + n > cap) n = std::max(0, cap - at), full += cnt[c] - n;
+        float *H = T[kClHead + c];
+        H[0] = (float)at, H[1] = (float)n;
+        for (int k = 0; k < n; k++) T[kClIdx + (at + k) / 4][(at + k) % 4] = (float)lst[c][k];
+        at += (n + 3) & ~3;
+    }
+    D3DLOCKED_RECT lr;
+    if (FAILED(g_cl_tex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) return nullptr;
+    for (int y = 0; y < kClH; y++) memcpy((uint8_t *)lr.pBits + y * lr.Pitch, &tx[y * kClW * 4], kClW * 16);
+    g_cl_tex->UnlockRect(0);
+    g_cl_consts[0][0] = p00, g_cl_consts[0][1] = p11, g_cl_consts[0][2] = zk, g_cl_consts[0][3] = zb;
+    g_cl_consts[1][0] = 1.0f, g_cl_consts[1][2] = (float)nl;
+    g_cl_stat.lights += nl, g_cl_stat.entries += entries, g_cl_stat.full += full, g_cl_stat.frames++;
+    if (g_cl_stat.frames == 600) {
+        logf("[ppl] clustered lights: %.1f lights a frame, %.0f region entries, %.1f dropped (a region full)", g_cl_stat.lights / 600.0,
+             g_cl_stat.entries / 600.0, g_cl_stat.full / 600.0);
+        g_cl_stat = {};
+    }
+    return g_cl_tex;
+}
+
 void ppl_upload(IDirect3DDevice9 *d)
 {
     static const float bump = env_f("BLACK_PPL_BUMP", 0.03f);   // height of full white over black, metres
@@ -4871,6 +5005,11 @@ void ppl_upload(IDirect3DDevice9 *d)
     if (g_vl_n && !g_vl[0].spark && ppl_shadow_bind(d, g_vl[0].wpos)) C[1][3] = std::fmin(std::fmax(g_sh_fade, 0.0f), 1.0f); // (faded at a change)
     // world lights 4-5 in c19-c22 (the bump-map matrices: free when no stage bump-maps; ppl_ps_decls(true)). Set
     // after upload_ps_constants, which sends c0-c22 again on every draw.
+    if (g_ppl_ps_sm3 && ppl_clustered()) { // the lights past the slots: the clustered texture (s10), c48-c49
+        IDirect3DTexture9 *ct = cluster_build(d, slots, gain);
+        ppl_stage_bind(d, 10, ct, 3);
+        send_consts(d, true, 48, &g_cl_consts[0][0], 2);
+    }
     if (g_ppl_ps_sm3) { // ps_3_0: world lights 4-12 in c32-c40 (position, reach) / c41-c49 (colour), the fog switch c50
         // world lights 4-32: c70-c98 position + reach, c99-c127 colour, c128.x how many (the shader's loop stops there);
         // 33-36: c137-c140 / c141-c144, c128.y how many; 37-44: c145-c152 / c153-c160, c128.z how many (their own short
@@ -4880,11 +5019,12 @@ void ppl_upload(IDirect3DDevice9 *d)
         static_assert(kSm3Extra == 61, "c70-c128 hold 29 lights, c137-c144 4, c145-c160 8, c188-c219 16, c32-c39 the last 4");
         float x[59][4] = {}, y[24][4] = {}, z[32][4] = {}, w[8][4] = {}, n2[4] = {}; // y: c137-c160, z: c188-c219, w: c32-c39
         int ne = 0;
+        const bool cl = ppl_clustered(); // (the constant places: none - the clustered pass has them all)
         for (int i = 0; i < 29; i++) x[i][3] = 1.0f;
         for (int i = 0; i < 4; i++) y[i][3] = 1.0f;
         for (int i = 0; i < 8; i++) y[8 + i][3] = 1.0f, z[i][3] = 1.0f, z[16 + i][3] = 1.0f;
         for (int i = 0; i < 4; i++) w[i][3] = 1.0f;
-        for (int i = 0; i < kSm3Extra && slots + i < g_vl_n; i++, ne++) {
+        for (int i = 0; !cl && i < kSm3Extra && slots + i < g_vl_n; i++, ne++) {
             const ViewLight &v = g_vl[slots + i];
             float *P = i < 29 ? x[i] : i < 33 ? y[i - 29] : i < 41 ? y[8 + i - 33] : i < 49 ? z[i - 41] : i < 57 ? z[16 + i - 49] : w[i - 57];
             float *K = i < 29 ? x[29 + i] : i < 33 ? y[4 + i - 29] : i < 41 ? y[16 + i - 33] : i < 49 ? z[8 + i - 41] : i < 57 ? z[24 + i - 49] : w[4 + i - 57];
@@ -4960,7 +5100,7 @@ void ppl_upload(IDirect3DDevice9 *d)
         for (int s = 0; s < kLsN; s++) {
             const int vi = g_ls_vl[s];
             float id = -1.0f;
-            if (vi >= 0 && vi < g_vl_n) id = vi < slots ? 1.0f + vi : vi - slots < kSm3Extra ? 4.0f + (vi - slots) : -1.0f;
+            if (vi >= 0 && vi < g_vl_n) id = vi < slots ? 1.0f + vi : vi - slots < extra_cap() ? 4.0f + (vi - slots) : -1.0f;
             const int cb = id >= 0 ? g_ls_cube[s] : -1;
             if (cb >= 0) memcpy(lw[3 + s], g_ls_pos[cb], 12), lw[3 + s][3] = g_ls_reach[cb];
             else lw[3 + s][3] = 1.0f;
@@ -5337,10 +5477,15 @@ const char *ppl_ps_decls(int mode)
                 const size_t f = x.find("float pplSsVis(");
                 if (f != std::string::npos) x.erase(f);
                 x += kMaskUp;
+                if (ppl_clustered_text())
+                    x += "float4 pplCl0 : register(c48);\n" // the clustered lights: P00, P11, the depth slice's scale and bias
+                         "float4 pplCl1 : register(c49);\n" // x: on
+                         "float2 pplClUV(float a) { float y = floor(a / 1024); return float2((a - y * 1024 + 0.5) / 1024, (y + 0.5) / 64); }\n";
                 for (int i = 1; i <= 8; i++) { // s7-s14: no cubes (the wall tests come from the mask: s7-s9)
                     char k2[64], r2[64];
                     snprintf(k2, sizeof k2, "samplerCUBE pplLS%d : register(s%d);\n", i, 6 + i);
                     snprintf(r2, sizeof r2, i <= 3 ? "sampler2D pplMask%d : register(s%d);\n" : "", i, 6 + i);
+                    if (i == 4 && ppl_clustered_text()) snprintf(r2, sizeof r2, "sampler2D pplClT : register(s10);\n"); // (the clustered lights)
                     const size_t a = s.find(k2);
                     if (a != std::string::npos) s.replace(a, strlen(k2), r2);
                 }
@@ -5555,6 +5700,69 @@ static std::string sm3_tail(const char *var, const char *larr, const char *carr,
 }
 static std::string kSm3Tail3() { return sm3_tail("la", "pplL6", "pplC6", "pplN.w", 45, 8) + sm3_tail("lb", "pplL7", "pplC7", "pplN2.x", 53, 8) + sm3_tail("lc", "pplL8", "pplC8", "pplN2.y", 61, 4); }
 
+// the constant places' loops (world lights 4-64: the 29's loop and kSm3Tail / 2 / 3)
+static std::string const_loops()
+{
+    return std::string("    [loop] for (int lk = 0; lk < 29; lk++) {\n"
+                       "      if (lk >= pplN.x) break;\n"
+                       "      float3 L = pplL3[lk].xyz - P; float d2 = dot(L, L); float r2 = pplL3[lk].w * pplL3[lk].w;\n"
+                       "      [branch] if (d2 < r2) {\n"
+                       "      float a = saturate(1 - d2 / r2); a *= a;\n"
+                       "      L *= rsqrt(max(d2, 1e-6));\n"
+                       "      float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
+                       "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), pplC3[lk].w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
+                       "      add += pplC3[lk].rgb * a * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + lk);\n"
+                       "      }\n"
+                       "    }\n") + kSm3Tail + kSm3Tail2 + kSm3Tail3();
+}
+// the clustered pass (ppl_clustered, cluster_build): the pixel's region from its view position, then its list - each light
+// read from the texture (no constant array: no compare per element). Marked for ppl_sm3_flat (the constant places back)
+static std::string cl_body(const char *acc) // one light from the texture (id), into acc
+{
+    return std::string("          float4 Ld = tex2Dlod(pplClT, float4(pplClUV(id * 2), 0, 0)), Kd = tex2Dlod(pplClT, float4(pplClUV(id * 2 + 1), 0, 0));\n"
+                       "          float3 L = Ld.xyz - P; float d2 = dot(L, L); float r2 = Ld.w * Ld.w;\n"
+                       "          [branch] if (d2 < r2) {\n"
+                       "          float a = saturate(1 - d2 / r2); a *= a;\n"
+                       "          L *= rsqrt(max(d2, 1e-6));\n"
+                       "          float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
+                       "          float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n"
+                       "          float spb = pow(saturate(dot(Nb, normalize(L + V))), Kd.w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
+                       "          ") + acc + " += Kd.rgb * a * (Ld.w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + id);\n"
+                       "          }\n";
+}
+static const std::string kClLoop = [] {
+    std::string s =
+    "    // cl {\n"
+    "    [branch] if (pplCl1.x > 0) {\n"
+    "      float3 acl = 0;\n"
+    "      float2 cn = P.xy * pplCl0.xy / max(P.z, 0.05);\n"
+    "      float2 ct = clamp(floor((cn * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
+    "      float cz = clamp(floor(log(max(P.z, 0.05)) * pplCl0.z + pplCl0.w), 0, 15);\n"
+    "      float4 hd = tex2Dlod(pplClT, float4(pplClUV(1024 + ct.x + 32 * (ct.y + 18 * cz)), 0, 0));\n"
+    "      [loop] for (int lj = 0; lj < 64; lj += 4) {\n"
+    "        if (lj >= hd.y) break;\n"
+    "        float4 ids = tex2Dlod(pplClT, float4(pplClUV(10240 + (hd.x + lj) * 0.25), 0, 0));\n"
+    "        [loop] for (int lu = 0; lu < 4; lu++) {\n"
+    "          if (lj + lu >= hd.y) break;\n"
+    "          float id = ids.x; ids = ids.yzwx;\n" + cl_body("acl") +
+    "        }\n"
+    "      }\n"
+    "      add += acl;\n";
+    // BLACK_PPL_CLDBG=1 (tests): every light in the texture as well, ignoring the lists - red where the two differ
+    // (a light missing from this pixel's region), green: how much the lights add here
+    static const bool dbg = getenv("BLACK_PPL_CLDBG") && getenv("BLACK_PPL_CLDBG")[0] == '1';
+    if (dbg)
+        s += "      float3 abf = 0;\n"
+             "      [loop] for (int lb2 = 0; lb2 < 512; lb2++) {\n"
+             "        if (lb2 >= pplCl1.z) break;\n"
+             "        float id = lb2;\n" + cl_body("abf") +
+             "      }\n"
+             "      add = float3(saturate(length(acl - abf) * 40), saturate(dot(acl, 1) * 2), 0) * 2;\n";
+    s += "    }\n"
+         "    // } cl\n";
+    return s;
+}();
+
 // The ps_3_0 epilogue (mode 2), and its LIGHTING ULTRA variant (mode 3: soft cube shadows, screen-space shadows)
 static std::string build_sm3(bool ultra)
 {
@@ -5583,17 +5791,7 @@ static std::string build_sm3(bool ultra)
     // temporaries, was 30); unrolled, Windows' D3D9 refused the shader (CreatePixelShader failed: those surfaces washed
     // out white). owner: "we can try to increase light limits to 36": lights 33-36 have their own array and loop
     // (kSm3Tail) - 4 compares a read there, the 29's loop as it was
-    s.insert(at, std::string("    [loop] for (int lk = 0; lk < 29; lk++) {\n"
-                 "      if (lk >= pplN.x) break;\n"
-                 "      float3 L = pplL3[lk].xyz - P; float d2 = dot(L, L); float r2 = pplL3[lk].w * pplL3[lk].w;\n"
-                 "      [branch] if (d2 < r2) {\n"
-                 "      float a = saturate(1 - d2 / r2); a *= a;\n"
-                 "      L *= rsqrt(max(d2, 1e-6));\n"
-                 "      float ndl = chr > 0 ? saturate(dot(N, L) * 0.35 + 0.65) : saturate(dot(Nb, L)) * saturate(dot(N, L) * 8);\n"
-                 "      float sp = pow(saturate(dot(Nb, normalize(L + V))), 24) * 0.5 * gloss * (ndl > 0) * (1 - chr);\n      float spb = pow(saturate(dot(Nb, normalize(L + V))), pplC3[lk].w) * 0.5 * gloss * (ndl > 0) * (1 - chr) * GLINT_K;\n"
-                 "      add += pplC3[lk].rgb * a * (pplL3[lk].w > 0 ? t0.rgb * ndl + sp : spb) * LSVIS(4 + lk);\n"
-                 "      }\n"
-                 "    }\n") + kSm3Tail + kSm3Tail2 + kSm3Tail3());
+    s.insert(at, ultra && ppl_clustered_text() ? kClLoop : const_loops()); // (HIGH: no sampler free - the constant places)
     // ULTRA: the slot lights' loop runs as a loop (was unrolled 4 times: the screen-space trace and the soft cube would be
     // compiled 4 times over); only these lights - the player's flash and the 3 strongest at the camera - get the
     // screen-space shadow (a trace for each of up to 32 lights cost ~20 ms a frame at 3840x2160 in the m5 corridor)
@@ -5773,6 +5971,22 @@ std::string ppl_sm3_flat(const std::string &lit)
         if (p != std::string::npos) s.replace(p, strlen(a), b);
         else if (must && miss++ < 3) logf("[ppl] unrolled light pass: a piece was not found (%.40s) - check ppl_sm3_flat", a);
     };
+    { // the clustered pass (ppl_clustered): the unrolled form has the constant places
+        const size_t a = s.find("    // cl {\n"), e = a == std::string::npos ? a : s.find("    // } cl\n", a);
+        if (e != std::string::npos) {
+            std::string c = const_loops();
+            for (size_t q = 0; (q = c.find("LSVIS(", q)) != std::string::npos;) { // (LSVIS spelled out, as in the shader by now)
+                const size_t r = c.find(')', q);
+                const std::string x = c.substr(q + 6, r - q - 6);
+                const std::string v = "(1 - dot((float4)(" + x + " == pplLsI[0]), 1 - lsv[0]) - dot((float4)(" + x + " == pplLsI[1]), 1 - lsv[1]) - dot((float4)(" + x +
+                                      " == pplLsI[2]), 1 - lsv[2]))";
+                c.replace(q, r - q + 1, v);
+                q += v.size();
+            }
+            glint_tokens(c);
+            s.replace(a, e + strlen("    // } cl\n") - a, c);
+        }
+    }
     char n[64];
     snprintf(n, sizeof n, "[loop] for (int lk = 0; lk < %d; lk++) {\n", ppl_flat_extra());
     rep("[loop] for (int lk = 0; lk < 29; lk++) {\n", n, true);
