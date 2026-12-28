@@ -15,6 +15,7 @@
 #include "d3d/ppl.h"
 
 #include "common.h"
+#include "d3d/draw.h"
 #include "d3d/host.h"
 #include "d3d/shader_cache.h"
 #include "d3d/state.h"
@@ -82,13 +83,28 @@ const char *kWaterPS =
     "float4 wProj : register(c169);\n"  // x, y: 1 / P00, 1 / P11
     "float4 wRef : register(c170);\n"   // x: refraction (screen offset a unit of slope), y: murk (how fast the depth takes the light), z: the game's fog is on for this draw
     "float4 wL[16] : register(c171);\n" // 8 world lights: view position, reach; colour
-    "float4 wN : register(c187);\n"     // x: how many
+    "float4 wN : register(c187);\n"     // x: how many; yzw: the sun's colour (ppl.cpp g_skysun_col: mission 6's sun)
     "sampler2D wTex : register(s0);\n"
     "sampler2D wNrm : register(s13);\n"   // the wave normals (make_waves): x / z slope in r / g, 0.5 = flat, +-2 at 0 / 1
     "sampler2D wCol : register(s14);\n"
     "sampler2D wDepth : register(s15);\n"
     "struct PSIn { float4 d0 : COLOR0; float4 t0 : TEXCOORD0; float4 t4 : TEXCOORD4; float4 t7 : TEXCOORD7; };\n"
     "float2 toUV(float3 P) { return float2(0.5 + 0.5 * P.x / (P.z * wProj.x), 0.5 - 0.5 * P.y / (P.z * wProj.y)); }\n"
+    // owner: "water seems to be many small square of texture": one square tile, laid out in rows by every layer, all three lined
+    // up. Now each layer is turned its own way and cut into triangles of about a tile; each corner takes the wave map from its
+    // own random place, the three blended (by-example noise / hex tiling; the weights keep the waves' height) - no repeat
+    "float2 wHash(float2 p) { float3 q = frac(p.xyx * float3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return frac((q.xx + q.yz) * q.zy); }\n"
+    "float2 wWaves(float2 p, float4 L, float2 mv) {\n" // L: cos, sin of the layer's turn, tiles a unit, strength; mv: its drift
+    "  float2 uv = float2(dot(p, L.xy), dot(p, float2(-L.y, L.x))) * L.z + mv;\n"
+    "  float2 dx = ddx(uv), dy = ddy(uv);\n"
+    "  float2 sk = float2(uv.x - 0.57735027 * uv.y, 1.15470054 * uv.y) * 1.3;\n"
+    "  float2 b = floor(sk), f = sk - b; float z = 1 - f.x - f.y; float o = z < 0;\n"
+    "  float3 w = float3(abs(z), lerp(f.yx, 1 - f.yx, o)); w *= w; w /= sqrt(dot(w, w));\n"
+    "  float2 g = (tex2Dgrad(wNrm, uv + wHash(b + o), dx, dy).rg * 2 - 1) * w.x\n"
+    "           + (tex2Dgrad(wNrm, uv + wHash(b + float2(o, 1 - o)), dx, dy).rg * 2 - 1) * w.y\n"
+    "           + (tex2Dgrad(wNrm, uv + wHash(b + float2(1 - o, o)), dx, dy).rg * 2 - 1) * w.z;\n"
+    "  return (g.x * L.xy + g.y * float2(-L.y, L.x)) * L.w;\n"
+    "}\n"
     "float4 main(PSIn I) : COLOR0 {\n"
     "  float3 V = I.t4.xyz;\n"
     "  float3 Pw = float3(dot(wVW[0].xyz, V) + wVW[0].w, dot(wVW[1].xyz, V) + wVW[1].w, dot(wVW[2].xyz, V) + wVW[2].w);\n"
@@ -97,10 +113,12 @@ const char *kWaterPS =
     // good": the surface is a tiling wave-spectrum normal map (make_waves) in three layers - about 10, 3.6 and 1.3 m across,
     // drifting different ways - instead of six smooth sines (a slow gel-like swell). The mip-mapped map calms the far water.
     "  float2 p = Pw.xz * wPar.x;\n"
-    "  float2 g = (tex2D(wNrm, p * 0.31 + t * float2(0.013, 0.007)).rg * 2 - 1) * 2\n"
-    "           + (tex2D(wNrm, p * 0.83 + float2(0.37, 0.11) + t * float2(-0.021, 0.017)).rg * 2 - 1) * 1.2\n"
-    "           + (tex2D(wNrm, p * 2.3 + float2(0.71, 0.53) + t * float2(0.043, -0.031)).rg * 2 - 1) * 0.7;\n"
+    "  float2 g = wWaves(p, float4(0.940, 0.342, 0.31, 2), t * float2(0.013, 0.007))\n"
+    "           + wWaves(p, float4(0.819, -0.574, 0.83, 1.2), t * float2(-0.021, 0.017))\n"
+    "           + wWaves(p, float4(0.259, 0.966, 2.3, 0.7), t * float2(0.043, -0.031));\n"
     "  float s = wPar.y * saturate(60 / max(V.z, 1));\n" // calmer far away (no shimmer); 60 m (was 30: the docks' far water went mirror-flat)
+    // livelier and calmer patches, tens of metres across, wandering slowly
+    "  s *= 1 + 0.25 * sin(Pw.x * 0.11 + 2 * sin(Pw.z * 0.07 + t * 0.05)) * sin(Pw.z * 0.13 + 2 * sin(Pw.x * 0.05 - t * 0.04));\n"
     "  float3 Nw = normalize(float3(-g.x * s, 1, -g.y * s));\n"
     "  float3 N = normalize(wVW[0].xyz * Nw.x + wVW[1].xyz * Nw.y + wVW[2].xyz * Nw.z);\n"
     "  float3 E = normalize(-V);\n"
@@ -132,7 +150,7 @@ const char *kWaterPS =
     "    refl = lerp(miss, hc, hit);\n"
     "  }\n"
     // the world light's glint and the lights' reflections on the ripples
-    "  float3 spec = wSun.w * (pow(saturate(dot(R, wSun.xyz)), 400) * 4 + pow(saturate(dot(R, wSun.xyz)), 40) * 0.15) * float3(0.9, 0.95, 1);\n"
+    "  float3 spec = wSun.w * (pow(saturate(dot(R, wSun.xyz)), 260) * 4 + pow(saturate(dot(R, wSun.xyz)), 28) * 0.15) * wN.yzw;\n"
     "  [unroll] for (int j = 0; j < 8; j++) {\n"
     "    float3 Ld = wL[2 * j].xyz - V; float dl = length(Ld); float3 L = Ld / max(dl, 0.01);\n"
     "    float rr = dot(R, L); float on = j < wN.x;\n"
@@ -257,19 +275,120 @@ bool make_waves(IDirect3DDevice9 *d)
     return true;
 }
 
+// The wave map as it is now (owner: "is there a way make the water more normal procedural ?"): the tile's waves summed on the
+// GPU once a frame, each running at its own speed (deep water: long waves faster), so the surface changes shape instead of
+// a still picture sliding. 64 waves, most of them along one wind; 16-bit floats (the 8-bit map's steps showed as facets
+// close by). Same scale and rms slope as make_waves, which stays as the fallback.
+constexpr int kWv = 64, kWvN = 256;
+IDirect3DTexture9 *g_wv_tex;
+IDirect3DPixelShader9 *g_wv_ps;
+bool g_wv_failed;
+uint32_t g_wv_frame;
+const char *kWavePS =
+    "float4 kx[16] : register(c0); float4 ky[16] : register(c16); float4 ph[16] : register(c32); float4 am[16] : register(c48);\n"
+    "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n"
+    "  float2 g = 0;\n"
+    "  [unroll] for (int i = 0; i < 16; i++) {\n"
+    "    float4 q = abs(frac(kx[i] * uv.x + ky[i] * uv.y + ph[i]) * 2 - 1);\n"
+    "    q = (q * q * (3 - 2 * q) * 2 - 1) * am[i];\n" // (a cosine, within 1 %)
+    "    g += float2(dot(q, kx[i]), dot(q, ky[i]));\n"
+    "  }\n"
+    "  return float4(g * 0.25 + 0.5, 1, 1);\n" // (as make_waves: 0 / 1 = -2 / +2)
+    "}\n";
+
+float water_speed()
+{
+    static const float v = env_num("BLACK_PPL_WATER_SPEED", 1.3f); // (owner: "the water needs to have 30 % more motions")
+    return v;
+}
+
+bool wave_pass(IDirect3DDevice9 *d)
+{
+    static const bool off = getenv("BLACK_PPL_WATER_ANIM") && getenv("BLACK_PPL_WATER_ANIM")[0] == '0';
+    if (off || g_wv_failed) return false;
+    static float kx[kWv], ky[kWv], am[kWv];
+    static double ph0[kWv], om[kWv];
+    if (!g_wv_ps) {
+        std::vector<uint8_t> code;
+        std::string errors;
+        if (!compile_cached(kWavePS, "ppl_wave_ps", {"ps_3_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_wv_ps))) {
+            g_wv_ps = nullptr, g_wv_failed = true;
+            logf("[water] the wave pass failed - the still wave map: %s", errors.c_str());
+            return false;
+        }
+        uint32_t r = 0x2545F491u;
+        auto rnd = [&]() { r = r * 1664525u + 1013904223u; return (float)(r >> 8) / 16777216.0f; };
+        double sum = 0;
+        const double tile = 3.0 / 0.31; // (m: the largest layer's)
+        for (int i = 0; i < kWv; i++) {
+            const float k = 2.0f + 30.0f * rnd() * rnd(), an = 1.9f * (rnd() + rnd() - 1.0f); // (round the wind, up to ~110 degrees off it)
+            kx[i] = std::round(k * std::cos(an)), ky[i] = std::round(k * std::sin(an));
+            if (kx[i] == 0 && ky[i] == 0) kx[i] = 1;
+            const float kk = std::sqrt(kx[i] * kx[i] + ky[i] * ky[i]);
+            am[i] = (0.5f + rnd()) / std::pow(kk, 1.9f);
+            ph0[i] = rnd();
+            om[i] = std::sqrt(9.81 * 6.283185307 * kk / tile) / 6.283185307; // turns a second
+            sum += 0.5 * am[i] * am[i] * kk * kk;
+        }
+        const float scale = 0.22f / (float)std::sqrt(sum);
+        for (float &a : am) a *= scale;
+        logf("[water] waves made on the GPU each frame (%d, a %dx%d map)", kWv, kWvN, kWvN);
+    }
+    if (!g_wv_tex && FAILED(d->CreateTexture(kWvN, kWvN, 0, D3DUSAGE_RENDERTARGET | D3DUSAGE_AUTOGENMIPMAP, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_wv_tex, nullptr))) {
+        g_wv_tex = nullptr, g_wv_failed = true;
+        logf("[water] no texture for the moving waves - the still wave map");
+        return false;
+    }
+    IDirect3DSurface9 *dst = nullptr, *old_rt = nullptr, *old_z = nullptr;
+    if (FAILED(g_wv_tex->GetSurfaceLevel(0, &dst))) return false;
+    float c[64][4];
+    memcpy(c[0], kx, sizeof kx), memcpy(c[16], ky, sizeof ky), memcpy(c[48], am, sizeof am);
+    static const float pace = env_num("BLACK_PPL_WATER_PACE", 0.45f); // x a real sea's speed (1 looked restless for a river and a harbour)
+    const double t = g_frame_count.load() / 60.0 * water_speed() * pace;
+    for (int i = 0; i < kWv; i++) {
+        const double q = ph0[i] - om[i] * t;
+        c[32 + i / 4][i % 4] = (float)(q - std::floor(q));
+    }
+    D3DVIEWPORT9 old_vp;
+    DWORD old_sc = 0;
+    d->GetRenderTarget(0, &old_rt), d->GetDepthStencilSurface(&old_z), d->GetViewport(&old_vp), d->GetRenderState(D3DRS_SCISSORTESTENABLE, &old_sc);
+    d->SetTexture(13, nullptr);
+    d->SetRenderTarget(0, dst), d->SetDepthStencilSurface(nullptr);
+    const D3DVIEWPORT9 vp = {0, 0, (DWORD)kWvN, (DWORD)kWvN, 0.0f, 1.0f};
+    d->SetViewport(&vp);
+    for (D3DRENDERSTATETYPE rs : {D3DRS_SCISSORTESTENABLE, D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_FOGENABLE, D3DRS_SRGBWRITEENABLE})
+        d->SetRenderState(rs, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE), d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    d->SetVertexShader(nullptr), d->SetPixelShader(g_wv_ps);
+    d->SetPixelShaderConstantF(0, &c[0][0], 64);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    const float e = kWvN - 0.5f;
+    const float quad[4][6] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {e, -0.5f, 0, 1, 1, 0}, {-0.5f, e, 0, 1, 0, 1}, {e, e, 0, 1, 1, 1}};
+    const bool ok = SUCCEEDED(d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]));
+    d->SetRenderTarget(0, old_rt), d->SetDepthStencilSurface(old_z), d->SetViewport(&old_vp), d->SetRenderState(D3DRS_SCISSORTESTENABLE, old_sc);
+    if (old_rt) old_rt->Release();
+    if (old_z) old_z->Release();
+    dst->Release();
+    forget_sent_state(); // (the draw sends its shaders, constants and states again)
+    if (ok) g_wv_frame = g_frame_count.load();
+    return ok;
+}
+
 } // namespace
 
 // Before the draw's state is applied (draw.cpp, D3DDevice_DrawIndexedVertices): on ULTRA, the first water draw of a frame
 // copies the frame and its depth - the water's surroundings without it.
 void ppl_water_pre(const VertexShader *vs, uint64_t key)
 {
-    if (water_off() || !ppl_ultra()) return;
+    if (water_off() || !ppl_med() || !ppl_sm3_on()) return;
     auto it = g_known.find(key);
     if (it == g_known.end() || it->second != 1) return;
     const uint32_t f = g_frame_count.load();
     if (g_pre_frame == f || !water_state(vs)) return;
     g_pre_frame = f;
     IDirect3DDevice9 *d = host3d::dev();
+    wave_pass(d);
+    if (!ppl_ultra()) return;
     IDirect3DSurface9 *rt = nullptr;
     if (!g_col_failed && SUCCEEDED(d->GetRenderTarget(0, &rt)) && rt) {
         D3DSURFACE_DESC rd;
@@ -357,7 +476,7 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     ppl_water_frame(k, lights, &nl, inv);
     float up[4], sun[4];
     ppl_view_up_and_sun(up, sun);
-    memcpy(k[3], up, 12), k[3][3] = (float)(f % 216000) / 60.0f;
+    memcpy(k[3], up, 12), k[3][3] = (float)(f % 216000) / 60.0f * water_speed();
     memcpy(k[4], sun, 16);
     k[5][0] = 0.010f, k[5][1] = 0.030f, k[5][2] = 0.028f, k[5][3] = see; // (ULTRA: the colour deep water turns to)
     float rows[3][4];
@@ -371,9 +490,12 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     k[8][0] = refr, k[8][1] = murk, k[8][2] = render_state()[XRS_FOGENABLE] ? 1.0f : 0.0f, k[8][3] = dbg;
     memcpy(k[9], lights, sizeof lights);
     k[25][0] = (float)nl;
+    extern float g_skysun_col[3]; // (ppl.cpp: mission 6's sun; else a cool white as before)
+    memcpy(&k[25][1], g_skysun_col, 12);
     d->SetPixelShaderConstantF(162, &k[0][0], 9);
     d->SetPixelShaderConstantF(171, &k[9][0], 17);
-    ppl_stage_bind(d, 13, make_waves(d) ? g_nrm : nullptr, 4);
+    const bool moving = g_wv_tex && f - g_wv_frame <= 1;
+    ppl_stage_bind(d, 13, moving ? g_wv_tex : make_waves(d) ? g_nrm : nullptr, 4);
     ppl_stage_bind(d, 14, ssr ? g_col : nullptr, 2);
     ppl_stage_bind(d, 15, ssr ? depth : nullptr, 3);
     g_stat[0]++;
@@ -388,6 +510,7 @@ void ppl_water_upload(IDirect3DDevice9 *d)
 void ppl_water_release()
 {
     if (g_col) g_col->Release(), g_col = nullptr;
+    if (g_wv_tex) g_wv_tex->Release(), g_wv_tex = nullptr;
 }
 
 } // namespace xd3d

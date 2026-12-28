@@ -788,6 +788,10 @@ struct ViewLight { float pos[3], reach, col[3], wpos[3]; bool steady, spec_only,
 // brightness goes x BLACK_PPL_GLINT_FAR_GAIN (1.3; was 2: "too intense"). Near it: as before. The shader reads the sharpness from the colour's
 // .w (no new work in its light loops: a longer glint line there made the docks 37 % speed); lights 1-3 (pplC .w is
 // the shadow switch) and the lamp's light on characters, its shadows and the water keep the light's own reach.
+// owner: "i think we need to reduce the lamps light cone by half, they cover too much terrain, probably cause some weird
+// shadow results": the steady reflect-only lamps' reach (cone lamps, bulbs, lamp halos - not fires) x BLACK_PPL_LAMP_REACH
+// (0.667; first 0.5, then "make the lamps 1/3 bigger"): their glints, their light on characters and the bumps, their level shadows and rays all follow it
+static float lamp_reach_k() { static const float k = std::fmax(env_f("BLACK_PPL_LAMP_REACH", 0.667f), 0.05f); return k; }
 static float glint_far(int i)
 {
     static const float v[4] = {env_f("BLACK_PPL_GLINT_EXP", 16.0f), std::fmax(env_f("BLACK_PPL_GLINT_FAR_REACH", 3.0f), 1.0f),
@@ -2394,6 +2398,30 @@ void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride
 {
     if (!ppl_med()) return;
     spot_log(vs, conv, stride_bytes / 4, n);
+    { // TEMP sun probe
+        static const bool dbg = getenv("BLACK_PPL_SUNDBG") && getenv("BLACK_PPL_SUNDBG")[0] == '1';
+        const uint32_t f = g_frame_count.load();
+        if (dbg && conv && vs && g_vp_ok && f % 120 == 0 && render_state()[XRS_ALPHABLENDENABLE] && n <= 4096) {
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, w[3];
+            uint32_t m = 0;
+            float vin[16][4] = {};
+            for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
+            for (uint32_t v = 0; v < n; v++) {
+                const float *src = conv + (size_t)v * (stride_bytes / 4);
+                for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
+                if (!vs_world_pos(vs, vin, w)) continue;
+                m++;
+                for (int q = 0; q < 3; q++) lo[q] = std::fmin(lo[q], w[q]), hi[q] = std::fmax(hi[q], w[q]);
+            }
+            float c[3] = {(lo[0] + hi[0]) / 2 - g_vp_eye[0], (lo[1] + hi[1]) / 2 - g_vp_eye[1], (lo[2] + hi[2]) / 2 - g_vp_eye[2]};
+            const float D = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            const float az = atan2f(c[0], -c[2]) * 57.29578f, el = asinf(c[1] / std::fmax(D, 1e-3f)) * 57.29578f;
+            if (m && D > 60 && fabsf(az - 48.5f) < 25 && fabsf(el - 2.3f) < 12)
+                logf("[sunprobe] f %u eye %.1f %.1f %.1f: %u/%u verts vs %p tex %p blend %x/%x modes %x zw %u zt %u, centre %.1f %.1f %.1f size %.0f %.0f %.0f, %.0f m az %.1f el %.1f", f, g_vp_eye[0],
+                     g_vp_eye[1], g_vp_eye[2], m, n, (const void *)vs, (const void *)g_st.textures[0], render_state()[XRS_SRCBLEND], render_state()[XRS_DESTBLEND], render_state()[XRS_PSTEXTUREMODES],
+                     render_state()[XRS_ZWRITEENABLE], render_state()[XRS_ZENABLE], (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], D, az, el);
+        }
+    }
     if (conv && ppl_high()) bulb_capture(vs, conv, stride_bytes / 4, n); // (bulbs: reflect-only lights - HIGH)
     if (!conv || !glow_draw_ok(vs)) return;
     int pe = -1, ce = -1;
@@ -3506,6 +3534,7 @@ void frame_world_lights()
         // light hangs 4 m above its emitter (the cluster's lowest particle), with a reach of at least 9 m
         float lp[3] = {g.pos[0], g.pos[1], g.pos[2]}, greach = g.reach;
         if (g.fire) lp[1] = g.basey + 4.0f, greach = std::fmax(greach, 9.0f);
+        else greach *= lamp_reach_k(); // (a lamp halo)
         float v[3];
         if (!world_to_view(lp, v)) { unplaced++; continue; }
         float d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -3619,7 +3648,7 @@ void frame_world_lights()
         if (!world_to_view(lp, v)) { dg_bunpl++; continue; }
         // a tube light: 4 m (owner: "had some fps drops" - 40 tubes in mission 4's hall, 8 m each, put most pixels in reach of 10+
         // lights: 16.7 ms a frame there on ULTRA vs 7.2 without them); a floodlight: 10 m (its beam is 15 m long)
-        const float reach = B.fixture ? 4.0f : B.aimed ? 10.0f : 8.0f;
+        const float reach = (B.fixture ? 4.0f : B.aimed ? 10.0f : 8.0f) * lamp_reach_k(); // (x BLACK_PPL_LAMP_REACH)
         float d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
         if (!(d2 <= 400.0f * 400.0f)) { dg_bfar++; continue; } // (NaN too; 400 m: owner "much futher draw distance", was 200) // owner: "extend the drawing distance of the ppl glint by a far greater distance" (was 48 m)
         float lv = B.level * glow_gain;
@@ -3679,7 +3708,7 @@ void frame_world_lights()
         float v[3];
         if (!world_to_view(L.pos, v)) { unplaced++; continue; }
         float d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-        const float reach = L.reach;
+        const float reach = L.reach * lamp_reach_k(); // (a cone lamp's beam length: x BLACK_PPL_LAMP_REACH)
         if (d2 > (reach + 40.0f) * (reach + 40.0f)) { behind++; continue; }
         float lv = L.level * glow_gain;
         const float lv0 = lv;
@@ -4022,7 +4051,7 @@ void frame_world_lights()
         for (Lamp &L : g_lamp) {
             if (!L.used || !lamps_on()) continue;
             float lv = L.level * glow_gain, col[3] = {L.col[0] * 1.1f * lv, L.col[1] * 1.1f * lv, L.col[2] * 1.1f * lv};
-            splat(L.pos, L.reach, col);
+            splat(L.pos, L.reach * lamp_reach_k(), col);
         }
         static const float gain = env_f("BLACK_PPL_GAIN", 1.0f);
         const float camy = g_vp_eye[1];
@@ -4546,6 +4575,8 @@ void ppl_frame_prepare(const VertexShader *vs)
 }
 
 extern float g_sun[3], g_sun_w; // the world light (below)
+extern float g_skysun[3], g_skysun_col[3];
+extern bool g_skysun_ok;
 bool g_draw_char; // this draw has a vertex normal: a character / prop (ppl_sun_sample)
 // owner: "the grass was flickering with light in mission 1": grass blades are thin alpha-tested quads, swaying, often
 // seen edge-on, with no vertex normals - their normal (ddx / ddy of the position, flipped to face the eye) and the
@@ -5238,6 +5269,15 @@ void ppl_upload(IDirect3DDevice9 *d)
 // TEXCOORD4-7). BLACK_PPL_SUN = strength (0.8; 0 = off).
 float g_sun[3] = {0.3f, 0.9f, 0.3f}; // world, unit: towards the light
 float g_sun_w;                         // confidence 0..1 (rises while characters are drawn, falls slowly)
+// owner (mission 6, the low sun on the water): "can we move the sun ppl light to the actual sun position and color so it can
+// reflect appropriatly on the water" - the world light came from the characters' shading (there: 54 degrees up; the sun sits
+// just above the hills). "we can just adjust mission 6 for now and leave the others missions as they were before".
+// Mission 6 (Graznei bridge; files levels\level_07) has one sun that never moves: its direction is fixed here, measured on
+// screenshots (the glow's centre). Finding it in each frame's picture (the brightest sky) wandered 1-5 degrees with what
+// covered the glow - hand, gun, hills - and the glint on the water with it.
+// BLACK_PPL_SKYSUN=0 off; BLACK_PPL_SUN_AZ / BLACK_PPL_SUN_EL (degrees; az from -z towards +x: more = right on the screen)
+float g_skysun[3], g_skysun_col[3] = {0.9f, 0.95f, 1.0f};
+bool g_skysun_ok;
 namespace {
 float g_sun_acc[3];
 uint32_t g_sun_acc_n, g_sun_frame, g_sun_total;
@@ -5254,6 +5294,18 @@ void ppl_sun_sample(const VertexShader *vs)
             if (vs->elements[i].reg == 2) g_draw_char = true;
     static const float fol = env_f("BLACK_PPL_FOLIAGE", 1.0f);
     g_draw_foliage = fol > 0.0f && !g_draw_char && render_state()[XRS_ALPHATESTENABLE] != 0;
+    { // (tests: BLACK_PPL_SUNDBG=1 - where the world light falls on the screen, on the screenshots' frames)
+        static const bool dbg = getenv("BLACK_PPL_SUNDBG") && getenv("BLACK_PPL_SUNDBG")[0] == '1';
+        static uint32_t last;
+        const uint32_t f = g_frame_count.load();
+        if (dbg && g_vp_ok && !g_fov_viewmodel && f != last && f % 60 <= 1) {
+            const float p[3] = {g_vp_eye[0] + g_sun[0] * 1000.0f, g_vp_eye[1] + g_sun[1] * 1000.0f, g_vp_eye[2] + g_sun[2] * 1000.0f};
+            float v[3];
+            if (world_to_view(p, v) && v[2] > 0.0f)
+                last = f, logf("[sundbg] f %u eye %.1f %.1f %.1f fwd %.4f %.4f %.4f sun on screen %.4f %.4f", f, g_vp_eye[0], g_vp_eye[1], g_vp_eye[2], g_vp_fwd[0], g_vp_fwd[1],
+                               g_vp_fwd[2], v[0] / v[2] / g_inv_p00 * 0.5f + 0.5f, 0.5f - v[1] / v[2] / g_inv_p11 * 0.5f);
+        }
+    }
     // owner: "the whole room pulses" (mission 0, first room): the first-person arms and gun were sampled too - their
     // lighting is in the gun's own space, which turns with the camera, so the "sun" swung from straight up to
     // sideways and below the horizon as the player looked around, and the relief / glint on the walls with it
@@ -5295,6 +5347,24 @@ void update_sun(uint32_t f)
 {
     if (g_sun_frame == f) return;
     g_sun_frame = f;
+    {
+        static const bool on = !(getenv("BLACK_PPL_SKYSUN") && getenv("BLACK_PPL_SKYSUN")[0] == '0');
+        const bool m6 = on && g_level_dir.load(std::memory_order_relaxed) == 7;
+        if (m6 != g_skysun_ok) {
+            static const float az = env_f("BLACK_PPL_SUN_AZ", 48.5f) * 0.01745329f, el = env_f("BLACK_PPL_SUN_EL", 2.3f) * 0.01745329f;
+            const float dir[3] = {sinf(az) * cosf(el), sinf(el), -cosf(az) * cosf(el)};
+            const float warm[3] = {1.0f, 1.0f, 0.85f}, cool[3] = {0.9f, 0.95f, 1.0f}; // (the glow's own colour; elsewhere as before)
+            memcpy(g_skysun, dir, 12), memcpy(g_skysun_col, m6 ? warm : cool, 12);
+            g_skysun_ok = m6;
+            g_sun_w = 0.0f; // (the next level's world light starts from its own characters)
+            if (m6) logf("[ppl] mission 6: the world light at its sun, %.3f %.3f %.3f", dir[0], dir[1], dir[2]);
+        }
+    }
+    if (g_skysun_ok) {
+        memcpy(g_sun, g_skysun, 12), g_sun_w = 1.0f;
+        g_sun_acc[0] = g_sun_acc[1] = g_sun_acc[2] = 0, g_sun_acc_n = 0;
+        return;
+    }
     if (g_sun_acc_n) {
         float m = sqrtf(g_sun_acc[0] * g_sun_acc[0] + g_sun_acc[1] * g_sun_acc[1] + g_sun_acc[2] * g_sun_acc[2]);
         g_sun_spread = m / g_sun_acc_n;
