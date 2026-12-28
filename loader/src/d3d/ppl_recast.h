@@ -6,8 +6,9 @@
 
 namespace recast {
 
-const int kUp = 8;     // as fine as the game's map (cast at 4, at 8 along the edges)
-const int kLevels = 4; // levels down to the game's own size
+// a map is made 8 or 16 x as fine as the game's (cast at 4, at 8 / 16 along the edges); owner: "make the new baked lighting
+// layer with 2x times resolution" = 16
+inline int levels(int up) { return up == 16 ? 5 : 4; } // down to the game's own size
 
 struct V { float x, y, z; };
 struct Tri { V a, b, c; float uv[6]; int map; }; // uv in the map's texels; map: -1 another part's (it only casts)
@@ -24,8 +25,8 @@ struct World {
     std::vector<Map> maps;
     // the parts' files; the first one's maps are taken, the others only cast. false: nothing usable in it
     bool load(const std::vector<std::wstring> &files);
-    // maps[i] kUp x as fine, DXT5, every level one after the other (8 x compressed takes what 4 x plain did). sun: direction and strength; lamps: place and strength. Any number of threads at once
-    void make(size_t i, const float sun[4], const float (*lamps)[4], int nlamps, std::vector<uint8_t> &out, Stats *st = nullptr) const;
+    // maps[i] up (8, 16) x as fine, DXT5, every level one after the other (22 MB for a 256 map at 16). sun: direction and strength; lamps: place and strength. Any number of threads at once
+    void make(size_t i, const float sun[4], const float (*lamps)[4], int nlamps, int up, std::vector<uint8_t> &out, Stats *st = nullptr) const;
     bool hit(V o, V d, float tmin, float tmax) const;
 
 private:

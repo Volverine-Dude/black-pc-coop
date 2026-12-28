@@ -1,6 +1,6 @@
 // owner: "is it possible to recreate the shadows instead using the original one with more defined edges", "the shadows layer also
 // manage shadows indoors". The painted light maps hold what a tool cast long ago, 0.25 - 1.2 m a texel. The same light is cast
-// again here, 8 x as fine: rays from each point of a surface to the level's sun and lamps, against the part's own triangles.
+// again here, 8 or 16 x as fine: rays from each point of a surface to the level's sun and lamps, against the part's own triangles.
 // What is cast only says where an edge runs; how bright each side is stays the painting's: around a point the painting is
 // taken as a * light + b (a guided filter), and where that fits (r2) the fine light takes the blurred one's place. It stays
 // between the darkest and the brightest texel there, so a wrong lamp or a missing wall leaves the painting's soft edge and
@@ -13,7 +13,6 @@
 
 #include <windows.h>
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -271,10 +270,10 @@ bool World::hit(V o, V d, float tmin, float tmax) const
     return false;
 }
 
-void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nlamps, std::vector<uint8_t> &out, Stats *stats) const
+void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nlamps, int up, std::vector<uint8_t> &out, Stats *stats) const
 {
     const Map &m = maps[mi];
-    const int w = m.w, h = m.h, U = 4, W = w * U, H = h * U;
+    const int w = m.w, h = m.h, U = 4, W = w * U, H = h * U, S = up / U; // S x S finest texels in one that is cast
     const V L{sun[0], sun[1], sun[2]};
     auto wrap = [](int a, int n) { return ((a % n) + n) % n; };
     auto chan = [&](int k, int e) { return (float)(m.px[k] >> (8 * e) & 0xFF); }; // 0 blue, 1 green, 2 red, 3 alpha
@@ -412,8 +411,9 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++)
             if (tr[y * W + x] >= 0 && need[y / U * w + x / U]) cast(x, y, .5f, .5f, vis[y * W + x], lam[y * W + x]);
-    std::vector<int> sub(W * H, -1);           // a texel with an edge: its quarters' place in subs
-    std::vector<std::array<float, 8>> subs;    // sun and lamps, each quarter
+    std::vector<int> sub(W * H, -1); // a texel with an edge: where its S x S finest ones are in subs
+    std::vector<uint16_t> subs;      // each one's sun, then each one's lamps (x 65535)
+    const int SS = S * S;
     {
         std::vector<int> edge;
         for (int y = 0; y < H; y++)
@@ -428,16 +428,48 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                     }
                 if (e) edge.push_back(q);
             }
-        for (int q : edge) {
-            static const float kAt[4][2] = {{.0625f, .1875f}, {.3125f, .0625f}, {.4375f, .3125f}, {.1875f, .4375f}};
-            std::array<float, 8> v = {};
-            for (int k = 0; k < 16; k++) {
-                float a, b;
-                cast(q % W, q / W, (k >> 2 & 1) * .5f + kAt[k & 3][0], (k >> 3) * .5f + kAt[k & 3][1], a, b);
-                v[k >> 2] += a * .25f, v[4 + (k >> 2)] += b * .25f;
+        // each finest texel from 4 rays; at 16 x one ray in its middle first, 4 where that differs from the next one's
+        for (size_t i = 0; i < edge.size(); i++) sub[edge[i]] = (int)i * 2 * SS;
+        subs.resize(edge.size() * 2 * SS);
+        auto four = [&](int q, int c, float &a, float &b) {
+            static const float kAt[4][2] = {{.125f, .375f}, {.625f, .125f}, {.875f, .625f}, {.375f, .875f}};
+            a = b = 0;
+            for (int k = 0; k < 4; k++) {
+                float s, l;
+                cast(q % W, q / W, (c % S + kAt[k][0]) / S, (c / S + kAt[k][1]) / S, s, l);
+                a += s * .25f, b += l * .25f;
             }
-            vis[q] = (v[0] + v[1] + v[2] + v[3]) / 4, lam[q] = (v[4] + v[5] + v[6] + v[7]) / 4;
-            sub[q] = (int)subs.size(), subs.push_back(v);
+        };
+        std::vector<uint16_t> mid;
+        if (S > 2) {
+            mid.resize(edge.size() * 2 * SS);
+            for (size_t i = 0; i < edge.size(); i++)
+                for (int c = 0; c < SS; c++) {
+                    float a, b;
+                    cast(edge[i] % W, edge[i] / W, (c % S + .5f) / S, (c / S + .5f) / S, a, b);
+                    mid[(i * 2) * SS + c] = (uint16_t)(a * 65535 + .5f), mid[(i * 2 + 1) * SS + c] = (uint16_t)(b * 65535 + .5f);
+                }
+        }
+        for (size_t i = 0; i < edge.size(); i++) {
+            const int q = edge[i], X = q % W * S, Y = q / W * S, at = sub[q];
+            float s = 0, l = 0;
+            for (int c = 0; c < SS; c++) {
+                float a = 0, b = 0;
+                bool more = S == 2;
+                if (!more) {
+                    a = mid[at + c] / 65535.0f, b = mid[at + SS + c] / 65535.0f;
+                    static const int kBy[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                    for (int k = 0; k < 4 && !more; k++) {
+                        const int x = wrap(X + c % S + kBy[k][0], W * S), y = wrap(Y + c / S + kBy[k][1], H * S), p = y / S * W + x / S, o = y % S * S + x % S;
+                        if (vis[p] < 0 || piece[tr[p]] != piece[tr[q]] || (p != q && sub[p] < 0)) continue;
+                        more = abs(mid[sub[p] + o] - mid[at + c]) + abs(mid[sub[p] + SS + o] - mid[at + SS + c]) > 786; // (.012)
+                    }
+                }
+                if (more) four(q, c, a, b);
+                s += a, l += b;
+                subs[at + c] = (uint16_t)(a * 65535 + .5f), subs[at + SS + c] = (uint16_t)(b * 65535 + .5f);
+            }
+            vis[q] = s / SS, lam[q] = l / SS;
         }
     }
 
@@ -468,6 +500,22 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
     // the painting around each texel against the cast light around it; and is it a plain edge
     std::vector<float> le(li); // the light, smooth along its edges: steepened as painted, the steps of a slanting edge became waves
     double st_g = 0, st_s = 0;
+    // how much paint a unit of cast light is worth: one sun and one paint, so it is much the same all over a map (sun 600-700,
+    // lamps 350-400 where it can be told). A surface a texel or two wide cannot tell: each stair found its own, 0 or 2500, and
+    // a pole's shadow over them was black on one and missing on the next. So: first the map's own, then each place's, held to it
+    // by as much as it cannot tell itself
+    float typ[2] = {650, 380};
+    std::vector<std::pair<float, float>> told[2];
+    for (int pass = 0; pass < 2; pass++) {
+    if (pass)
+        for (int e = 0; e < 2; e++) { // the middle one by weight, with what is known of the others as if 200 places had said so
+            auto &t = told[e];
+            t.push_back({typ[e], 200.0f});
+            std::sort(t.begin(), t.end());
+            double all = 0, sum = 0;
+            for (auto &q : t) all += q.second;
+            for (auto &q : t) if ((sum += q.second) >= all / 2) { typ[e] = q.first; break; }
+        }
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             const int k = y * w + x, p = id[k];
@@ -488,17 +536,29 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                         if (id[qy] == p) gy += g * (li[qy] - li[q]), big = std::max(big, fabsf(li[qy] - li[q]));
                     }
                 }
-            const double k1 = 2e-5, vv = svv / sw - sv * sv / sw / sw, ll = sll / sw - sl * sl / sw / sw, vl = svl / sw - sv * sl / sw / sw, det = (vv + k1) * (ll + k1) - vl * vl;
+            const double k1 = 2e-5, kh = pass ? 4e-4 : 0, vv = svv / sw - sv * sv / sw / sw, ll = sll / sw - sl * sl / sw / sw, vl = svl / sw - sv * sl / sw / sw, det = (vv + k1) * (ll + k1) - vl * vl;
+            double held[2] = {1, 1};
             for (int e = 3; e >= 0; e--) {
                 const double cv = spv[e] / sw - sp[e] * sv / sw / sw, cl = spl[e] / sw - sp[e] * sl / sw / sw;
                 double a = (cv * (ll + k1) - cl * vl) / det, l = (cl * (vv + k1) - cv * vl) / det;
                 if (e == 3) { // light only ever makes it brighter
                     if (a < 0) a = 0, l = std::max(cl / (ll + k1), 0.0);
                     else if (l < 0) l = 0, a = std::max(cv / (vv + k1), 0.0);
-                    f.ex = (float)std::max(a * cv + l * cl, 0.0), f.pp = (float)(spp / sw - sp[3] * sp[3] / sw / sw);
-                }
+                    f.pp = (float)(spp / sw - sp[3] * sp[3] / sw / sw);
+                    if (!pass) {
+                        if (a * cv + l * cl > .5 * f.pp && f.pp > 1) {
+                            if (vv > 9e-4 && a > 0) told[0].push_back({(float)a, 1.0f});
+                            if (ll > 9e-4 && l > 0) told[1].push_back({(float)l, 1.0f});
+                        }
+                        break;
+                    }
+                    if (a > typ[0]) held[0] = (a * vv + typ[0] * kh) / (vv + kh) / a, a *= held[0];
+                    if (l > typ[1]) held[1] = (l * ll + typ[1] * kh) / (ll + kh) / l, l *= held[1];
+                    f.ex = (float)std::max(2 * (a * cv + l * cl) - a * a * vv - l * l * ll - 2 * a * l * vl, 0.0); // (what of the painting they explain)
+                } else a *= held[0], l *= held[1];
                 f.a[e] = f.a[3] > 0 || e == 3 ? (float)a : 0, f.l[e] = f.l[3] > 0 || e == 3 ? (float)l : 0;
             }
+            if (!pass) continue;
             // a plain edge: along the slope one side is near the darkest, the other near the brightest. A dim patch or a line has the same on both
             const float gl = (float)sqrt(gx * gx + gy * gy), d = f.b1 - f.b0;
             if (gl > 1e-5f) {
@@ -526,6 +586,7 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                 f.step = room * smooth(.6f, .85f, (side[1] - side[0]) / d) * sat((d / std::max(f.b1, .03f) - .2f) / .3f) * sat(d / .02f - 1) * sat((big / d - .35f) / .15f);
             }
         }
+    }
     // how far the cast light is taken: the share of the painting's variation it explains, over the surface around (texel by
     // texel it went to and fro along one edge: blotches)
     for (int y = 0; y < h; y++)
@@ -550,21 +611,20 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
     if (stats && stats->vis) { *stats->vis = vis; for (int q = 0; q < W * H; q++) (*stats->vis)[q] += lam[q]; }
     if (stats && stats->g) stats->g->assign((size_t)W * H, 0.0f);
     // four rows at a time: made, packed, and halved for the next level
-    const int K = kUp, W8 = w * K, H8 = h * K;
+    const int K = up, W8 = w * K, H8 = h * K, nl = levels(up);
     size_t bytes = 0;
-    for (int l = 0; l < kLevels; l++) bytes += (size_t)(W8 >> l) * (H8 >> l);
+    for (int l = 0; l < nl; l++) bytes += (size_t)(W8 >> l) * (H8 >> l);
     out.resize(bytes);
     std::vector<uint32_t> rows((size_t)W8 * 4), half((size_t)(W8 / 2) * (H8 / 2));
     auto bs = [](float x) { x = fabsf(x); const float y = std::max(2 - x, 0.0f), o = std::max(1 - x, 0.0f); return (y * y * y - 4 * o * o * o) / 6; };
-    float wx[kUp][2], wc[kUp][4];
-    for (int i = 0; i < K; i++) { // (a fine texel's place between the map's texels is one of kUp)
+    float wx[16][2], wc[16][4];
+    for (int i = 0; i < K; i++) { // (a fine texel's place between the map's texels is one of K)
         const float c = (i + .5f) / K - .5f, f = c - floorf(c);
         wx[i][0] = 1 - f, wx[i][1] = f;
         for (int t = 0; t < 4; t++) wc[i][t] = bs(t - 1 - f);
     }
-    for (int y = 0; y < H8; y++) {
-        for (int x = 0; x < W8; x++) {
-            const int o = (y >> 1) * W + (x >> 1), by = y / K - (y % K * 2 + 1 < K), bx = x / K - (x % K * 2 + 1 < K), p = tr[o] >= 0 ? piece[tr[o]] : -1;
+    auto texel = [&](int x, int y, float r[4]) {
+            const int o = y / S * W + x / S, by = y / K - (y % K * 2 + 1 < K), bx = x / K - (x % K * 2 + 1 < K), p = tr[o] >= 0 ? piece[tr[o]] : -1;
             const float *fx = wx[x % K], *fy = wx[y % K];
             float pl[4] = {}, c[4] = {}, cw = 0;
             Fit f = {};
@@ -583,12 +643,8 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                     fw += g, f.b0 += q.b0 * g, f.b1 += q.b1 * g, f.g += q.g * g, f.step += q.step * g;
                     for (int e = 0; e < 4; e++) f.lo[e] += q.lo[e] * g, f.hi[e] += q.hi[e] * g, f.a[e] += q.a[e] * g, f.l[e] += q.l[e] * g;
                 }
-            auto put = [&](const float v[4]) {
-                uint32_t r = 0;
-                for (int e = 0; e < 4; e++) r |= (uint32_t)std::min(std::max(v[e] + .5f, 0.0f), 255.0f) << (8 * e);
-                rows[(size_t)(y & 3) * W8 + x] = r;
-            };
-            if (p < 0) { put(pl); continue; }
+            auto put = [&](const float v[4]) { for (int e = 0; e < 4; e++) r[e] = v[e]; };
+            if (p < 0) return put(pl);
             float sv = 0, sw = 0, sc[4] = {};
             if (fw > 0 || cw < .05f) {
                 for (int j = 0; j < 4; j++)
@@ -599,27 +655,27 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                         sw += g, sv += le[k] * g;
                         for (int e = 0; e < 4; e++) sc[e] += chan(k, e) * g;
                     }
-                if (sw <= 0) { put(pl); continue; } // (a sliver with no texel of its own)
+                if (sw <= 0) return put(pl); // (a sliver with no texel of its own)
             }
             if (cw >= .05f) for (int e = 0; e < 4; e++) c[e] /= cw;
             else for (int e = 0; e < 4; e++) c[e] = sc[e] / sw;
-            if (fw <= .05f) { put(c); continue; }
+            if (fw <= .05f) return put(c);
             const float n = 1 / fw, v = lit(c), md = sv / sw, d = std::max((f.b1 - f.b0) * n, .002f), lo = f.b0 * n;
             float u = sat(((md - lo) / d - .5f) * 4 + .5f);
             u = .5f * (u + u * u * (3 - 2 * u));
             const float s = f.step, g = vw > .05f && vis[o] >= 0 ? f.g : 0.0f; // (weighted with cw's share: an edge fades out where the piece has none)
             if (stats && stats->g) (*stats->g)[o] = g;
             const float a1 = c[3] * std::max(v + (lo + u * d - v) * s, 0.0f) / std::max(v, .002f);
-            float r[4], sv8 = vis[o], lv8 = lam[o];
+            float sv8 = vis[o], lv8 = lam[o];
             if (sub[o] >= 0) { // an edge: the sun's as it is, the lamps' smooth over 1 texel (indoors, seen flat along a ceiling, the steps show as a comb)
                 float s = 0, t = 0;
-                sv8 = subs[sub[o]][(y & 1) * 2 + (x & 1)];
+                sv8 = subs[sub[o] + y % S * S + x % S] / 65535.0f;
                 for (int j = -1; j <= 1; j++)
                     for (int i = -1; i <= 1; i++) {
-                        const int X = wrap(x + i, W8), Y = wrap(y + j, H8), q = (Y >> 1) * W + (X >> 1);
+                        const int X = wrap(x + i, W8), Y = wrap(y + j, H8), q = Y / S * W + X / S;
                         if (vis[q] < 0 || piece[tr[q]] != p) continue;
                         const float m = (float)((2 - abs(i)) * (2 - abs(j)));
-                        s += m * (sub[q] >= 0 ? subs[sub[q]][4 + (Y & 1) * 2 + (X & 1)] : lam[q]), t += m;
+                        s += m * (sub[q] >= 0 ? subs[sub[q] + SS + Y % S * S + X % S] / 65535.0f : lam[q]), t += m;
                     }
                 lv8 = s / t;
             }
@@ -629,8 +685,33 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
                 r[e] = e == 3 ? a1 + (q - a1) * g : c[e] + (q - c[e]) * g;
             }
             r[3] = std::min(std::max(r[3], std::min(f.lo[3] * n, c[3])), std::max(f.hi[3] * n, c[3]));
-            put(r);
-        }
+            // and the light itself: every channel within what is painted around, together they could still be darker than all of it
+            const float lr = lit(r), least = std::min(lo, v), most = std::max(f.b1 * n, v);
+            if (lr < least || lr > most) r[3] = std::min(r[3] * (lr < least ? least : most) / std::max(lr, .002f), 255.0f);
+    };
+    auto keep = [&](int x, int y, const float v[4]) {
+        uint32_t r = 0;
+        for (int e = 0; e < 4; e++) r |= (uint32_t)std::min(std::max(v[e] + .5f, 0.0f), 255.0f) << (8 * e);
+        rows[(size_t)(y & 3) * W8 + x] = r;
+    };
+    for (int y = 0; y < H8; y++) {
+        if (S == 4) { // one that was cast is one block of 4 x 4: with no edge in it, its corners say the rest
+            if (!(y & 3))
+                for (int x = 0; x < W8; x += 4) {
+                    float v[4][4], r[4];
+                    if (sub[y / 4 * W + x / 4] >= 0) {
+                        for (int k = 0; k < 16; k++) texel(x + (k & 3), y + (k >> 2), r), keep(x + (k & 3), y + (k >> 2), r);
+                        continue;
+                    }
+                    for (int k = 0; k < 4; k++) texel(x + (k & 1) * 3, y + (k >> 1) * 3, v[k]);
+                    for (int k = 0; k < 16; k++) {
+                        const float a = (k & 3) / 3.0f, b = (k >> 2) / 3.0f;
+                        for (int e = 0; e < 4; e++) r[e] = (v[0][e] * (1 - a) + v[1][e] * a) * (1 - b) + (v[2][e] * (1 - a) + v[3][e] * a) * b;
+                        keep(x + (k & 3), y + (k >> 2), r);
+                    }
+                }
+        } else
+            for (int x = 0; x < W8; x++) { float r[4]; texel(x, y, r), keep(x, y, r); }
         if (y & 1)
             for (int x = 0; x < W8; x += 2) {
                 const uint32_t *b = &rows[(size_t)(y & 3) * W8 + x], *a = b - W8;
@@ -640,7 +721,7 @@ void World::make(size_t mi, const float sun[4], const float (*lamps)[4], int nla
             for (int x = 0; x < W8; x += 4) pack(&rows[x], W8, &out[(size_t)(y / 4 * (W8 / 4) + x / 4) * 16]);
     }
     size_t at = (size_t)W8 * H8;
-    for (int l = 1, a = W8 / 2, b = H8 / 2; l < kLevels; l++, a /= 2, b /= 2) {
+    for (int l = 1, a = W8 / 2, b = H8 / 2; l < nl; l++, a /= 2, b /= 2) {
         if (l > 1)
             for (int y = 0; y < b; y++)
                 for (int x = 0; x < a; x++) { const uint32_t *q = &half[(size_t)y * 2 * (a * 2) + x * 2]; half[(size_t)y * a + x] = mix(q[0], q[1], q[a * 2], q[a * 2 + 1]); }
