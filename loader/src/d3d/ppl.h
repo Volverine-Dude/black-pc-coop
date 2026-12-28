@@ -16,6 +16,7 @@ struct VertexShader;
 
 int ppl_level();                              // 0 OFF, 1 LOW, 2 MED, 3 HIGH (+ lamp glints, sun glint), 4 ULTRA (+ soft and screen-space shadows), 5 ULTRA + a head lamp (tests)
 bool ppl_high();                              // LIGHTING HIGH: the lamps' / bulbs' / halos' glints and the sun's
+float ppl_floor_over(const float (*p)[3], int n); // the share of these places with a floor 0.05-1.2 m over them (-1: not known now)
 float ppl_floor_below();                      // the height of the floor under the camera (none: -1e6)
 bool ppl_ultra();                             // LIGHTING ULTRA (shader model 3): soft shadow edges, characters and props cast shadows (screen space)
 bool ppl_ultra_shader();                      // ULTRA's lit shader in use (BLACK_PPL_ULTRA_SHADER=0, tests: HIGH's)

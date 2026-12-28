@@ -1298,7 +1298,7 @@ constexpr float kLampOut = 0.45f;
 static void bulb_light_pos(const Bulb &B, float lp[3])
 {
     if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * (B.out > 0.0f ? B.out : kLampOut); // (out: less before a wall)
-    else lp[0] = B.pos[0], lp[1] = B.pos[1] - 1.0f, lp[2] = B.pos[2];
+    else lp[0] = B.pos[0], lp[1] = B.pos[1] - (B.out > 0.0f ? B.out : 1.0f), lp[2] = B.pos[2]; // (out: a lamp close over the floor)
 }
 // lamps do not move: a mesh model whose "bulb" moved (a squadmate's weapon / gear and its light cone, mission 5's
 // corridor) is never a bulb again, anywhere
@@ -1337,8 +1337,8 @@ Bulb g_bulb[kBulbs];
 std::vector<std::array<float, 3>> g_beam_bright, g_beam_faded;
 std::unordered_set<uint64_t> g_beam_seen;
 int g_beam_gen;
-struct Lens { float c[3], aim[3], col[3]; uint16_t v; int bulb; };
-struct LensBatch { bool batch; int gen; uint32_t looked; std::vector<Lens> lens; };
+struct Lens { float c[3], aim[3], col[3]; uint16_t v; bool aimed, flat; int bulb; };
+struct LensBatch { bool batch, lone; int gen; uint32_t looked; std::vector<Lens> lens; };
 std::unordered_map<uint64_t, LensBatch> g_lens;
 struct DrawTris { uint32_t prim, count, base; const uint16_t *idx; } g_tris; // the draw's triangles (ppl_draw_tris), for the next capture only
 template <class F> void each_tri(const DrawTris &t, uint32_t n, F fn) // a, b, c in the order that keeps the facing; degenerate ones left out
@@ -1473,6 +1473,7 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
         }
         return;
     }
+    if (g_vp_pin != f) return; // (places read before this frame's camera is known: metres off after a jump of the view - again next frame)
     // the textured rays come in batches that change with the view: at most 2 new ones analysed a frame
     if (tint) {
         static uint32_t tf, tn;
@@ -2164,13 +2165,17 @@ static void env_fire_capture(const VertexShader *vs, const float *conv, uint32_t
 namespace { static bool near_effect_emitter(const float p[3], uint32_t f); static bool near_burst_emitter(const float p[3], uint32_t f); } // below, by the emitters (in the file's anonymous namespace)
 
 // A mesh of many self-lit pieces (g_lens): true when it is one - its floodlights are kept lit, the bulb rules do not apply.
-static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n, int ce, uint64_t key, uint64_t model, uint32_t f)
+// textured (owner, mission 7's last parts: "they can get ppl light too" - the caged lamps along a cable, the floodlight boxes on the
+// floor): the glass of all lamps of a kind is one textured, unlit mesh through the whole part (4 caged lamps: 152 vertices, 58 m).
+// Its pieces within 0.6 m of each other are one lamp when the game starts a narrow beam at them; panes, signs and screens have none.
+static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n, int ce, uint64_t key, uint64_t model, uint32_t f, bool textured)
 {
     static const bool off = getenv("BLACK_PPL_LENS") && getenv("BLACK_PPL_LENS")[0] == '0'; // tests
     if (off || !g_tris.idx || render_state()[XRS_ALPHABLENDENABLE]) return false;
     auto it = g_lens.find(key);
     if (it != g_lens.end() && !it->second.batch) return false;
     if (it == g_lens.end() || (it->second.gen != g_beam_gen && f - it->second.looked >= 60)) { // new, or more beams known since
+        if (g_vp_pin != f) return it != g_lens.end() && !(it->second.lone && it->second.lens.empty()); // places are exact only with this frame's own camera (after a jump of the view: lamps metres off)
         if (g_lens.size() > 1024) g_lens.clear();
         LensBatch &L = g_lens[key];
         L.gen = g_beam_gen, L.looked = f;
@@ -2184,7 +2189,10 @@ static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, u
             if (!vs_world_pos(vs, vin, q)) { g_lens.erase(key); return false; }
             for (int k = 0; k < 3; k++) w[v][k] = q[k], lo[k] = std::fmin(lo[k], q[k]), hi[k] = std::fmax(hi[k], q[k]);
         }
-        L.batch = std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) >= 3.0f; // (smaller: one bulb, as before)
+        // owner (mission 7, a floodlight in a corner): "the lamp need one ppl light": the only one of its kind in the part, so its glass
+        // is a mesh of its own (4 vertices) - its case became a hanging lamp, lit from 1 m below it: under the floor
+        L.lone = std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) < 3.0f;
+        L.batch = !L.lone || (textured && n < 8); // (alone: one bulb, as before - unless it is a floodlight's plain pane; a ceiling lamp's 36 vertices are not)
         if (!L.batch) return false;
         std::vector<uint32_t> up(n);
         for (uint32_t v = 0; v < n; v++) up[v] = v;
@@ -2199,7 +2207,88 @@ static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, u
         std::vector<Lens> was;
         was.swap(L.lens);
         uint32_t pieces = 0;
-        for (uint32_t r = 0; r < n && L.lens.size() < 256; r++) {
+        if (textured) {
+            struct Group { float sum[3], col[3], lo[3], hi[3], face[3]; uint32_t m; uint16_t v; };
+            std::vector<Group> piece(n), g;
+            for (uint32_t v = 0; v < n; v++) {
+                const uint32_t r = root(v);
+                Group &q = piece[r];
+                if (!q.m) for (int k = 0; k < 3; k++) q.lo[k] = 1e30f, q.hi[k] = -1e30f;
+                q.m++, q.v = (uint16_t)r;
+                for (int k = 0; k < 3; k++) q.sum[k] += w[v][k], q.col[k] += conv[(size_t)v * sf + ce * 4 + k], q.lo[k] = std::fmin(q.lo[k], w[v][k]), q.hi[k] = std::fmax(q.hi[k], w[v][k]);
+            }
+            for (uint32_t v = 0; v < n; v++) if (piece[v].m) memcpy(piece[v].face, nrm[v].data(), 12);
+            std::vector<int> of(n, -1); // a piece's lamp
+            auto lamp_of = [&](uint32_t v) { return of[root(v)]; };
+            auto wide = [](const float *lo, const float *hi) { return std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]); };
+            for (const Group &q : piece) {
+                if (q.m < 3) continue;
+                pieces++;
+                if (wide(q.lo, q.hi) > kBeamWide || std::fmax(std::fmax(q.col[0], q.col[1]), q.col[2]) < 0.5f * q.m) continue;
+                Group *to = nullptr;
+                for (Group &o : g) {
+                    float d2 = 0.0f;
+                    for (int k = 0; k < 3; k++) { const float d = o.sum[k] / o.m - q.sum[k] / q.m; d2 += d * d; }
+                    if (d2 < 0.36f) { to = &o; break; }
+                }
+                if (!to) { if (g.size() < 256) of[q.v] = (int)g.size(), g.push_back(q); continue; }
+                of[q.v] = (int)(to - g.data());
+                to->m += q.m;
+                for (int k = 0; k < 3; k++) to->sum[k] += q.sum[k], to->col[k] += q.col[k], to->face[k] += q.face[k], to->lo[k] = std::fmin(to->lo[k], q.lo[k]), to->hi[k] = std::fmax(to->hi[k], q.hi[k]);
+            }
+            for (const Group &q : g) {
+                const float size = wide(q.lo, q.hi);
+                if (size < 0.05f || size > kBeamWide) continue;
+                Lens l = {};
+                for (int k = 0; k < 3; k++) l.c[k] = q.sum[k] / q.m, l.col[k] = q.col[k] / q.m;
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, way[3] = {0, 0, 0};
+                uint32_t starts = 0, ends = 0;
+                for (const auto &b : g_beam_bright) { // the bright end of its beam: on it, and no wider than a lamp's
+                    const float x = b[0] - l.c[0], y = b[1] - l.c[1], u = b[2] - l.c[2], d2 = x * x + y * y + u * u;
+                    if (d2 > 2.25f) continue;
+                    for (int k = 0; k < 3; k++) lo[k] = std::fmin(lo[k], b[k]), hi[k] = std::fmax(hi[k], b[k]);
+                    starts += d2 < 0.36f;
+                }
+                if (starts < 3 || wide(lo, hi) > kBeamWide) continue; // none, or a wide one: daylight through a pane
+                for (const auto &b : g_beam_faded) {
+                    const float x = b[0] - l.c[0], y = b[1] - l.c[1], u = b[2] - l.c[2], d2 = x * x + y * y + u * u;
+                    if (d2 > 16.0f || d2 < 0.04f) continue;
+                    const float k = 1.0f / sqrtf(d2);
+                    way[0] += x * k, way[1] += y * k, way[2] += u * k, ends++;
+                }
+                const float wl = sqrtf(way[0] * way[0] + way[1] * way[1] + way[2] * way[2]);
+                // a flat glass (a floodlight's) shines the way it faces; a round one along its beams when they go one way. All
+                // round, or down: light under it, as every hanging lamp
+                float bd[3];
+                const bool known = apex_dir_at(l.c, bd);
+                const float fl = sqrtf(q.face[0] * q.face[0] + q.face[1] * q.face[1] + q.face[2] * q.face[2]);
+                float thin = 1e30f; // its thickness along its facing
+                if (fl > 1e-6f) {
+                    float a = 1e30f, z = -1e30f;
+                    for (uint32_t v = 0; v < n; v++) {
+                        const float d[3] = {w[v][0] - l.c[0], w[v][1] - l.c[1], w[v][2] - l.c[2]};
+                        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 0.72f || lamp_of(v) != (int)(&q - g.data())) continue;
+                        const float at = (d[0] * q.face[0] + d[1] * q.face[1] + d[2] * q.face[2]) / fl;
+                        a = std::fmin(a, at), z = std::fmax(z, at);
+                    }
+                    thin = z - a;
+                }
+                if (thin < 0.12f * size && (known || ends >= 3)) {
+                    const float *to = known ? bd : way;
+                    const float sg = to[0] * q.face[0] + to[1] * q.face[1] + to[2] * q.face[2] < 0.0f ? -1.0f : 1.0f;
+                    for (int k = 0; k < 3; k++) l.aim[k] = sg * q.face[k] / fl;
+                    l.aimed = l.aim[1] > -0.7f, l.flat = true;
+                } else if (ends >= 3 && wl > 0.5f * ends) {
+                    for (int k = 0; k < 3; k++) l.aim[k] = way[k] / wl;
+                    l.aimed = l.aim[1] > -0.7f;
+                } else if (known) memcpy(l.aim, bd, 12), l.aimed = true;
+                if (L.lone && !(l.aimed && l.flat)) continue;
+                l.v = q.v, l.bulb = -1;
+                for (const Lens &o : was) if (o.v == l.v) l.bulb = o.bulb;
+                L.lens.push_back(l);
+            }
+        }
+        for (uint32_t r = 0; r < n && !textured && L.lens.size() < 256; r++) {
             if (root(r) != r) continue;
             Lens q = {};
             float a[3] = {1e30f, 1e30f, 1e30f}, z[3] = {-1e30f, -1e30f, -1e30f};
@@ -2232,16 +2321,16 @@ static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, u
                 if (d2 < 16.0f && d2 > 0.04f) side += (x * N[0] + y * N[1] + u * N[2]) / d2;
             }
             for (int k = 0; k < 3; k++) q.aim[k] = side < 0.0f ? -N[k] : N[k];
-            q.v = (uint16_t)r, q.bulb = -1;
+            q.v = (uint16_t)r, q.aimed = true, q.bulb = -1;
             for (const Lens &o : was) if (o.v == q.v) q.bulb = o.bulb;
             L.lens.push_back(q);
         }
-        static uint32_t ll;
-        if (ll++ < 30) logf("[ppl] lens batch: %u vertices, %u pieces, %zu floodlights (%zu beam starts known)", n, pieces, L.lens.size(), g_beam_bright.size());
+        static uint32_t ll, le;
+        if ((L.lens.empty() ? !L.lone && le++ < 10 : ll++ < 40)) logf("[ppl] lens batch%s: %u vertices, %u pieces, %zu lamps (%zu beam starts known)", textured ? " (textured)" : "", n, pieces, L.lens.size(), g_beam_bright.size());
         it = g_lens.find(key);
     }
     LensBatch &L = it->second;
-    if (L.lens.empty()) return true;
+    if (L.lens.empty()) return !L.lone;
     static std::vector<uint8_t> drawn;
     drawn.assign(n, 0);
     each_tri(g_tris, n, [&](uint32_t a, uint32_t b, uint32_t c) { drawn[a] = drawn[b] = drawn[c] = 1; });
@@ -2269,10 +2358,10 @@ static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, u
             if (q.bulb < 0) continue; // full: again next frame
             B = &g_bulb[q.bulb];
             *B = Bulb{};
-            B->used = true, B->born = f, B->vis = -1.0f, B->model = model, B->aimed = B->lens = true, B->level = 1.0f;
+            B->used = true, B->born = f, B->vis = -1.0f, B->model = model, B->aimed = q.aimed, B->lens = true, B->level = 1.0f;
             memcpy(B->pos, q.c, 12), memcpy(B->p0, q.c, 12), memcpy(B->aim, q.aim, 12), memcpy(B->col, q.col, 12);
             static uint32_t fl;
-            if (fl++ < 60) logf("[ppl] floodlight lens at %.1f %.1f %.1f, aimed %.2f %.2f %.2f", q.c[0], q.c[1], q.c[2], q.aim[0], q.aim[1], q.aim[2]);
+            if (fl++ < 60) logf("[ppl] %s at %.1f %.1f %.1f, aimed %.2f %.2f %.2f", textured ? "lamp glass" : "floodlight lens", q.c[0], q.c[1], q.c[2], q.aim[0], q.aim[1], q.aim[2]);
         }
         B->seen = f;
     }
@@ -2281,7 +2370,7 @@ static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, u
 
 static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n)
 {
-    if (!vs || !vs->program || n < 6 || n > 2048 || g_fov_viewmodel || !g_vp_ok || g_frame_count.load() - g_vp_frame > 1) return;
+    if (!vs || !vs->program || n < 4 || n > 2048 || g_fov_viewmodel || !g_vp_ok || g_frame_count.load() - g_vp_frame > 1) return;
     int pe = -1, ce = -1;
     bool normals = false;
     for (uint32_t i = 0; i < vs->num_elements; i++) {
@@ -2299,7 +2388,9 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     // texture is a light fixture, cone or not (the tubes: 48 vertices, tex 82CBFA80, -302.1 27.4 -5.3)
     static const bool fixtures_off = getenv("BLACK_PPL_FIXTURES") && getenv("BLACK_PPL_FIXTURES")[0] == '0'; // tests: no tube lights
     const bool fixture_draw = !fixtures_off && g_st.textures[0] && !normals && ce >= 0 && vs->program_insts <= 12 && n <= 200;
-    if (!emissive && (n > 600 || !g_apex_n)) return; // a lamp's head is small (192 / 378 vertices); no cone top known yet
+    const bool glass = g_st.textures[0] && !normals && ce >= 0 && vs->program_insts <= 12; // (lamp glass: lens_batch; one floodlight's: 4 vertices)
+    if (n < 6 && !glass) return;
+    if (!emissive && !glass && (n > 600 || !g_apex_n)) return; // a lamp's head is small (192 / 378 vertices); no cone top known yet
     // owner: "lets stop treating pickups as bulb": weapons / ammo lying about (and squadmates' gear) are game objects,
     // drawn with the objects' lit vertex program (32 instructions: its own world matrix); every lamp head is level
     // geometry (the 17-instruction lit or the 9-instruction unlit program) - an object near a cone top is not a lamp
@@ -2322,7 +2413,9 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     if (!vs_world_pos(vs, vin, w0)) return;
     const uint64_t model = key; // the mesh's data: the same for every copy of the lamp model
     for (int k = 0; k < 3; k++) key = key * 1000003ull ^ (uint64_t)(int64_t)floorf(w0[k]); // which copy (1 m: lamp copies under 4 m apart shared one)
-    if (emissive && n >= 8 && lens_batch(vs, conv, sf, n, ce, key, model, f)) return;
+    if ((glass || (emissive && n >= 8)) && lens_batch(vs, conv, sf, n, ce, key, model, f, glass)) return;
+    if (n < 6) return;
+    if (!emissive && (n > 600 || !g_apex_n)) return;
     auto it = g_bulb_of.find(key);
     if (it != g_bulb_of.end() && (it->second == kRecheck || (it->second <= -2 && -(it->second + 2) != g_apex_gen))) it = g_bulb_of.end(); // other cone tops known since / evicted: again
     // its bulb was dropped meanwhile (not drawn for 60 s, moving): looked at again (it refreshed the dropped slot - the
@@ -3903,6 +3996,15 @@ void frame_world_lights()
         if (f - B.born < 60 || n >= 512) continue; // in place for 1 s first (was 2)
         if (!ppl_high()) continue; // a bulb: a reflect-only light (its glint) - LIGHTING HIGH only
         live++;
+        if (B.lens && !B.aimed && B.out <= 0.0f && out_budget > 0) { // a lamp standing low: its light over the floor, not under it
+            const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
+            if (world >= 0x80000000 && world < 0x84000000) {
+                out_budget--;
+                const float a[3] = {B.pos[0], B.pos[1] - 0.15f, B.pos[2]}, b[3] = {B.pos[0], B.pos[1] - 1.3f, B.pos[2]};
+                const float fr = line_fraction(a, b, world, world + 0x30);
+                B.out = fr >= 0.0f && fr < 1.0f ? std::fmin(1.0f, std::fmax(0.02f, 0.15f + 1.15f * fr - 0.3f)) : 1.0f;
+            }
+        }
         if (B.aimed && B.out <= 0.0f && out_budget > 0) { // a wall right before it: the light stays 30 cm off it
             const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
             if (world >= 0x80000000 && world < 0x84000000) {
@@ -4578,6 +4680,20 @@ float ppl_floor_below()
     const float fr = line_fraction(a, b, world, world + 0x30);
     if (fr >= 0.0f && fr < 1.0f) y = a[1] - 8.0f * fr;
     return y;
+}
+// How much of a level surface has a floor close over it (0.05-1.2 m; the game's own line test, from above): mission 7's water under the
+// floor grates against the open canal. -1: cannot be told now
+float ppl_floor_over(const float (*p)[3], int n)
+{
+    const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
+    if (n < 1 || world < 0x80000000 || world >= 0x84000000) return -1.0f;
+    int over = 0;
+    for (int i = 0; i < n; i++) {
+        const float a[3] = {p[i][0], p[i][1] + 1.2f, p[i][2]}, b[3] = {p[i][0], p[i][1] + 0.05f, p[i][2]};
+        const float fr = line_fraction(a, b, world, world + 0x30);
+        over += fr >= 0.0f && fr < 1.0f;
+    }
+    return (float)over / n;
 }
 bool ppl_ultra() { return ppl_level() >= 4 && ppl_sm3_on(); }
 // tests: BLACK_PPL_ULTRA_SHADER=0 - ULTRA keeps HIGH's lit shader (the cost of the ULTRA shader alone)
@@ -5849,8 +5965,18 @@ void update_sun(uint32_t f)
                                               {-0.439f, 0.682f, 0.585f},   // mission 5
                                               {0.510f, 0.349f, -0.786f},   // mission 6 (has its own, above)
                                               {0.199f, 0.736f, 0.647f}};   // mission 7
-        const float *v = kLevelSun[folder < 9 ? folder : 2];
+        // Owner, of the first build with these: "the sun light doesnt cast shadow anymore". The painting's sun stands so low that
+        // it reaches 0 % of the ground along the owner's walk in mission 0 (74 % with the old one), and only where it does do
+        // soldiers and props cast. The maps have its shadows; the live sun keeps its compass direction and stands as high as it
+        // takes to reach the ground about as often as before (degrees; 0: as measured. work/gpuc/rebake/open.cpp)
+        static const float kLiveUp[9] = {65, 50, 0, 0, 40, 0, 65, 0, 60};
+        const int at = folder < 9 ? folder : 2;
+        const float *v = kLevelSun[at];
         float t[3] = {};
+        if (kLiveUp[at] > 0.0f && ppl_bake_on()) { // (kBakeSwap, there with the new maps off, needs the painting's own)
+            const float e = kLiveUp[at] * 0.01745329f, h = cosf(e) / std::fmax(hypotf(v[0], v[2]), 1e-3f);
+            t[0] = v[0] * h, t[1] = sinf(e), t[2] = v[2] * h, v = t;
+        }
         static const char *const te = getenv("BLACK_PPL_SUNDIR"); // (tests: "x,y,z")
         if (te && sscanf(te, "%f,%f,%f", &t[0], &t[1], &t[2]) == 3) v = t;
         if (const int hold = sun_fit_hold()) sun_fit_dir((int)((f + hold / 2) / hold % 160), t), v = t;

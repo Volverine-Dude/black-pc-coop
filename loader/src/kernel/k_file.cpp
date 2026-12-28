@@ -21,7 +21,7 @@
 volatile char g_coop_fp_bank[16];   // the player gun bank opened last ("bg1_ak1"), see open_common
 volatile uint32_t g_coop_fp_bank_seq;   // +1 on each player gun bank open
 std::atomic<uint32_t> g_level_io_frame; // see open_common (the geometry cache, d3d/vcache.inc)
-namespace xd3d { void ppl_bake_part(const std::wstring &nt_path, int folder, int unit); }
+namespace xd3d { void ppl_bake_part(const std::wstring &nt_path, int folder, int unit); void ppl_water_part(const std::wstring &nt_path, int folder, int unit); }
 std::atomic<int> g_level_dir{-1};      // the level folder (levels\level_NN) a file was last opened from: NN (the lighting: mission 6's sun)
 namespace {
 
@@ -567,7 +567,10 @@ NTSTATUS open_common(const char *what, HANDLE *FileHandle, ACCESS_MASK access, X
         // (a part of it, levels\\level_NN\\unit_MM.bin: its painted light is made again finer, d3d/ppl_bake.cpp)
         if (at != std::string::npos && lp.size() == at + 27 && lp.compare(at + 15, 6, "\\unit_") == 0 && lp.compare(at + 23, 4, ".bin") == 0 && isdigit((unsigned char)lp[at + 13]) &&
             isdigit((unsigned char)lp[at + 14]) && isdigit((unsigned char)lp[at + 21]) && isdigit((unsigned char)lp[at + 22]))
+        {
             xd3d::ppl_bake_part(r.host_nt, (lp[at + 13] - '0') * 10 + (lp[at + 14] - '0'), (lp[at + 21] - '0') * 10 + (lp[at + 22] - '0'));
+            xd3d::ppl_water_part(r.host_nt, (lp[at + 13] - '0') * 10 + (lp[at + 14] - '0'), (lp[at + 21] - '0') * 10 + (lp[at + 22] - '0')); // (mission 6: the far land its water mirrors)
+        }
     }
     {   // the player gun bank the game opened last (levels/level_NN/fpguns/bg1_xxx.db): the gun in hand - co-op sends it so the
         // partner's copy can play that gun's silenced shot (coop.cpp packet anim bits 16..23)
