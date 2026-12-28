@@ -1561,6 +1561,7 @@ static void blood_bind(IDirect3DDevice9 *d, int mode)
 {
     const float uc[4] = {0.62f, 0.035f, 0.03f, 1.25f};   // the blood colour and its gain with the surface's brightness
     d->SetPixelShaderConstantF(mode == 2 ? kBloodC3 : kBloodC2, uc, 1);
+    ppl_ps_const_lost(mode == 2 ? kBloodC3 : kBloodC2); // (the water's light count lies there too)
     IDirect3DBaseTexture9 *t = g_blood_mask >= 0 ? g_mask_tex[g_blood_mask] : nullptr;
     if (t != g_tex_sent[3]) d->SetTexture(3, t), g_tex_sent[3] = t;
     d->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);

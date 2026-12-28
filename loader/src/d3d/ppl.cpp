@@ -45,6 +45,11 @@ float env_f(const char *name, float def)
     return v && *v ? (float)atof(v) : def;
 }
 
+int sun_fit_hold() { static const int h = (int)env_f("BLACK_PPL_SUNFIT", 0.0f); return h; }  // tests: update_sun
+float no_bake() { static const float k = env_f("BLACK_PPL_NOBAKE", 0.0f); return k; }        // tests: ppl_ps_bake_test
+bool bake_test() { return no_bake() > 0.0f || sun_fit_hold() > 0; }
+int bake_swap() { static const int k = (int)env_f("BLACK_PPL_BAKESWAP", 1.0f); return k; } // kBakeSwap: 0 off, 2 on every level
+
 double now_ms()
 {
     static LARGE_INTEGER f;
@@ -4494,6 +4499,15 @@ bool ppl_med() { return ppl_level() >= 2; }
 // owner: "lets put a new HIGH setting option for LIGHTING and add the lights glint and sun glint exclusive to the HIGH
 // setting": HIGH = MED + the reflect-only lights (lamps, bulbs, lamp halos) and the sun's highlight
 bool ppl_high() { return ppl_level() >= 3; }
+// owner: "Yes, fix HIGH": HIGH had no sun shadow at all and let the sun shine through walls (both came with ULTRA's shadow mask).
+// MED and HIGH now have the sun's part of that mask: the level's and props' maps and the soldiers' ray, one half-size target in
+// sampler 15 (their tenth tested light's). BLACK_PPL_SUNPASS=0: not
+bool ppl_sun_pass() { static const bool off = getenv("BLACK_PPL_SUNPASS") && getenv("BLACK_PPL_SUNPASS")[0] == '0'; return !off && ppl_sm3_on() && ppl_mask_on(); }
+bool ppl_sun_pass_now()
+{
+    static const int from = (int)env_f("BLACK_PPL_SUNPASS", 2.0f); // (3: HIGH only)
+    return ppl_level() >= from && ppl_med() && ppl_level() < 4 && ppl_sun_pass();
+}
 // owner: "now lets try to add soft shadows and put it in a ULTRA setting in the LIGHTING option" ("Also character
 // shadows"): ULTRA = HIGH + soft shadow edges from the cubes (the strongest light: a blocker search, then a filter as wide
 // as the light's size makes it - sharp at contact, softer away; the lamps' cubes: the same, cheaper) and screen-space
@@ -4614,7 +4628,7 @@ static void lamp_cubes_pick()
     const uint32_t f = g_frame_count.load();
     // ULTRA: sampler 15 holds the scene depth (9); with the shadow mask the lit shader reads no cube: all 10, in a stable set
     const bool mask = ppl_ultra_shader() && ppl_mask_on();
-    const int lsn = ppl_ultra_shader() && !mask ? kLsN - 1 : kLsN;
+    const int lsn = (ppl_ultra_shader() && !mask) || (!ppl_ultra_shader() && ppl_sun_pass()) ? kLsN - 1 : kLsN;
     int cand[kLsN];
     float cd[kLsN];
     int nc = 0;
@@ -4790,7 +4804,7 @@ void ppl_frame_prepare(const VertexShader *vs)
         g_vp_za = ww > 1e-12f ? (c[12][0] * c[13][0] + c[12][1] * c[13][1] + c[12][2] * c[13][2]) / ww : 0.0f;
         g_vp_zb = c[12][3] - g_vp_za * c[13][3];
     }
-    if (ppl_ultra()) {
+    if (ppl_ultra() || ppl_sun_pass_now()) {
         IDirect3DSurface9 *ds = nullptr;
         if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) ppl_depth_scene(ds), ds->Release();
     }
@@ -4814,6 +4828,7 @@ void ppl_frame_prepare(const VertexShader *vs)
 extern float g_sun[3], g_sun_w; // the world light (below)
 extern float g_skysun[3], g_skysun_col[3];
 extern bool g_skysun_ok;
+float g_mv[32][3], g_mv_last[32][3]; int g_mv_n, g_mv_last_n; uint32_t g_mv_frame; // mover_seen
 bool g_draw_char; // this draw has a vertex normal: a character / prop (ppl_sun_sample)
 // owner: "the grass was flickering with light in mission 1": grass blades are thin alpha-tested quads, swaying, often
 // seen edge-on, with no vertex normals - their normal (ddx / ddy of the position, flipped to face the eye) and the
@@ -4843,13 +4858,21 @@ static void ppl_view_to_world(float rows[3][4])
 int ppl_ss_steps() { static const int steps = std::max(1, std::min((int)env_f("BLACK_PPL_SS_STEPS", 8.0f), 32)); return steps; } // a screen-space shadow ray's
 // ULTRA's shadow mask (ppl_mask.cpp): this frame's lights for it - the world light, the tested lamps (as ppl_upload's
 // c40-c42: steady reflect-only lamps with their cubes, x their fades), the slot lights that light (as its c24-c31)
+// kBakeSwap where the sun's direction fits the painted light: missions 2, 3, 4 and 7 (their level folders)
+static bool bake_swap_here()
+{
+    const int f = g_level_dir.load(std::memory_order_relaxed);
+    return bake_swap() > 1 || (bake_swap() == 1 && (f == 3 || f == 4 || f == 5 || f == 8));
+}
+
 static void mask_frame()
 {
     // mission 6's sun: what of the level it reaches (owner: "the sun light must have a geometry pass so it wont lit brushes that
     // it shouldnt like indoor brushes")
     float sunmap[3][4] = {};
-    IDirect3DTexture9 *smt = g_skysun_ok && g_sun_w > 0.0f && g_vp_ok && ppl_med() ? ppl_sun_map(g_vp_eye, g_skysun, sunmap) : nullptr;
-    if (!g_vp_ok || !ppl_ultra_shader() || !ppl_mask_on()) return; // (BLACK_PPL_SS=0: the wall tests still, no rays - ppl_upload)
+    IDirect3DTexture9 *smt = g_skysun_ok && g_sun_w > 0.0f && g_vp_ok && ppl_med() ? ppl_sun_map(g_vp_eye, g_skysun, sunmap, kSunLow) : nullptr;
+    const bool sunonly = !ppl_ultra_shader();
+    if (!g_vp_ok || !ppl_mask_on() || (sunonly && !ppl_sun_pass_now())) return; // (BLACK_PPL_SS=0: the wall tests still, no rays - ppl_upload)
     static const float gain = env_f("BLACK_PPL_GAIN", 1.0f);
     static const float ss_len = env_f("BLACK_PPL_SS_LEN", 3.0f), ss_thick = env_f("BLACK_PPL_SS_THICK", 0.45f);
     static const float sunsh = env_f("BLACK_PPL_SUNSHADOW", 0.5f), lampsh = env_f("BLACK_PPL_LAMPSHADOW", 0.5f);
@@ -4859,7 +4882,9 @@ static void mask_frame()
     PplMaskIn in = {};
     std::fill(std::begin(in.lt), std::end(in.lt), -1.0f);
     memcpy(in.sun, g_sun, 12), in.sun[3] = sunsh > 0.0f && g_sun_w > 0.0f ? 1.0f : 0.0f;
+    in.sunonly = sunonly, in.swap = bake_swap_here();
     const int slots = g_world_slots; // (as ppl_upload)
+    if (!sunonly) {
     for (int q = 0; q < kMaskLamps && q < kLsN; q++) { // (as ppl_upload's c56-c68: lights the shader gets, with a cube)
         const int vi = g_ls_vl[q];
         if (vi < 0 || vi >= g_vl_n || vi >= slots + extra_cap()) continue;
@@ -4893,13 +4918,34 @@ static void mask_frame()
         in.st[i][3] = (float)at;
     }
     in.atlas = ppl_atlas_tex();
+    }
     in.ss_len = ss_len, in.ss_thick = ss_thick, in.lampsh = lampsh, in.hard = hard, in.steps = steps;
     static const float soft_ls = env_f("BLACK_PPL_SOFT_LAMP", 0.15f), envs = env_f("BLACK_PPL_ENVSHADOW", 0.6f), envl = env_f("BLACK_PPL_ENVLEN", 4.0f);
     in.soft = soft_ls, in.glint_fr = glint_far(1), in.env_share = envs, in.env_len = envl;
-    cluster_mask_inputs(in); // stage 2: every lamp's level shadow from the atlas, through the lists
-    static const bool propsun = env_f("BLACK_PPL_PROPSUN", 1.0f) > 0.0f; // 0: the world light's shadow from the screen's depth only
-    if (!smt && propsun && !g_skysun_ok && in.sun[3] > 0.0f && g_sun_w > 0.5f) smt = ppl_sun_map(g_vp_eye, g_sun, sunmap, true), in.props = smt != nullptr;
+    if (!sunonly) cluster_mask_inputs(in); // stage 2: every lamp's level shadow from the atlas, through the lists
+    // owner: "the sun seems to cast shadows indoors while it shouldnt", "perhaps all sun need geometry pass for light and shadows",
+    // "the shadow is small and only hang on the edge of the pillar": every mission's sun is tested against the whole level and the
+    // settled props. Then: "the game already has baked in shadows" - the level (walls, trees, roofs) only keeps the sun's shine
+    // out, what is not in the baked light casts: the settled props from their map, soldiers and the rest from the screen's depth
+    static const bool worldsun = env_f("BLACK_PPL_WORLDSUN", 1.0f) > 0.0f; // 0: the world light's shadow from the screen's depth only
+    if (!smt && worldsun && !g_skysun_ok && in.sun[3] > 0.0f && g_sun_w > 0.5f) {
+        smt = ppl_sun_map(g_vp_eye, g_sun, sunmap, kSunWorld);
+        if (smt) in.propmap = ppl_sun_map(g_vp_eye, g_sun, in.pm, kSunProps);
+    }
     in.sunmap = smt, memcpy(in.sm, sunmap, sizeof in.sm);
+    { // the 8 nearest soldiers of the frame the depth is from (their list turns over with the first one drawn)
+        static const float rad = env_f("BLACK_PPL_MOVER_R", 1.35f), up = env_f("BLACK_PPL_MOVER_UP", 0.9f);
+        const bool turned = g_mv_frame == g_frame_count.load();
+        const float (*l)[3] = turned ? g_mv_last : g_mv;
+        const int n = turned ? g_mv_last_n : g_frame_count.load() - g_mv_frame <= 2 ? g_mv_n : 0;
+        std::pair<float, int> o[32];
+        for (int i = 0; i < n; i++) {
+            const float dx = l[i][0] - g_vp_eye[0], dy = l[i][1] - g_vp_eye[1], dz = l[i][2] - g_vp_eye[2];
+            o[i] = {dx * dx + dy * dy + dz * dz, i};
+        }
+        std::sort(o, o + n);
+        for (int i = 0; i < n && i < 8; i++) memcpy(in.mv[i], l[o[i].second], 12), in.mv[i][1] += up, in.mv[i][3] = rad;
+    }
     ppl_mask_build(in);
     static uint32_t lamps, slots_n, frames;
     for (int q = 0; q < kMaskLamps; q++) lamps += in.lb[q] > 0.0f;
@@ -4923,6 +4969,7 @@ void ppl_forget_consts()
     memset(g_vs_ok, 0, sizeof g_vs_ok);
 }
 // a shader bind writes the shader's own literal constants (def) over the registers: send ours again after it
+void ppl_ps_const_lost(int reg) { g_ps_ok[reg] = false; }
 void ppl_shader_changed(bool ps) { memset(ps ? g_ps_ok : g_vs_ok, 0, sizeof g_ps_ok); }
 static void send_consts(IDirect3DDevice9 *d, bool ps, int reg, const float *v, int n)
 {
@@ -4990,7 +5037,7 @@ void ppl_view_up_and_sun(float up[4], float sun[4])
     // characters / props / guns: no world light of their own (the game's shading has it), but on ULTRA its strength for
     // its shadow (v15e, build_sm3's u3: a character in a wall's shadow loses the sun's share; BLACK_PPL_SUNCHAR=0: not)
     static const bool sun_char = env_f("BLACK_PPL_SUNCHAR", 1.0f) > 0.0f;
-    const bool none = g_draw_foliage || (g_draw_char && !(sun_char && ppl_ultra_shader()));
+    const bool none = g_draw_foliage || (g_draw_char && !(sun_char && (ppl_ultra_shader() || ppl_sun_pass_now())));
     if (n > 1e-6f) sun[0] = v[0] / n, sun[1] = v[1] / n, sun[2] = v[2] / n, sun[3] = none ? 0.0f : sun_gain * g_sun_w;
 }
 
@@ -5467,7 +5514,7 @@ void ppl_upload(IDirect3DDevice9 *d)
             else lw[3 + s][3] = 1.0f;
             lw[13 + s / 4][s % 4] = id;
             if (s == 0 && g_ls_hard) ppl_lamp_hard_cube_bind(d); // v15f: the lamp's sharp cube
-            else if (!(ppl_ultra_shader() && (s == kLsN - 1 || (s > 0 && ppl_mask_on())))) ppl_lamp_cube_bind(d, s, cb); // (ULTRA: sampler 15 holds the depth; with the mask, s7-s9 its wall tests)
+            else if (!(!ppl_ultra_shader() && s == kLsN - 1 && ppl_sun_pass()) && !(ppl_ultra_shader() && (s == kLsN - 1 || (s > 0 && ppl_mask_on())))) ppl_lamp_cube_bind(d, s, cb); // (ULTRA: sampler 15 holds the depth; with the mask, s7-s9 its wall tests)
         }
         static const bool lsdbg = getenv("BLACK_PPL_LAMPWALLS") && getenv("BLACK_PPL_LAMPWALLS")[0] == '2';
         for (int s = kLsN; s < 12; s++) lw[13 + s / 4][s % 4] = -1.0f;
@@ -5498,6 +5545,7 @@ void ppl_upload(IDirect3DDevice9 *d)
             IDirect3DTexture9 *mt = mask ? ppl_mask_tex(u, mk, more) : nullptr;
             IDirect3DTexture9 *dt = mask ? (ss_off ? nullptr : mt) : ss_off ? nullptr : ppl_depth_tex(u);
             u[3][0] = dt && !g_draw_gun ? 1.0f : 0.0f, u[3][1] = ss_len, u[3][2] = ss_thick, u[3][3] = soft1;
+            if (mask) u[3][1] = g_skysun_ok ? 0.0f : 0.5f, u[3][2] = bake_swap_here() && !g_draw_foliage ? 1.0f : 0.0f; // (the relief left in the shade; kBakeSwap)
             static const float sunsh = env_f("BLACK_PPL_SUNSHADOW", 0.5f);  // the world light's shadow: share of the baked light taken (0: off)
             // (not on alpha-tested surfaces - grass, fences: the blades shadowed each other in specks, and they sway)
             static const float lampsh = env_f("BLACK_PPL_LAMPSHADOW", 0.5f); // the lamps' shadow: the same, for the strongest lamp here
@@ -5512,6 +5560,15 @@ void ppl_upload(IDirect3DDevice9 *d)
                 for (int t = 0; t < 3; t++) ppl_stage_bind(d, 7 + t, more[t], 3);
             }
             if (!mask) ppl_stage_bind(d, 15, dt, 3);
+        } else if (ppl_sun_pass()) { // MED / HIGH: the sun's part of the mask, s15 (c129-c133, c44 as above)
+            static const float sunsh = env_f("BLACK_PPL_SUNSHADOW", 0.5f), ssdbg = env_f("BLACK_PPL_SSDBG", 0.0f);
+            float u[5][4] = {}, mk[4] = {};
+            IDirect3DTexture9 *more[3] = {}, *mt = ppl_sun_pass_now() ? ppl_mask_tex(u, mk, more) : nullptr;
+            u[3][0] = mt && !g_draw_gun ? 1.0f : 0.0f, u[3][1] = g_skysun_ok ? 0.0f : 0.5f, u[3][2] = bake_swap_here() && !g_draw_foliage ? 1.0f : 0.0f;
+            u[4][1] = ssdbg, u[4][2] = render_state()[XRS_ALPHATESTENABLE] != 0 ? 0.0f : sunsh;
+            send_consts(d, true, 129, &u[0][0], 5);
+            send_consts(d, true, 44, mk, 1);
+            ppl_stage_bind(d, 15, mt, 3);
         }
     } else if (!ppl_ps_bump(render_state()[XRS_PSTEXTUREMODES])) {
         float x[4][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}, {}, {}}; // c19-20 position + reach, c21-22 colour
@@ -5573,6 +5630,32 @@ void ppl_sun_disc(float disc[4])
     disc[0] = 240.0f * k / d, disc[1] = 210.0f * k / d, disc[2] = gain;
 }
 
+// The soldiers drawn this frame (every skinned draw's model origin, a soldier's pieces once): what the sun's short ray may hit
+// (ppl_mask.cpp). It read whatever stood in the picture's depth, so a tree trunk or a wall cast a shadow that came and went with
+// the view, on top of the painted one (owner: "these shadows keeps moving depending where the player look at")
+static void mover_seen(const VertexShader *vs)
+{
+    bool skin = false;
+    for (uint32_t i = 0; i < vs->num_elements; i++) skin |= vs->elements[i].reg == 1 || vs->elements[i].reg == 4;
+    if (!skin || !g_draw_char || render_state()[XRS_ALPHATESTENABLE]) return; // (the grass is skinned too: patches 10 m apart, 8 nearest of them left no room)
+    const uint32_t f = g_frame_count.load();
+    if (f != g_mv_frame) memcpy(g_mv_last, g_mv, sizeof g_mv), g_mv_last_n = f - g_mv_frame <= 2 ? g_mv_n : 0, g_mv_n = 0, g_mv_frame = f;
+    const float (*c)[4] = g_st.vs_constants;
+    const float v[3] = {c[10][3] * g_inv_p00, c[11][3] * g_inv_p11, c[13][3]};
+    const float s[3] = {g_inv_p00, g_inv_p11, 1.0f}; // (view -> world: the rotation's transpose, as below)
+    float w[3];
+    for (int i = 0; i < 3; i++) w[i] = g_vp_eye[i] + g_vp_rows[0][i] * s[0] * v[0] + g_vp_rows[1][i] * s[1] * v[1] + g_vp_rows[2][i] * s[2] * v[2];
+    if (fabsf(w[0] - g_vp_eye[0]) + fabsf(w[1] - g_vp_eye[1]) + fabsf(w[2] - g_vp_eye[2]) < 0.05f) return; // the player's own arms: at the camera
+    for (int i = 0; i < g_mv_n; i++) {
+        const float dx = w[0] - g_mv[i][0], dy = w[1] - g_mv[i][1], dz = w[2] - g_mv[i][2];
+        if (dx * dx + dy * dy + dz * dz < 0.09f) return;
+    }
+    if (g_mv_n >= 32 || !(fabsf(w[0]) < 1e5f) || (fabsf(w[0]) + fabsf(w[1]) + fabsf(w[2]) < 0.01f)) return;
+    memcpy(g_mv[g_mv_n++], w, 12);
+    static int said;
+    if (said < 24 && f % 120 == 0) said++, logf("[ppl] soldier drawn at %.2f %.2f %.2f (eye %.2f %.2f %.2f, floor under it %.2f)", w[0], w[1], w[2], g_vp_eye[0], g_vp_eye[1], g_vp_eye[2], ppl_floor_below());
+}
+
 void ppl_sun_sample(const VertexShader *vs)
 {
     // owner: "bumps are way too extreme on characters": a draw with a vertex normal (characters, props, guns - level
@@ -5599,6 +5682,7 @@ void ppl_sun_sample(const VertexShader *vs)
     // lighting is in the gun's own space, which turns with the camera, so the "sun" swung from straight up to
     // sideways and below the horizon as the player looked around, and the relief / glint on the walls with it
     if (!vs || !vs->program || !g_vp_ok || g_fov_viewmodel) return;
+    if (ppl_ultra_shader() || ppl_sun_pass_now()) mover_seen(vs);
     static std::unordered_map<const VertexShader *, int> reg_of;
     auto it = reg_of.find(vs);
     int reg = -1;
@@ -5648,6 +5732,17 @@ void level_changed(int from, int to)
     logf("[ppl] level folder %d -> %d: %d bulbs, %d lamps, %d fires of the last level let go", from, to, bulbs, lamps, fires);
 }
 
+// BLACK_PPL_SUNFIT=<frames> (test): where is the sun the level's shadows were baked with? The sun goes through 160 directions
+// over the upper half of the sky, each held that many frames (frame number f shows direction (f + half) / hold % 160), and level
+// pixels show red the baked light, green what that direction would light (map x facing), blue 255 = a level pixel. Shots at
+// multiples of the hold, scored by work\\gpuc\\sunfit.py: the direction whose green goes with the red
+void sun_fit_dir(int i, float v[3])
+{
+    v[1] = 0.12f + 0.87f * (i + 0.5f) / 160.0f;
+    const float r = sqrtf(1.0f - v[1] * v[1]), a = i * 2.39996323f;
+    v[0] = r * cosf(a), v[2] = r * sinf(a);
+}
+
 // Once a frame (ppl_frame_prepare): last frame's samples into g_sun
 void update_sun(uint32_t f)
 {
@@ -5679,6 +5774,40 @@ void update_sun(uint32_t f)
     if (g_skysun_ok) {
         memcpy(g_sun, g_skysun, 12), g_sun_w = 1.0f;
         g_sun_acc[0] = g_sun_acc[1] = g_sun_acc[2] = 0, g_sun_acc_n = 0;
+        return;
+    }
+    // owner: "these shadows keeps moving depending where the player look at, they should be hard shadows that dont move at all",
+    // "the sun lighting has been doing this for all the levels in the game since we introduced it". The direction was the mean of
+    // the characters' and props' own lighting on screen, so it swung with the view (20-39 degrees within a mission, in 1186 logs)
+    // and its strength went with them. Now one direction a level. Then: "i guess well need to find a sun position from the skybox
+    // in the remaining levels": no sun disc was seen in those skies (glow and light shafts only), so it comes from the painted
+    // light: 160 directions tried from 1-4 places a mission and scored against the light maps (BLACK_PPL_SUNFIT, sunfit.ps1),
+    // checked against the soldiers' own lighting (the old mean, standing still). Missions 2, 3, 4 and 7: both on the same side
+    // (4: within 3 degrees); 0, 1 and 5: from high above, no one side stands out. BLACK_PPL_SUNFIX=0: as before
+    static const bool fixed = !(getenv("BLACK_PPL_SUNFIX") && getenv("BLACK_PPL_SUNFIX")[0] == '0');
+    const int folder = g_level_dir.load(std::memory_order_relaxed);
+    if (fixed && folder >= 0) {
+        // by level folder - NOT mission + 1: missions 0-7 are folders 0, 1, 5, 3, 4, 6, 7, 8 (2: never seen opened)
+        static const float kLevelSun[9][3] = {{-0.05f, 0.99f, 0.00f},   // mission 0
+                                              {0.05f, 0.94f, 0.33f},    // mission 1
+                                              {-0.17f, 0.95f, 0.15f},   // (the others' mean)
+                                              {-0.79f, 0.58f, 0.17f},   // mission 3
+                                              {-0.34f, 0.62f, -0.71f},  // mission 4
+                                              {-0.16f, 0.64f, 0.75f},   // mission 2
+                                              {-0.15f, 0.97f, 0.15f},   // mission 5
+                                              {0.48f, 0.83f, -0.28f},   // mission 6 (has its own, above)
+                                              {0.12f, 0.80f, 0.59f}};   // mission 7
+        const float *v = kLevelSun[folder < 9 ? folder : 2];
+        float t[3] = {};
+        static const char *const te = getenv("BLACK_PPL_SUNDIR"); // (tests: "x,y,z")
+        if (te && sscanf(te, "%f,%f,%f", &t[0], &t[1], &t[2]) == 3) v = t;
+        if (const int hold = sun_fit_hold()) sun_fit_dir((int)((f + hold / 2) / hold % 160), t), v = t;
+        const float n = std::fmax(sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1e-3f);
+        for (int i = 0; i < 3; i++) g_sun[i] = v[i] / n;
+        g_sun_w = 1.0f;
+        g_sun_acc[0] = g_sun_acc[1] = g_sun_acc[2] = 0, g_sun_acc_n = 0;
+        static int said = -2;
+        if (said != folder) said = folder, logf("[ppl] sun: level folder %d, fixed at %+.2f %+.2f %+.2f", folder, g_sun[0], g_sun[1], g_sun[2]);
         return;
     }
     if (g_sun_acc_n) {
@@ -5898,8 +6027,8 @@ static const char *kMaskUp =
     // the rays' results (r world light, g the lamps' share taken, b slot lights; this draw's shadows off: none)
     "float4 pplMaskUp(float3 Pw) {\n"
     "  float2 b; float4 k = pplMkW(Pw, b);\n"
-    "  float4 o = float4(1, 0, 1, 1);\n" // (a: the sun map - 0 where the level is between the pixel and mission 6's sun; 1 elsewhere)
-    "  [branch] if (pplSS.x > 0 && k.x + k.y + k.z + k.w > 0.5) { o = pplMkS(pplMask, b, k); o.a = pplMkS(pplMask3, b, k).a; }\n"
+    "  float4 o = float4(1, 0, 1, 1);\n" // (b: how much sun falls around here, Wide; a: the sun map - 0 where the level is between the pixel and mission 6's sun; 1 elsewhere)
+    "  [branch] if (pplSS.x > 0 && k.x + k.y + k.z + k.w > 0.5) { o = pplMkS(pplMask, b, k); o.ba = pplMkS(pplMask3, b, k).ba; }\n"
     "  return o;\n"
     "}\n"
     // the tested lights' wall tests (lsv) and their level shadow (envk), and the slot lights' rays (sb)
@@ -5913,11 +6042,70 @@ static const char *kMaskUp =
     "  }\n"
     "}\n";
 
+// owner: "cant we just take that layer and convert it for PPL lighting", then of the first try (darker, the sunlit faces lost): "maybe
+// both layers were on at the same time adding just more" - they were: that one blurred the painted shadows, which kept their
+// darkness, and took the sun's on top. Now each shadow is there once: where the sun's maps have a shadow's edge near (Wide) the
+// painted light around the pixel (13 texels over the same 1.2 m) is parted into its bright and its dark, and the maps say which
+// of the two this pixel has. It stays between the two, so nothing gets darker than it was painted; where the painted light has
+// no edge near (a lamp's pool, one even shade) or the maps none, it is left as it is. pplBkW: how much was given to the maps
+// (the props' own shadow, already in it, is not taken again)
+static const char *kBakeSwap =
+    "static float pplBkW = 0; static float4 pplSmC = float4(1, 0, 1, 1); static float pplSmOn = 0;\n"
+    "float4 pplBake(sampler2D s, float4 t1, float2 uv, float3 P) {\n"
+    "  float3 Px = ddx(P), Py = ddy(P); float2 Ux = ddx(uv), Uy = ddy(uv);\n"
+    "  float3 N = cross(Px, Py); N *= rsqrt(max(dot(N, N), 1e-20)); N = dot(N, P) > 0 ? -N : N;\n"
+    "  float3 Pw = float3(dot(pplVW[0].xyz, P) + pplVW[0].w, dot(pplVW[1].xyz, P) + pplVW[1].w, dot(pplVW[2].xyz, P) + pplVW[2].w);\n"
+    "  pplSmC = pplMaskUp(Pw); pplSmOn = 1;\n"
+    "  float w = smoothstep(0.1, 0.6, 4 * pplSmC.b * (1 - pplSmC.b)) * pplSS.z * saturate(dot(N, pplSunS.xyz) * 5) * (pplTex.z >= 0);\n"
+    "  [branch] if (w > 0.01) {\n"
+    "    float3 Up = float3(pplVW[1].x, pplVW[1].y, pplVW[1].z), Sd = float3(pplVW[0].x, pplVW[0].y, pplVW[0].z);\n" // (the world's up and x axis seen from the camera: the pattern stays put in the world)
+    "    float3 T = normalize(cross(N, abs(dot(N, Up)) < 0.9 ? Up : Sd)), B = cross(N, T);\n"
+    "    float a = dot(Px, Px), b = dot(Px, Py), c = dot(Py, Py), q = 1.2 / max(a * c - b * b, 1e-20);\n"
+    "    float2 uT = (Ux * (c * dot(T, Px) - b * dot(T, Py)) + Uy * (a * dot(T, Py) - b * dot(T, Px))) * q;\n"
+    "    float2 uB = (Ux * (c * dot(B, Px) - b * dot(B, Py)) + Uy * (a * dot(B, Py) - b * dot(B, Px))) * q;\n"
+    // (12 places: three, each at four quarter turns - Wine's compiler gives every literal a constant of its own: with 24 of
+    // them ULTRA's unrolled form passed c223 and DXVK refused it, those surfaces washed out white)
+    "    const float2 kp[3] = { float2(0.32, 0.15), float2(0.31, 0.63), float2(0.93, 0.27) };\n"
+    "    const float3 LUM = float3(0.299, 0.587, 0.114);\n"
+    "    float4 v[12]; float f0 = t1.a * (1 - dot(t1.rgb, LUM)), mn = f0, mx = f0;\n"
+    "    [unroll] for (int m = 0; m < 3; m++) { float2 g = uT * kp[m].x + uB * kp[m].y, h = uB * kp[m].x - uT * kp[m].y;\n"
+    "      v[m * 4] = tex2Dlod(s, float4(uv + g, 0, 0)); v[m * 4 + 1] = tex2Dlod(s, float4(uv - g, 0, 0));\n"
+    "      v[m * 4 + 2] = tex2Dlod(s, float4(uv + h, 0, 0)); v[m * 4 + 3] = tex2Dlod(s, float4(uv - h, 0, 0)); }\n"
+    "    [unroll] for (int i = 0; i < 12; i++) {\n"
+    "      float f = v[i].a * (1 - dot(v[i].rgb, LUM)); mn = min(mn, f); mx = max(mx, f); }\n"
+    "    float md = (mn + mx) * 0.5, sh = 4 / max(mx - mn, 0.01), kh = saturate((f0 - md) * sh + 0.5);\n"
+    "    float4 hi = t1 * kh, lo = t1 * (1 - kh); float nh = kh;\n"
+    "    [unroll] for (int j = 0; j < 12; j++) { float k = saturate((v[j].a * (1 - dot(v[j].rgb, LUM)) - md) * sh + 0.5); hi += v[j] * k; lo += v[j] * (1 - k); nh += k; }\n"
+    "    hi /= max(nh, 0.01); lo /= max(13 - nh, 0.01);\n"
+    "    pplBkW = w * smoothstep(0.1, 0.3, (mx - mn) / max(mx, 0.05)) * smoothstep(0.04, 0.12, mx - mn);\n"
+    "    t1 = lerp(t1, lerp(lo, hi, pplSmC.a * pplSmC.r), pplBkW);\n"
+    "  }\n"
+    "  return t1;\n"
+    "}\n";
+const char *ppl_ps_bake()
+{
+    return bake_swap() > 0 && ppl_mask_on() && ppl_sun_pass() ? "  t1 = pplBake(s2d1, t1, tc[1].xy, I.tc4.xyz);\n" : "";
+}
+
+// Owner: "are the baked in shadows stored in texture or another layer, if its on another layer we can try to turn it off and test
+// with the sun shadows only". Another layer: level geometry is (t0 - t1) * t1.a, t1 the level's light map on its own coordinates
+// (v10). BLACK_PPL_NOBAKE=<k> (test, ULTRA): every light map reads as one even light of strength k, and the sun alone shades
+const char *ppl_ps_bake_test()
+{
+    static char b[1000];
+    if (!b[0] && bake_test()) {
+        int n = snprintf(b, sizeof b, "  if (pplTex.z >= 0) {\n    pplFit.x = saturate(t1.a * (1 - dot(t1.rgb, float3(0.299, 0.587, 0.114))));\n");
+        if (no_bake() > 0.0f) n += snprintf(b + n, sizeof b - n, "    t1 = float4(0, 0, 0, %.3f);\n", no_bake());
+        snprintf(b + n, sizeof b - n, "  }\n");
+    }
+    return b;
+}
+
 const char *ppl_ps_decls(int mode)
 {
     if (mode == 3) { // ps_3_0 ULTRA: mode 2's, sampler 15 = the scene depth (9 lamp cubes), the shadows' helpers
         static const std::string u = [] {
-            std::string s = ppl_ps_decls(2);
+            std::string s = ppl_ps_decls(22);
             const char *k = "samplerCUBE pplLS9 : register(s15);\n";
             const size_t at = s.find(k);
             if (at != std::string::npos) s.replace(at, strlen(k), ppl_mask_on() ? "sampler2D pplMask : register(s15);\n" : "sampler2D pplDepth : register(s15);\n");
@@ -5925,7 +6113,7 @@ const char *ppl_ps_decls(int mode)
             if (ppl_mask_on()) { // (ppl_mask.cpp) the mask read: pplSsVis has no depth to trace through
                 const size_t f = x.find("float pplSsVis(");
                 if (f != std::string::npos) x.erase(f);
-                x += kMaskUp;
+                x += kMaskUp, x += kBakeSwap;
                 if (ppl_clustered_text())
                     x += "float4 pplCl0 : register(c48);\n" // the clustered lights: P00, P11, the depth slice's scale and bias
                          "float4 pplCl1 : register(c49);\n" // x: on
@@ -5951,11 +6139,31 @@ const char *ppl_ps_decls(int mode)
             snprintf(v, sizeof v, "%d", (int)env_f("BLACK_PPL_SS_STEPS", 8.0f));
             for (size_t q; (q = x.find("SS_STEPS")) != std::string::npos;) x.replace(q, 8, v);
             glint_tokens(x); // GLINT_FR (pplLsSoft)
+            if (bake_test()) x += "static float3 pplFit = float3(-1, 0, 0);\n";
             return s + x;
         }();
         return u.c_str();
     }
-    if (mode == 2)
+    if (mode == 2) { // MED / HIGH: with the sun's part of the shadow mask in the tenth cube's place
+        static const std::string h = [] {
+            std::string s = ppl_ps_decls(22);
+            const char *k = "samplerCUBE pplLS9 : register(s15);\n";
+            const size_t at = s.find(k);
+            if (at == std::string::npos || !ppl_sun_pass()) return s;
+            s.replace(at, strlen(k), "sampler2D pplMask : register(s15);\n");
+            s += "float4 pplPV[3] : register(c129); float4 pplSS : register(c132); float4 pplSS2 : register(c133);\n"; // (as kUltraDecls)
+            std::string m = kMaskUp;
+            m.erase(m.find("float4 pplMaskUp("));
+            return s + m +
+                   "float4 pplMaskUp(float3 Pw) {\n" // (as ULTRA's: r the sun's shadow, b the sun around here, a the sun past the level)
+                   "  float2 b; float4 k = pplMkW(Pw, b); float4 o = float4(1, 0, 1, 1);\n"
+                   "  [branch] if (pplSS.x > 0 && k.x + k.y + k.z + k.w > 0.5) { float4 m = pplMkS(pplMask, b, k); o = float4(m.r, 0, m.g, m.b); }\n"
+                   "  return o;\n"
+                   "}\n" + kBakeSwap;
+        }();
+        return h.c_str();
+    }
+    if (mode == 22)
         return "float4 pplTex : register(c23);\n"
                "float4 pplL[4] : register(c24);\n"
                "float4 pplC[4] : register(c28);\n"
@@ -6309,13 +6517,13 @@ static std::string build_sm3(bool ultra)
         const char *k = "    float3 add = 0; float shadowed = 0;\n";
         size_t a2 = s.find(k);
         if (a2 != std::string::npos && !ultra)
-            s.insert(a2 + strlen(k),
+            s.insert(a2 + strlen(k), std::string(
                      "    float3 Pw = float3(dot(pplVW[0].xyz, P) + pplVW[0].w, dot(pplVW[1].xyz, P) + pplVW[1].w, dot(pplVW[2].xyz, P) + pplVW[2].w);\n"
                      "    float4 lsv[3] = {float4(1, 1, 1, 1), float4(1, 1, 1, 1), float4(1, 1, 1, 1)};\n"
                      "    float3 NwE = normalize(float3(dot(pplVW[0].xyz, N), dot(pplVW[1].xyz, N), dot(pplVW[2].xyz, N)));\n"
                      "    float ch7 = pplTex.z > -1.5 && chr > 0; float envk = 1;\n"
                      LSTAP(0, 0, x) LSTAP(1, 0, y) LSTAP(2, 0, z) LSTAP(3, 0, w) LSTAP(4, 1, x) LSTAP(5, 1, y) LSTAP(6, 1, z) LSTAP(7, 1, w)
-                     LSTAP(8, 2, x) LSTAP(9, 2, y)
+                     LSTAP(8, 2, x)) + (ppl_sun_pass() ? "" : LSTAP(9, 2, y)) +
                      "    res.rgb *= envk;\n"
                      "    if (pplEnv.w > 0) res.rgb = lerp(res.rgb, float3(0, 0.3, 1), saturate((1 - envk) * 2) * 0.8);\n");
         if (a2 != std::string::npos && ultra) // ULTRA: soft taps for 9 lights (sampler 15 holds the depth); the per-pixel
@@ -6333,6 +6541,22 @@ static std::string build_sm3(bool ultra)
                                      LSTAPU(8, 2, x)) +
                      "    res.rgb *= envk;\n"
                      "    if (pplEnv.w > 0) res.rgb = lerp(res.rgb, float3(0, 0.3, 1), saturate((1 - envk) * 2) * 0.8);\n");
+        if (!ultra && ppl_sun_pass()) { // MED / HIGH: the sun past the level, the props' and soldiers' shadow from it (as ULTRA's, below)
+            const char *ur = "res.rgb * (1 + sk * 2 * (fb - ff))", *u3 = "      float fb = saturate(dot(Nb, Ls)), ff = saturate(dot(N, Ls));\n";
+            const size_t pr = s.find(ur);
+            if (pr != std::string::npos) s.replace(pr, strlen(ur), "res.rgb * (1 + sk0 * lerp(pplSS.y, 1, sm.a * sm.r) * 2 * (fb - ff))");
+            const size_t p3 = s.find(u3);
+            if (p3 != std::string::npos)
+                s.insert(p3 + strlen(u3),
+                         "      float4 sm = pplSmOn > 0 ? pplSmC : pplMaskUp(Pw);\n"
+                         "      float sk0 = sk; sk *= max(sm.a, 0.001);\n"
+                         "      float ks = pplSS2.z * saturate(sk0 * 1.25) * (chr > 0 ? 0.75 : saturate(ff * 3) * (ff > 0.02)) * (pplTex.z > -1.5 && sk > 0) * (1 - pplBkW);\n"
+                         "      res.rgb *= 1 - saturate(ks * (1 - sm.r));\n"
+                         "      if (pplSS2.y > 2.5 && pplSS2.y < 6.5) res.rgb = lerp(res.rgb, float3(0, 1, 1), saturate(ks * (1 - sm.r) * 1.6));\n" // BLACK_PPL_SSDBG=3, =5, =7: as ULTRA's
+                         "      if (pplSS2.y > 4.5) res.rgb = pplSS2.y > 6.5 ? lerp(dot(res.rgb, 0.33), float3(1, 0, 1), pplBkW * 0.7) : sm.a;\n"
+                         "      sk *= sm.r;\n");
+            if (pr == std::string::npos || p3 == std::string::npos) logf("[ppl] MED / HIGH shader: the sun's place was not found - check build_sm3");
+        }
         if (ultra) {
             // the slot lights: a screen-space shadow each (where they reach)
             const char *u1 = "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;\n";
@@ -6364,22 +6588,30 @@ static std::string build_sm3(bool ultra)
             // shader), and the facing cut the shadow into triangles with hard edges (first build, BLACK_PPL_SSDBG=3 on the
             // squadmate's legs); now its edges are the trace's. The side turned away from the sun takes it too (its ray runs
             // into the body: its own shadow). The sun's highlight and sheen stay off them (ppl_ps_epilogue_raw: x (1 - chr))
+            if (ppl_mask_on()) { // the relief: half of it stays in the shade (a wall out of the sun lost its bumps and went flat)
+                const char *ur = "res.rgb * (1 + sk * 2 * (fb - ff))";
+                const size_t pr = s.find(ur);
+                if (pr != std::string::npos) s.replace(pr, strlen(ur), "res.rgb * (1 + sk0 * lerp(pplSS.y, 1, sm.a * sm.r) * 2 * (fb - ff))");
+            }
             const char *u3 = "      float fb = saturate(dot(Nb, Ls)), ff = saturate(dot(N, Ls));\n";
             size_t p3 = s.find(u3);
             if (p3 != std::string::npos)
                 s.insert(p3 + strlen(u3), ppl_mask_on() ? std::string(kLampWeight0) +
                          "      float kl = saturate(1 - d0 / (pplLm.w * pplLm.w)); kl *= kl;\n"
                          "      kl = pplSS2.w * saturate(2 * kl * saturate(dot(N, L0) * rsqrt(max(d0, 1e-6)) * 4) * pplLmI.y * LSVIS(pplLmI.x))" + kLampWeight1 +
-                         "      float4 sm = pplMaskUp(Pw);\n"
-                         "      sk *= max(sm.a, 0.001);\n" // (no sun here: no relief, no glint, no sun shadow of a person; > 0: the sheen is not the sun's)
-                         "      float ks = pplSS2.z * saturate(sk * 1.25) * (chr > 0 ? 0.75 : saturate(ff * 3) * (ff > 0.02)) * (pplTex.z > -1.5 && sk > 0);\n"
+                         "      float4 sm = pplSmOn > 0 ? pplSmC : pplMaskUp(Pw);\n"
+                         "      float sk0 = sk; sk *= max(sm.a, 0.001);\n" // (no sun here: no relief, no glint, no sun shadow of a person; > 0: the sheen is not the sun's)
+                         "      float ks = pplSS2.z * saturate(sk0 * 1.25) * (chr > 0 ? 0.75 : saturate(ff * 3) * (ff > 0.02)) * (pplTex.z > -1.5 && sk > 0) * (1 - pplBkW);\n"
                          // BLACK_PPL_SSMASK (ppl_mask.cpp): the world light's shadow and all the tested lamps' at once - their
                          // shares of the baked light add up (two lamps blocked: both taken; was the one that took more here)
                          "      float sv = sm.r, tlm = sm.g * (abs(pplTex.z + 1) > 0.5);\n"
                          "      res.rgb *= 1 - saturate(ks * (1 - sv) + tlm);\n"
                          // BLACK_PPL_SSDBG=3: the world light's in cyan, the lamps' in orange; =4: the lamp's share (red), the lamps' shadow (blue)
-                         "      if (pplSS2.y > 2.5) res.rgb = lerp(lerp(res.rgb, float3(0, 1, 1), saturate(ks * (1 - sv) * 1.6)), float3(1, 0.5, 0), saturate(tlm * 1.6));\n"
-                         "      if (pplSS2.y > 3.5) res.rgb = pplSS2.y > 5.5 ? lerp(float3(1, 0, 0), res.rgb, slw) : pplSS2.y > 4.5 ? sm.a : float3(saturate(kl * 2), 0, saturate(tlm * 2));\n" // (=5: the sun map; =6: red where a wall stops gunfire / sparks / explosions)
+                         "      if (pplSS2.y > 2.5 && pplSS2.y < 6.5) res.rgb = lerp(lerp(res.rgb, float3(0, 1, 1), saturate(ks * (1 - sv) * 1.6)), float3(1, 0.5, 0), saturate(tlm * 1.6));\n"
+                         "      if (pplSS2.y > 3.5 && pplSS2.y < 6.5) res.rgb = pplSS2.y > 5.5 ? lerp(float3(1, 0, 0), res.rgb, slw) : pplSS2.y > 4.5 ? sm.a : float3(saturate(kl * 2), 0, saturate(tlm * 2));\n" // (=5: the sun map; =6: red where a wall stops gunfire / sparks / explosions)
+                         "      if (pplSS2.y > 6.5) res.rgb = lerp(dot(res.rgb, 0.33), float3(1, 0, 1), pplBkW * 0.7);\n" // (=7: where the painted light is given to the maps)
+                         + (sun_fit_hold() ? "      pplFit.yz = float2(sm.a * ff, chr <= 0 && pplFit.x >= 0);\n" : "")
+                         + (no_bake() > 0.0f ? "      if (pplFit.x >= 0) res.rgb *= lerp(0.5, 1.2, sm.a * sv * saturate(ff * 1.5));\n" : "") +
                          "      sk *= sv;\n"
                          "      float lmv = saturate(1 - tlm / max(kl, 0.02));\n" // the lamp's own light (kLampLight): out where the lamps' shadows are
                          : std::string(kLampWeight0) +
@@ -6441,7 +6673,7 @@ static std::string build_sm3(bool ultra)
                      "    if (pplSS2.y > 0 && pplSS2.y < 2.5) {\n"
                      "      float4 S = float4(Pw, 1); float w = dot(pplPV[2], S); float4 m = pplMaskUp(Pw);\n"
                      "      float e = pplSS.x > 0 ? abs(m.a - w) / max(w, 0.1) * 20 : 1;\n"
-                     "      res.rgb = pplSS2.y < 1.5 ? float3(saturate(e), saturate(1 - e) * 0.35, 0) : lerp(res.rgb, float3(1, 0, 1), saturate(1 - min(m.r, m.b) + m.g) * 0.8);\n"
+                     "      res.rgb = pplSS2.y < 1.5 ? float3(saturate(e), saturate(1 - e) * 0.35, 0) : lerp(res.rgb, float3(1, 0, 1), saturate(1 - m.r + m.g) * 0.8);\n"
                      "    }\n");
         else if (a5 != std::string::npos && ultra) // BLACK_PPL_SSDBG=1: the reprojection (dark green: the depth agrees; red: 5 % or more
             s.insert(a5 + strlen(k),           // off, or no depth); =2: the screen-space shadow (magenta)
@@ -6453,6 +6685,7 @@ static std::string build_sm3(bool ultra)
                      "    }\n");
     }
     s += "  if (pplFog.x > 0) res.rgb = lerp(fogColor.rgb, res.rgb, saturate(I.tc7.x));\n"; // the fog factor (TEXCOORD7.x)
+    if (ultra && sun_fit_hold()) s += "  res.rgb = pplFit;\n";
     auto swap = [&](const char *a, const char *b) { // every occurrence (the sheen uses the up vector too)
         for (size_t at = 0; (at = s.find(a, at)) != std::string::npos; at += strlen(b)) s.replace(at, strlen(a), b);
     };
@@ -6513,10 +6746,12 @@ std::string ppl_sm3_flat(const std::string &lit)
         if (e != std::string::npos) s.erase(a, e + strlen(t) - a);
         else if (miss++ < 3) logf("[ppl] unrolled light pass: lights past 32 were not found - check ppl_sm3_flat");
     }
-    // and their declarations (45-64 up to c219): Wine's compiler puts its literals after the highest declared constant,
+    // and their declarations (33-64 up to c219): Wine's compiler puts its literals after the highest declared constant,
     // which went past c223 (DXVK: "Invalid PS float constant index 243", CreatePixelShader failed)
     for (const char *dcl : {"float4 pplL6[8] : register(c188);", "float4 pplC6[8] : register(c196);", "float4 pplL7[8] : register(c204);",
                             "float4 pplC7[8] : register(c212);", "float4 pplL8[4] : register(c32);", "float4 pplC8[4] : register(c36);",
+                            "float4 pplL4[4] : register(c137);", "float4 pplC4[4] : register(c141);", "float4 pplL5[8] : register(c145);",
+                            "float4 pplC5[8] : register(c153);", // (-276: 24 places more for literals - ULTRA was at c220)
                             "float4 pplN2 : register(c161);"}) {
         const size_t a = s.find(dcl);
         if (a != std::string::npos) s.erase(a, strlen(dcl));

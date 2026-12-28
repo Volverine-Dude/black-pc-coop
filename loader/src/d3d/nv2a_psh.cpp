@@ -296,6 +296,8 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
             break;
         }
     }
+    if (pmode >= 2 && ((d.PSTextureModes >> 5) & 0x1F) == 1) s += ppl_ps_bake();
+    if (pmode == 3 && ((d.PSTextureModes >> 5) & 0x1F) == 1) s += ppl_ps_bake_test(); // (tests: the level's baked light, t1, off or measured)
     // r0.a starts as t0.a on the NV2A
     s += "  float4 r0 = float4(0, 0, 0, t0.a), r1 = 0;\n";
     // ---- general combiners ----

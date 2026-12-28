@@ -1024,7 +1024,7 @@ HRESULT __stdcall D3DDevice_Clear(uint32_t Count, const D3DRECT *pRects, uint32_
     if (Flags & XCLEAR_ZBUFFER) f |= D3DCLEAR_ZBUFFER;
     if (Flags & XCLEAR_STENCIL) f |= D3DCLEAR_STENCIL;
     host3d::begin_scene();
-    if ((f & D3DCLEAR_ZBUFFER) && ppl_ultra()) { // LIGHTING ULTRA: the scene's depth, kept for the screen-space shadows (ppl_shadow.cpp)
+    if ((f & D3DCLEAR_ZBUFFER) && (ppl_ultra() || ppl_sun_pass_now())) { // LIGHTING ULTRA (MED / HIGH: for the sun): the scene's depth, kept for the screen-space shadows (ppl_shadow.cpp)
         IDirect3DSurface9 *ds = nullptr;
         if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) {
             for (auto &kv : g_zs)

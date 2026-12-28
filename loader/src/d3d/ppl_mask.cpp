@@ -37,7 +37,8 @@ IDirect3DTexture9 *g_mk[kMk]; // A16B16G16R16F, the depth copy's size
 uint32_t g_mk_w, g_mk_h, g_mk_frame;
 float g_mk_rows[3][4];      // the frame it is in (world -> clip x, y, w)
 bool g_mk_valid, g_mk_failed;
-IDirect3DPixelShader9 *g_mk_ps;
+IDirect3DPixelShader9 *g_mk_ps, *g_mk_sun_ps; // (the second: LIGHTING MED / HIGH, the sun's part alone)
+bool g_mk_sun_failed;
 
 // MK_LAMP(q, h, c, o, oc): tested light q (cube sampler s1+q): its wall test into o.oc, its level shadow into envk, and
 // (a lamp: brightness LB[h].c > 0) its screen-space shadow's share into T
@@ -107,6 +108,41 @@ const char *kMaskPS =
     "  }\n"
     "  return v;\n"
     "}\n"
+    // the same past the settled props alone
+    "sampler2D KMAP : register(s14); float4 KMR[3] : register(c44);\n"
+    "float PropMap(float3 Pw, float3 N) {\n"
+    "  float4 S = float4(Pw + N * 0.12 + SUN.xyz * 0.12, 1);\n"
+    "  float3 q = float3(dot(KMR[0], S), dot(KMR[1], S), dot(KMR[2], S));\n"
+    "  float2 e = abs(q.xy - 0.5) * 2; float edge = saturate((max(max(e.x, e.y), abs(q.z - 0.5) * 2) - 0.9) * 10);\n"
+    "  float v = 1;\n"
+    "  [branch] if (edge < 1) {\n"
+    "    float2 t = q.xy * 2048 - 0.5, f = frac(t); float2 b = (t - f + 0.5) / 2048; v = 0;\n"
+    "    [loop] for (int y = -1; y < 3; y++) {\n"
+    "      float4 z = float4(tex2Dlod(KMAP, float4(b + float2(-1, y) / 2048, 0, 0)).r, tex2Dlod(KMAP, float4(b + float2(0, y) / 2048, 0, 0)).r,\n"
+    "                        tex2Dlod(KMAP, float4(b + float2(1, y) / 2048, 0, 0)).r, tex2Dlod(KMAP, float4(b + float2(2, y) / 2048, 0, 0)).r);\n"
+    "      v += dot(z >= q.z, float4(1 - f.x, 1, 1, f.x)) * (y < 0 ? 1 - f.y : y > 1 ? f.y : 1);\n"
+    "    }\n"
+    "    v = lerp(v / 9, 1, edge);\n"
+    "  }\n"
+    "  return v;\n"
+    "}\n"
+    // how much of the sun's light falls on the surface within ~1.2 m of here (0-1; 12 single texels of both maps): between the two
+    // a shadow's edge is near, and there the painted light's own edge gives way to it (ppl.cpp kBakeSwap)
+    "static const float2 kWP[12] = { float2(-0.326, -0.406), float2(-0.840, -0.074), float2(-0.696, 0.457), float2(-0.203, 0.621),\n"
+    "  float2(0.962, -0.195), float2(0.473, -0.480), float2(0.519, 0.767), float2(0.185, -0.893),\n"
+    "  float2(0.507, 0.064), float2(0.896, 0.412), float2(-0.322, -0.933), float2(-0.792, -0.598) };\n"
+    "float Wide(float3 Pw, float3 N) {\n"
+    "  float3 T = normalize(cross(N, abs(N.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0))), B = cross(N, T);\n"
+    "  float4 S = float4(Pw + N * 0.12 + SUN.xyz * 0.12, 1); float v = 0;\n"
+    "  [loop] for (int i = 0; i < 12; i++) {\n"
+    "    float4 q = float4(S.xyz + (T * kWP[i].x + B * kWP[i].y) * 1.2, 1);\n"
+    "    float3 a = float3(dot(SMR[0], q), dot(SMR[1], q), dot(SMR[2], q)), b = float3(dot(KMR[0], q), dot(KMR[1], q), dot(KMR[2], q));\n"
+    "    float va = tex2Dlod(SMAP, float4(a.xy, 0, 0)).r >= a.z || any(abs(a.xy - 0.5) > 0.49);\n"
+    "    float vb = tex2Dlod(KMAP, float4(b.xy, 0, 0)).r >= b.z || any(abs(b.xy - 0.5) > 0.49);\n"
+    "    v += va * vb;\n"
+    "  }\n"
+    "  return v / 12;\n"
+    "}\n"
     "float2 Rot(float2 p, float2 rc) { return float2(p.x * rc.x - p.y * rc.y, p.x * rc.y + p.y * rc.x); }\n"
     // as ppl.cpp pplSsVis: the ray stepped through the depth; a step behind the stored surface by less than the
     // thickness is in an object's shadow, near ones count more; depths under 0.9 m (the gun and arms) do not cast
@@ -158,6 +194,31 @@ const char *kMaskPS =
     "  }\n"
     "  return v;\n"
     "}\n"
+    // the sun's ray to the soldiers (their middles, radius): the one it passes nearest; hits count inside his sphere only, so what
+    // is painted (trees, walls) never casts from the picture. No soldier on the way: no ray
+    "float4 MV[8] : register(c47);\n"
+    "float SunRay(float3 Pw, float jit) {\n"
+    "  float4 b = 0; float bd = 1;\n"
+    "  [unroll] for (int m = 0; m < 8; m++) {\n"
+    "    float3 e = MV[m].xyz - Pw; e -= SUN.xyz * clamp(dot(e, SUN.xyz), 0, SS.y);\n"
+    "    float q = MV[m].w > 0 ? dot(e, e) / (MV[m].w * MV[m].w) : 9; b = q < bd ? MV[m] : b; bd = min(bd, q);\n"
+    "  }\n"
+    "  float occ = 0;\n"
+    "  [branch] if (bd < 1) {\n"
+    "    float st = SS.y / SS_STEPS;\n"
+    "    [loop] for (int i = 0; i < SS_STEPS; i++) {\n"
+    "      float t = 0.06 + (i + jit) * st;\n"
+    "      float4 S = float4(Pw + SUN.xyz * t, 1); float3 bs = S.xyz - b.xyz;\n"
+    "      float w = dot(PV[2], S);\n"
+    "      float2 uv = float2(dot(PV[0], S), dot(PV[1], S)) / max(w, 0.2) * float2(0.5, -0.5) + 0.5;\n"
+    "      float zs = tex2Dlod(Z, float4(uv, 0, 0)).r;\n"
+    "      float dz = w - zs;\n"
+    "      occ += saturate((dz - 0.03 - 0.012 * w) * 12) * saturate((SS.z - dz) * 6) * (zs > 0.9) * saturate(1.25 - t / SS.y)\n"
+    "           * (dot(bs, bs) < b.w * b.w) * (w > 0.2 && all(abs(uv - 0.5) < 0.5));\n"
+    "    }\n"
+    "  }\n"
+    "  return saturate(1 - occ * 0.6);\n"
+    "}\n"
     // as ppl.cpp pplEnvK: the share of the baked light a tested lamp's level shadow takes here
     "float EnvK(float vis, float z, float4 lp, float b, float3 Pw, float3 Nw) {\n"
     "  float3 sd = Pw - lp.xyz; float sl = length(sd); float r2 = lp.w * lp.w;\n"
@@ -170,6 +231,26 @@ const char *kMaskPS =
     "#else\n"
     "#define RAY(a, b, c) Trace(a, b, c)\n"
     "#endif\n"
+    "#ifdef SUNONLY\n" // (LIGHTING MED / HIGH: r the sun's shadow, g Wide, b the sun past the level, a the depth)
+    "float4 main(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0 {\n"
+    "  float w = tex2Dlod(Z, float4(uv, 0, 0)).r;\n"
+    "  float2 n = float2(uv.x * 2 - 1, 1 - uv.y * 2) * w;\n"
+    "  float3 Pw = IA.xyz * n.x + IB.xyz * n.y + IC.xyz * w + ID.xyz;\n"
+    "  float3 N = cross(ddx(Pw), ddy(Pw)); N *= rsqrt(max(dot(N, N), 1e-12));\n"
+    "  N = dot(N, ID.xyz - Pw) < 0 ? -N : N;\n"
+    "  float4 o = float4(1, 1, 1, w);\n"
+    "  [branch] if (w > 0.05 && w < 2000) {\n"
+    "    float jit = frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715))));\n"
+    "    float lv = 1, pv = 1;\n"
+    "    [branch] if (SMK.x > 0) lv = SunMap(Pw, N);\n"
+    "    [branch] if (SMK.y > 0 && lv > 0.01) pv = PropMap(Pw, N);\n"
+    "    [branch] if (w > 0.9 && SUN.w > 0 && lv > 0.01) { float t = SunRay(Pw, jit); pv = min(K.y > 0 ? t >= K.y : t, pv); }\n"
+    "    o.r = SMK.y > 0 ? 1 - (1 - pv) * lv : pv; o.b = lv;\n"
+    "    [branch] if (SMK.z > 0 && dot(N, SUN.xyz) > 0.05) o.g = Wide(Pw, N);\n"
+    "  }\n"
+    "  return o;\n"
+    "}\n"
+    "#else\n"
     "struct MkOut { float4 c0 : COLOR0; float4 c1 : COLOR1; float4 c2 : COLOR2; float4 c3 : COLOR3; };\n"
     "MkOut main(float2 uv : TEXCOORD0, float2 vpos : VPOS) {\n"
     "  float w = tex2Dlod(Z, float4(uv, 0, 0)).r;\n"
@@ -183,9 +264,16 @@ const char *kMaskPS =
     "    float jit = frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715))));\n"
     "    float2 rc; sincos(jit * 6.2831853, rc.y, rc.x);\n"
     "    bool cast = w > 0.9;\n" // (the gun and arms: wall tests only)
-    "    float pv = 1;\n" // (SMK.y: the map is the settled props' alone - their shadow, whole where the ray sees a band)
-    "    [branch] if (SMK.x > 0) { pv = SunMap(Pw, N); if (SMK.y <= 0) { o.c3.a = pv; pv = 1; } }\n"
-    "    [branch] if (cast && SUN.w > 0 && o.c3.a > 0.01) o.c0.r = min(Trace(Pw, Pw + SUN.xyz * 50, jit), pv);\n"
+    // the sun's light where the level lets it through (c3.a) - and there alone the shadow of what is not in the baked light: the
+    // settled props' (their map) and soldiers' and falling things' (the ray), in or out as the lamps' (owner "hard shadows").
+    // Mission 6's map (SMK.y 0) holds the props too
+    "    float lv = 1, pv = 1;\n"
+    "    [branch] if (SMK.x > 0) lv = SunMap(Pw, N);\n"
+    "    [branch] if (SMK.y > 0 && lv > 0.01) pv = PropMap(Pw, N);\n"
+    "    o.c3.a = lv;\n"
+    "    [branch] if (cast && SUN.w > 0 && lv > 0.01) { float t = SunRay(Pw, jit); pv = min(K.y > 0 ? t >= K.y : t, pv); }\n"
+    "    o.c0.r = SMK.y > 0 ? 1 - (1 - pv) * lv : pv;\n"
+    "    [branch] if (SMK.z > 0 && dot(N, SUN.xyz) > 0.05) o.c3.b = Wide(Pw, N);\n"
     "    float T = 0, envk = 1;\n"
     MK_LAMP(0, 0, x, o.c1, x) MK_LAMP(1, 0, y, o.c1, y) MK_LAMP(2, 0, z, o.c1, z) MK_LAMP(3, 0, w, o.c1, w)
     MK_LAMP(4, 1, x, o.c2, x) MK_LAMP(5, 1, y, o.c2, y) MK_LAMP(6, 1, z, o.c2, z) MK_LAMP(7, 1, w, o.c2, w)
@@ -246,7 +334,8 @@ const char *kMaskPS =
     "    o.c0.b = den > 0 ? num / den : 1; o.c3.r = den > 0 ? wn / den : 1;\n"
     "  }\n"
     "  return o;\n"
-    "}\n";
+    "}\n"
+    "#endif\n";
 
 // the inverse of the depth frame's rows: world = A (x w) + B (y w) + C w + D
 bool invert_rows(const float r[3][4], float out[4][4])
@@ -288,9 +377,9 @@ bool ppl_mask_on()
     return ok;
 }
 
-static std::function<void(ShaderBuild &)> mask_job(int steps)
+static std::function<void(ShaderBuild &)> mask_job(int steps, bool sunonly = false)
 {
-    std::string src = kMaskPS;
+    std::string src = std::string(sunonly ? "#define SUNONLY 1\n" : "") + kMaskPS;
     char v[16];
     snprintf(v, sizeof v, "%d", steps);
     for (size_t q; (q = src.find("SS_STEPS")) != std::string::npos;) src.replace(q, 8, v);
@@ -313,6 +402,10 @@ static std::function<void(ShaderBuild &)> mask_job(int steps)
 void ppl_mask_prepare()
 {
     ShaderBuild r;
+    if (ppl_sun_pass_now()) {
+        if (!g_mk_sun_ps && !g_mk_sun_failed && !shader_job_known("ppl_mask_sun")) (void)shader_job("ppl_mask_sun", mask_job(ppl_ss_steps(), true), r, JobWait::Early);
+        return;
+    }
     if (g_mk_ps || g_mk_failed || !ppl_ultra_shader() || !ppl_mask_on() || shader_job_known("ppl_mask_ps")) return;
     (void)shader_job("ppl_mask_ps", mask_job(ppl_ss_steps()), r, JobWait::Early);
 }
@@ -320,7 +413,9 @@ void ppl_mask_prepare()
 void ppl_mask_build(const PplMaskIn &in)
 {
     g_mk_valid = false;
-    if (g_mk_failed || !ppl_mask_on()) return;
+    if ((in.sunonly ? g_mk_sun_failed : g_mk_failed) || !ppl_mask_on()) return;
+    const int nt = in.sunonly ? 1 : kMk; // its targets
+    IDirect3DPixelShader9 *&ps = in.sunonly ? g_mk_sun_ps : g_mk_ps;
     float rows[3][4];
     IDirect3DTexture9 *dt = ppl_depth_tex(rows);
     if (!dt) return;
@@ -330,28 +425,28 @@ void ppl_mask_build(const PplMaskIn &in)
     D3DSURFACE_DESC dd;
     if (FAILED(dt->GetLevelDesc(0, &dd))) return;
     if (g_mk[0] && (g_mk_w != dd.Width || g_mk_h != dd.Height)) ppl_mask_release();
-    for (int t = 0; t < kMk; t++)
+    for (int t = 0; t < nt; t++)
         if (!g_mk[t] && FAILED(d->CreateTexture(dd.Width, dd.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_mk[t], nullptr))) {
-            g_mk_failed = true;
+            (in.sunonly ? g_mk_sun_failed : g_mk_failed) = true;
             logf("[ppl] shadow mask: no A16B16G16R16F target (%ux%u) - the screen-space shadows and lamps' wall tests are off", dd.Width, dd.Height);
             ppl_mask_release();
             return;
         }
     g_mk_w = dd.Width, g_mk_h = dd.Height;
-    if (!g_mk_ps) {
+    if (!ps) {
         ShaderBuild r; // (built beside the game: no screen-space shadows until it is there)
-        if (!shader_job("ppl_mask_ps", mask_job(in.steps), r, ps_level_coming_up() ? JobWait::Wait : JobWait::None)) return;
+        if (!shader_job(in.sunonly ? "ppl_mask_sun" : "ppl_mask_ps", mask_job(in.steps, in.sunonly), r, ps_level_coming_up() ? JobWait::Wait : JobWait::None)) return;
         const std::vector<uint8_t> &code = r.code;
         const std::string &errors = r.errors;
-        if (!r.ok || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_mk_ps))) {
-            g_mk_failed = true;
+        if (!r.ok || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &ps))) {
+            (in.sunonly ? g_mk_sun_failed : g_mk_failed) = true;
             logf("[ppl] shadow mask: the shader failed - the screen-space shadows and lamps' wall tests are off: %s", errors.c_str());
             return;
         }
-        logf("[ppl] shadow mask: %ux%u, %d targets, %d steps a ray%s", g_mk_w, g_mk_h, kMk, in.steps, r.flat ? " (the unrolled form: wall tests and maps, no lamp rays)" : "");
+        logf("[ppl] shadow mask: %ux%u, %d targets, %d steps a ray%s", g_mk_w, g_mk_h, nt, in.steps, r.flat ? " (the unrolled form: wall tests and maps, no lamp rays)" : "");
     }
     IDirect3DSurface9 *target[kMk] = {};
-    for (int t = 0; t < kMk; t++)
+    for (int t = 0; t < nt; t++)
         if (FAILED(g_mk[t]->GetSurfaceLevel(0, &target[t]))) {
             for (IDirect3DSurface9 *s : target) if (s) s->Release();
             return;
@@ -364,7 +459,7 @@ void ppl_mask_build(const PplMaskIn &in)
     d->GetViewport(&old_vp);
     d->GetRenderState(D3DRS_SCISSORTESTENABLE, &old_scissor);
     for (DWORD st = 0; st < 16; st++) d->SetTexture(st, nullptr);
-    for (int t = 0; t < kMk; t++) d->SetRenderTarget(t, target[t]);
+    for (int t = 0; t < nt; t++) d->SetRenderTarget(t, target[t]);
     d->SetDepthStencilSurface(nullptr);
     D3DVIEWPORT9 vp = {0, 0, g_mk_w, g_mk_h, 0.0f, 1.0f};
     d->SetViewport(&vp);
@@ -382,7 +477,7 @@ void ppl_mask_build(const PplMaskIn &in)
     d->SetRenderState(D3DRS_FOGENABLE, FALSE);
     d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
     d->SetVertexShader(nullptr);
-    d->SetPixelShader(g_mk_ps);
+    d->SetPixelShader(ps);
     auto samp = [&](DWORD st, IDirect3DBaseTexture9 *t) {
         d->SetTexture(st, t);
         d->SetSamplerState(st, D3DSAMP_MINFILTER, D3DTEXF_POINT);
@@ -394,7 +489,7 @@ void ppl_mask_build(const PplMaskIn &in)
         d->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
     };
     samp(0, dt);
-    float c[44][4] = {};
+    float c[55][4] = {};
     memcpy(c[0], rows, sizeof rows);
     memcpy(c[3], inv, sizeof inv);
     c[7][0] = in.soft, c[7][1] = in.ss_len, c[7][2] = in.ss_thick, c[7][3] = in.glint_fr;
@@ -417,22 +512,24 @@ void ppl_mask_build(const PplMaskIn &in)
         samp(11, in.cl);
         memcpy(c[31], in.cl_consts, 16), c[32][0] = 1.0f;
     }
-    if (in.sunmap) samp(13, in.sunmap), memcpy(c[33], in.sm, sizeof in.sm), c[36][0] = 1.0f, c[36][1] = in.props ? 1.0f : 0.0f;
+    if (in.sunmap) samp(13, in.sunmap), memcpy(c[33], in.sm, sizeof in.sm), c[36][0] = 1.0f;
+    if (in.sunmap && in.propmap) samp(14, in.propmap), memcpy(c[44], in.pm, sizeof in.pm), c[36][1] = 1.0f, c[36][2] = in.swap ? 1.0f : 0.0f;
     memcpy(c[40], in.st, sizeof in.st);
-    d->SetPixelShaderConstantF(0, &c[0][0], 44);
+    memcpy(c[47], in.mv, sizeof in.mv);
+    d->SetPixelShaderConstantF(0, &c[0][0], 55);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     const float x0 = -0.5f, y0 = -0.5f, x1 = (float)g_mk_w - 0.5f, y1 = (float)g_mk_h - 0.5f;
     const float quad[4][6] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
     d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof quad[0]);
     for (DWORD st = 0; st < 16; st++) d->SetTexture(st, nullptr);
-    for (int t = 1; t < kMk; t++) d->SetRenderTarget(t, nullptr);
+    for (int t = 1; t < nt; t++) d->SetRenderTarget(t, nullptr);
     d->SetRenderTarget(0, old_rt);
     d->SetDepthStencilSurface(old_z);
     d->SetViewport(&old_vp);
     d->SetRenderState(D3DRS_SCISSORTESTENABLE, old_scissor);
     if (old_rt) old_rt->Release();
     if (old_z) old_z->Release();
-    for (IDirect3DSurface9 *s : target) s->Release();
+    for (IDirect3DSurface9 *s : target) if (s) s->Release();
     forget_sent_state(); // every render / sampler / texture state and shader is sent again by the next draw
     memcpy(g_mk_rows, rows, sizeof rows);
     g_mk_valid = true;

@@ -35,6 +35,8 @@ bool ppl_camera_eye(float eye[3]);                       // the frame's camera p
 bool ppl_world_to_picture(const float X[3], float out[2]);   // a world point -> fractions of the picture; false = behind / no rows
 bool ppl_draw_in_world_space();
 bool ppl_draw_model_to_world(float m[3][4]); // a draw in its own space (a prop): its model -> world rows (this frame's pinned camera only)
+const char *ppl_ps_bake();                               // the painted light's shadow edges given to the sun's map, pixel shader text after the textures are read
+const char *ppl_ps_bake_test();                          // tests: BLACK_PPL_NOBAKE / BLACK_PPL_SUNFIT, pixel shader text after the textures are read
 // ppl_shadow.cpp
 void ppl_capture(const VertexShader *vs, uint32_t xprim, const uint16_t *idx, uint32_t count, uint32_t first, const float *conv,
                  uint32_t stride_bytes, uint64_t key);
@@ -85,7 +87,10 @@ struct PplMaskIn {
     int steps;
     IDirect3DTexture9 *cl = nullptr, *atlas = nullptr; // stage 2: the clustered lights' texture and the shadow atlas (every lamp's level shadow)
     float cl_consts[4] = {};                          // P00, P11, the depth slice's scale and bias
-    bool props = false; // sunmap is the settled props' (the world light of the other missions)
+    IDirect3DTexture9 *propmap = nullptr;             // the settled props' (kSunProps): they cast, the level only keeps the sun out
+    float pm[3][4] = {};
+    bool sunonly = false, swap = false;               // LIGHTING MED / HIGH: the sun's part alone, one target; swap: the painted shadows give way to the sun's here
+    float mv[8][4] = {};                              // the soldiers near: middle, radius (0: none) - the sun's ray counts hits on them only
     IDirect3DTexture9 *sunmap = nullptr;              // ppl_sun_map (mission 6's sun), nullptr: none
     float sm[3][4] = {};                              // world -> its u, v, depth
 };
@@ -93,6 +98,8 @@ int ppl_ss_steps();
 void ppl_mask_prepare();  // from the menu on: the mask's / the water's shader built beside the game
 void ppl_water_prepare();
 bool ppl_mask_on();
+bool ppl_sun_pass();      // MED / HIGH (shader model 3): the light pass reads the sun's part of the mask (sampler 15)
+bool ppl_sun_pass_now();  // ... and that is the LIGHTING in use
 void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
 IDirect3DTexture9 *ppl_mask_tex(float rows[3][4], float size[4], IDirect3DTexture9 *more[3]); // this frame's (nullptr: none)
 void ppl_mask_release();
@@ -104,8 +111,9 @@ constexpr int kAtlasPerRow = 16, kAtlasTilePx = 512;
 int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach, const float *eye = nullptr, float *place = nullptr, bool own = false); // own: the player's muzzle flash
 IDirect3DTexture9 *ppl_atlas_tex();
 // ppl_shadow.cpp: the level seen from a far light (dir: world, toward it) around the eye; rows: world -> u, v, depth 0-1 (R32F)
-constexpr int kSunMapPx = 2048;
-IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4], bool props = false); // props: the settled props only
+constexpr int kSunMapPx = 2048; // (in the mask's and the water's shader text too)
+enum { kSunLow, kSunWorld, kSunProps }; // mission 6's, on the horizon: the level and settled props; the other missions': the level alone, the settled props alone
+IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4], int kind);
 void ppl_sun_disc(float disc[4]); // mission 6's sun from the camera: half its width, its top (tangents), brightness; 0: none
 IDirect3DTexture9 *ppl_sun_map_now(float rows[3][4]); // this frame's, nullptr: none
 IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)
@@ -113,6 +121,7 @@ IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
 void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode); // mode 1 point, 2 linear + clamp
 void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw
+void ppl_ps_const_lost(int reg);  // another part wrote this pixel constant: ours goes out again
 void ppl_shader_changed(bool ps); // a pixel (vertex) shader was bound: its literals overwrote constants - ours go out again
 // the game's glows (lamp halos, fires) as lights: every programmable draw's converted vertices / immediate vertices
 void ppl_draw_tris(uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base); // the next capture's triangles

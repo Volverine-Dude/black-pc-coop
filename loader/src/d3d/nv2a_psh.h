@@ -34,7 +34,7 @@ static_assert(sizeof(PixelShaderDef) == 0xF0, "");
 // tex_cube: bit n set when stage n samples a cube map.
 std::string psh_to_hlsl(const PixelShaderDef &def, uint32_t tex_cube, bool ppl = false, bool sm3 = false, int blood = 0); // ppl: d3d/ppl.h light pass; sm3: its ps_3_0 form
 // blood (body blood, blood.cpp): 1 = plain (its blood vertex shader puts the rest pose x in TEXCOORD4.w; bloodC at c23),
-// 2 = the ps_3_0 light pass (the rest pose x in TEXCOORD7.y; bloodC at c200); the soldier's blood mask on sampler 3
-const int kBloodC2 = 23, kBloodC3 = 200;
+// 2 = the ps_3_0 light pass (the rest pose x in TEXCOORD7.y; bloodC at c187); the soldier's blood mask on sampler 3
+const int kBloodC2 = 23, kBloodC3 = 187; // (was 200: MED / HIGH's lights 45-52 lie there since they went to 64 - no body blood on those)
 
 } // namespace xd3d
