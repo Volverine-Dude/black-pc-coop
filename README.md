@@ -10,7 +10,7 @@ This is a fork of [black-pc](https://github.com/Spark198rus/black-pc) by **Spark
 
 - **All 8 missions can be finished in two-PC co-op**: every mission has been played through start to finish.
 - Latest release: [**BLACK co-op releases**](../../releases/latest) (the zip holds `port\black.exe`, `port\blackrt.dll`, README-COOP.txt and the license).
-- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4, 0.9.9-beta and 0.9.9-beta2 have no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
+- Windows 8.1 / 10 / 11: the normal zip. Windows 7 SP1: the `-win7` zip, which also carries the two Microsoft files Windows 7 lacks (XAudio2 2.9 and the shader compiler). Both zips of a release play together (not yet tried on a real Windows 7 PC). 0.9.9-hotfix4 and the 0.9.9 betas have no Windows 7 zip yet; the last one is 0.9.9-hotfix3's.
 - Both players must run the same release.
 
 What co-op does:
@@ -40,6 +40,10 @@ What co-op does:
 - Faster frames: a geometry cache and lighter per-frame drawing work (LIGHTING ULTRA at 1440p: 8.6 -> 6.6 ms a frame on our test PC; an older quad-core PC now holds full speed).
 - **CO-OP OPTIONS** (title menu > CO-OP > CO-OP OPTIONS): HIT MARKER, LIGHTING, SKIP MOVIES, ALT MUZZLE FLASH, MODERN AIM and VIOLENCE. Each player sets their own (SKIP MOVIES: the host's counts), solo play too.
 - **LIGHTING** (CO-OP OPTIONS, solo play too, experimental): dynamic per-pixel lights in the spirit of F.E.A.R. - OFF / LOW / MED / HIGH / ULTRA. Muzzle flashes, explosions, enemy gunfire, bullet sparks, fires and lamps light the scene, with shadows from the level, surface bump and shine, and on ULTRA soft shadows and shadows that characters and props cast from the lights, the sun and lamps. On Linux under Proton / Wine, the lit surfaces no longer turn pink and white and HIGH / ULTRA run too (not yet confirmed in a Linux playtest).
+  - MED and up cast the levels' painted shadows again from the level's geometry, up to 16 times as fine, in the background of a level's first seconds. OFF and LOW keep the game's own.
+  - ULTRA draws every lamp in view at once, each with its own shadow and wall test; muzzle flashes, explosions and sparks stop at walls too.
+  - Each mission's sun has one fixed direction and stays out of rooms.
+  - Water moves in waves with the lights' and the sun's reflections and the sky's (MED and up); ULTRA also mirrors the scenery.
 - **ALT MUZZLE FLASH** (CO-OP OPTIONS): gold muzzle flashes instead of white-orange.
 - **VIOLENCE** (CO-OP OPTIONS, VANILLA / BLOOD): VANILLA is the game as it was. With BLOOD:
   - a bullet that hits an enemy or a squad mate leaves a blood splatter on the wall behind him, or the floor below;
