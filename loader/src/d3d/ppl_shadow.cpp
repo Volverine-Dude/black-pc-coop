@@ -1228,6 +1228,12 @@ IDirect3DTexture9 *ppl_depth_tex(float rows[3][4])
 // pixel against it. Pieces count for 2 minutes unseen (a room's wall behind the player still keeps the sun out).
 namespace {
 constexpr float kSunW = 100.0f, kSunH = 50.0f, kSunD = 160.0f; // half its width, height and depth (m)
+// owner (a car's shadow with only its outer band drawn): "shadows doesnt fully render on some objects". The world light's shadow
+// in the other missions is a ray through the screen's depth, which knows a surface's front only and takes it to be 45 cm thick:
+// under a 4 m car the middle stayed lit. There the map holds the settled props alone (the level's own shadows are in its baked
+// light), 80 x 80 m round the camera: a second answer beside the ray's, whole for what stands still.
+constexpr float kPropHalf = 40.0f;
+bool g_su_props; // what the map holds now
 constexpr uint32_t kSunKeep = 7200;
 IDirect3DTexture9 *g_su;
 IDirect3DSurface9 *g_su_z;
@@ -1277,19 +1283,24 @@ bool sun_box(const float lo[3], const float hi[3])
 
 IDirect3DTexture9 *ppl_sun_map_now(float rows[3][4])
 {
-    if (!g_su_ok || !g_su || g_frame_count.load() - g_su_frame > 2) return nullptr;
+    if (!g_su_ok || !g_su || g_su_props || g_frame_count.load() - g_su_frame > 2) return nullptr;
     memcpy(rows, g_su_rows, sizeof g_su_rows);
     return g_su;
 }
 
-IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4])
+IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4], bool props)
 {
     static const bool off = getenv("BLACK_PPL_SUNMAP") && getenv("BLACK_PPL_SUNMAP")[0] == '0';
     IDirect3DDevice9 *d = host3d::dev();
     if (off || g_order.empty() || !g_vb || !sun_ready(d)) return nullptr;
     const uint32_t f = g_frame_count.load();
     const float mx = eye[0] - g_su_c[0], my = eye[1] - g_su_c[1], mz = eye[2] - g_su_c[2];
-    const bool moved = !g_su_ok || mx * mx + my * my + mz * mz > 400.0f || dir[0] * g_su_dir[0] + dir[1] * g_su_dir[1] + dir[2] * g_su_dir[2] < 0.99995f;
+    const float turned = dir[0] * g_su_dir[0] + dir[1] * g_su_dir[1] + dir[2] * g_su_dir[2];
+    // (the props': the world light is read from the characters' lighting and drifts - every 2 degrees, twice a second at most)
+    const bool moved = !g_su_ok || g_su_props != props || mx * mx + my * my + mz * mz > (props ? 100.0f : 400.0f) ||
+                       (props ? turned < 0.9994f && f - g_su_drawn >= 30 : turned < 0.99995f);
+    const float hw = props ? kPropHalf : kSunW, hh = props ? kPropHalf : kSunH;
+    g_su_props = props;
     bool draw = moved;
     if (!draw && g_su_seq != g_change_seq && f - g_su_drawn >= 20) {
         draw = g_su_seq < g_changed_base;
@@ -1302,14 +1313,14 @@ IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float row
             const float hz = std::fmax(sqrtf(dir[0] * dir[0] + dir[2] * dir[2]), 1e-4f);
             const float r[3] = {dir[2] / hz, 0, -dir[0] / hz};
             const float u[3] = {dir[1] * r[2] - dir[2] * r[1], dir[2] * r[0] - dir[0] * r[2], dir[0] * r[1] - dir[1] * r[0]}; // dir x r: up
-            for (int q = 0; q < 3; q++) g_su_rows[0][q] = r[q] / (2 * kSunW), g_su_rows[1][q] = -u[q] / (2 * kSunH), g_su_rows[2][q] = -dir[q] / (2 * kSunD);
+            for (int q = 0; q < 3; q++) g_su_rows[0][q] = r[q] / (2 * hw), g_su_rows[1][q] = -u[q] / (2 * hh), g_su_rows[2][q] = -dir[q] / (2 * kSunD);
             for (auto &w : g_su_rows) w[3] = 0.5f - (w[0] * eye[0] + w[1] * eye[1] + w[2] * eye[2]);
         }
         static std::vector<std::pair<uint32_t, uint32_t>> run;
         run.clear();
         uint32_t tris = 0;
         for (const Entry *e : g_order) {
-            if (e->dead || f - e->last_seen > kSunKeep || !sun_box(e->lo, e->hi)) continue;
+            if (e->dead || (props && !e->prop) || f - e->last_seen > kSunKeep || !sun_box(e->lo, e->hi)) continue;
             if (!run.empty() && run.back().first + run.back().second == e->first_tri) run.back().second += e->tris;
             else run.push_back({e->first_tri, e->tris});
             tris += e->tris;
@@ -1340,7 +1351,7 @@ IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float row
         s->Release();
         forget_sent_state();
         g_su_ok = true, g_su_seq = g_change_seq, g_su_drawn = f;
-        if (g_su_n++ < 8 || g_su_n % 200 == 0) logf("[ppl] sun map: drawn (%u so far), %u triangles in %zu runs, around %.0f %.0f %.0f", g_su_n, tris, run.size(), g_su_c[0], g_su_c[1], g_su_c[2]);
+        if (g_su_n++ < 8 || g_su_n % 200 == 0) logf("[ppl] %s map: drawn (%u so far), %u triangles in %zu runs, around %.0f %.0f %.0f", props ? "props' shadow" : "sun", g_su_n, tris, run.size(), g_su_c[0], g_su_c[1], g_su_c[2]);
     }
     g_su_frame = f;
     memcpy(rows, g_su_rows, sizeof g_su_rows);

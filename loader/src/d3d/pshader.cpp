@@ -14,10 +14,16 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <algorithm>
+#include <atomic>
+#include <vector>
+
 namespace xd3d {
 namespace {
 
 std::unordered_map<std::string, IDirect3DPixelShader9 *> g_cache; // key: program dwords (no constants) + cube mask
+std::unordered_set<IDirect3DPixelShader9 *> sm3_shaders; // the ps_3_0 light passes (need the vs_3_0 partner)
+std::unordered_map<IDirect3DPixelShader9 *, int> blood_modes; // the shaders built with body blood, and where its constants are
 
 uint32_t cube_mask()
 {
@@ -55,7 +61,142 @@ void log_def(const PixelShaderDef &d)
              d.PSAlphaInputs[i], d.PSAlphaOutputs[i]);
 }
 
+// One light pass, built on another thread (shader_job): body blood's, else the plain one, else Wine's unrolled forms
+std::atomic<bool> g_flat_seen; // (as g_ppl_flat, for those threads)
+std::function<void(ShaderBuild &)> lit_job(const PixelShaderDef &def, uint32_t cube, bool want_blood)
+{
+    const std::string lit = psh_to_hlsl(def, cube, true, true), lit_blood = want_blood ? psh_to_hlsl(def, cube, true, true, 2) : std::string();
+    { // (tests: BLACK_PPL_DUMPLIT=<file> - the first light pass, as compiled, to a file)
+        static bool dl;
+        if (!dl && getenv("BLACK_PPL_DUMPLIT")) { dl = true; if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPLIT"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp); }
+    }
+    return [lit, lit_blood](ShaderBuild &r) {
+        const bool want = !lit_blood.empty();
+        auto build = [&](const std::string &s) { r.errors.clear(); return r.ok = r.sm3 = compile_cached(s, "nv2a_psh", {"ps_3_0"}, r.code, r.errors); };
+        // BLACK_PPL_SM3_FLAT=0: no unrolled form (the shader model 2 fallback); =2: the unrolled form only (a test of
+        // Wine's path with Microsoft's compiler)
+        static const char *const flat_env = getenv("BLACK_PPL_SM3_FLAT");
+        static const bool flat = !(flat_env && flat_env[0] == '0'), flat_only = flat_env && flat_env[0] == '2';
+        // body blood in the light pass; without it if that does not compile. Once Wine's compiler is known (a light pass came
+        // only in the unrolled form) its looped form is not tried: it never builds there (below)
+        if (want && !g_flat_seen && !flat_only) {
+            if (build(lit_blood)) { r.blood = 2; return; }
+            r.notes += "[blood] ps_3_0 light pass with body blood did not compile (without it): " + r.errors + "\n";
+        }
+        if (!flat_only && build(lit)) return;
+        // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
+        // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell
+        // back to shader model 2. The same shader with every loop unrolled (its branches are flattened anyway) compiles,
+        // and under DXVK it is the fast one (m5 corridor, ULTRA, RTX 3060: Microsoft's + Windows D3D9 9.2 ms, Microsoft's
+        // + DXVK 41.4 ms, unrolled + DXVK 8.8 ms). Its size made DXVK stall for seconds building pipelines (the owner's
+        // Linux host): ppl_sm3_flat trims it. Only when the plain compile fails (Microsoft's compiler never takes this);
+        // BLACK_PPL_SM3_FLAT (above)
+        if (flat) {
+            const std::string first = r.errors;
+            // ... and body blood in that form too: owner (two-PC play, Linux host on Proton, LIGHTING ULTRA): "the enemies
+            // didnt produce blood splatters on their model on the host side when the host was shooting at them". The hits
+            // were baked into the soldier masks, but the only blood light pass was the looped one, which Wine's compiler
+            // refused ("E9015: Register r32 exceeds limits"), so every soldier was drawn with the plain unrolled pass
+            if (want) {
+                if (build(ppl_sm3_flat(lit_blood))) r.blood = 2;
+                r.notes += "[blood] ps_3_0 light pass with body blood, unrolled form: " + (r.ok ? std::string("compiled") : r.errors) + "\n";
+            }
+            if (!r.ok) build(ppl_sm3_flat(lit));
+            if (r.ok) r.flat = true, g_flat_seen = true;
+            r.notes += "[ppl] ps_3_0 light pass, unrolled form (" + std::to_string(ppl_flat_extra()) + " world lights past the slots): " + (r.ok ? std::string("compiled") : r.errors) + "\n";
+            if (!r.ok) r.errors = first;
+        }
+        if (r.ok) return;
+        r.notes += "[ppl] ps_3_0 light pass compile failed, shader model 2 instead: " + r.errors + "\n";
+        static std::atomic<int> df{0};
+        if (getenv("BLACK_PPL_DUMPFAIL") && df++ == 0) // (tests: the light pass that did not compile, to a file)
+            if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPFAIL"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp);
+    };
+}
+
+// A finished light pass: what it says goes to the log (the first few), Wine's form is known from here on
+void lit_done(const ShaderBuild &r)
+{
+    static int lines, slow;
+    for (size_t a = 0, e; (e = r.notes.find('\n', a)) != std::string::npos; a = e + 1)
+        if (lines++ < 6) logf("%s", r.notes.substr(a, e - a).c_str());
+    if (r.flat) g_ppl_flat = true;
+    if (r.seconds > 0.2f && slow++ < 60) logf("[shader jobs] a light pass%s built beside the game in %.1f s (%d open)", r.blood ? " with body blood" : "", r.seconds, shader_jobs_open());
+}
+
+// A level coming up (nothing lit was drawn for half a second, or its first 3 frames): the loading screen hides the wait
+uint32_t g_lit_first, g_lit_last;
+void lit_seen()
+{
+    const uint32_t f = g_frame_count.load();
+    if (f == g_lit_last) return;
+    if (f - g_lit_last > 30) g_lit_first = f;
+    g_lit_last = f;
+}
+
+// The materials met so far, kept in shadercache\known.bin: each is its ps_host_shader key without what the LIGHTING level
+// adds. A new package changes every light pass; from the menu on they are all built again before a level needs them.
+constexpr uint32_t kKeyN = 41;
+struct Known { uint32_t k[kKeyN]; };
+std::vector<Known> g_known_ps;
+const uint32_t kBuiltIn[][kKeyN] = {
+#include "d3d/known_materials.inc"
+};
+std::string known_path()
+{
+    char exe[MAX_PATH];
+    const DWORD l = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string s = l && l < MAX_PATH ? std::string(exe, l) : std::string();
+    const size_t q = s.find_last_of("\\/");
+    return q == std::string::npos || g_cfg.no_shader_cache ? std::string() : s.substr(0, q) + "\\shadercache\\known.bin";
+}
+Known known_of(const uint32_t *key) { Known q; memcpy(q.k, key, sizeof q.k); q.k[kKeyN - 1] &= 0x400Fu; return q; } // (the cube maps, body blood)
+bool is_known(const Known &q) { for (const Known &o : g_known_ps) if (!memcmp(&o, &q, sizeof q)) return true; return false; }
+void known_load()
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    static const bool none = getenv("BLACK_SHADER_KNOWN") && getenv("BLACK_SHADER_KNOWN")[0] == '0'; // (tests: as if every material were new)
+    if (none) return;
+    for (const auto &b : kBuiltIn) g_known_ps.push_back(known_of(b));
+    // ... and each with body blood (the first bullet to hit a soldier: 1.7 s of standstill in the owner's session), after the plain ones
+    const size_t plain = g_known_ps.size();
+    for (size_t i = 0; i < plain; i++) { Known q = g_known_ps[i]; q.k[kKeyN - 1] |= 0x4000u; if (!is_known(q)) g_known_ps.push_back(q); }
+    const size_t built = g_known_ps.size();
+    if (FILE *f = fopen(known_path().c_str(), "rb")) {
+        Known q;
+        while (g_known_ps.size() < 512 && fread(&q, sizeof q, 1, f) == 1) if (!is_known(q = known_of(q.k))) g_known_ps.push_back(q);
+        fclose(f);
+    }
+    logf("[shader jobs] %zu known materials (%zu of them from this PC)", g_known_ps.size(), g_known_ps.size() - built);
+}
+void remember(const uint32_t *key, uint32_t n)
+{
+    if (n != kKeyN) return;
+    known_load();
+    const Known q = known_of(key);
+    if (is_known(q) || g_known_ps.size() >= 512) return;
+    g_known_ps.push_back(q);
+    if (FILE *f = fopen(known_path().c_str(), "ab")) fwrite(&q, sizeof q, 1, f), fclose(f);
+}
+void pending_note(const uint32_t *key, uint32_t n)
+{
+    static int c;
+    static std::unordered_set<std::string> said;
+    if (c < 40 && said.insert(std::string((const char *)key, n * 4)).second) c++, logf("[shader jobs] a new material%s: its light pass is being built, drawn without it meanwhile", key[n - 1] & 0x4000u ? " (body blood)" : "");
+}
+bool level_coming_up() { return ps_level_coming_up(); }
+
 } // namespace
+
+bool ps_level_coming_up()
+{
+    static const bool never = getenv("BLACK_SHADER_NOWAIT") != nullptr; // (tests: the stand-ins shown at a level's start too)
+    if (never) return false;
+    const uint32_t f = g_frame_count.load();
+    return f - g_lit_last > 30 || f - g_lit_first < 3;
+}
 
 bool g_blood_want;      // this draw wants body blood (draw.cpp: a skinned draw, blood.cpp has hits in view)
 int g_blood_ps_mode;     // what the bound pixel shader has: 0 none, 1 constants at c23 (shader model 2), 2 at c200 (ps_3_0 light pass)
@@ -63,6 +204,7 @@ int g_blood_ps_mode;     // what the bound pixel shader has: 0 none, 1 constants
 IDirect3DPixelShader9 *ps_host_shader()
 {
     const uint32_t *rs = render_state();
+    if (ppl_this_draw()) lit_seen();
     PixelShaderDef def = {};
     memcpy(&def, rs, 57 * 4);
     def.PSTextureModes = rs[XRS_PSTEXTUREMODES];
@@ -77,8 +219,6 @@ IDirect3DPixelShader9 *ps_host_shader()
                (ppl_this_draw() && ppl_level() == 1 ? (g_ppl_low_n <= 2 ? 0x800u : 0x1000u) : 0u) | // LIGHTING LOW's own forms
                (ppl_this_draw() && g_ppl_sm3_want && ppl_ultra_shader() ? 0x400u : 0u) | // ... and its LIGHTING ULTRA variant (soft + screen-space shadows)
                (g_blood_want ? 0x4000u : 0u); // body blood (blood.cpp)
-    static std::unordered_set<IDirect3DPixelShader9 *> sm3_shaders; // the ps_3_0 light passes (need the vs_3_0 partner)
-    static std::unordered_map<IDirect3DPixelShader9 *, int> blood_modes; // the shaders built with body blood, and where its constants are
     static uint32_t last_key[48], last_n;
     static IDirect3DPixelShader9 *last_ps;
     auto blood_of = [&](IDirect3DPixelShader9 *p) { auto b = p ? blood_modes.find(p) : blood_modes.end(); return b == blood_modes.end() ? 0 : b->second; };
@@ -99,55 +239,35 @@ IDirect3DPixelShader9 *ps_host_shader()
     bool ok = false;
     bool sm3 = false;
     int blood = 0; // what the compiled shader got
-    if (ppl_this_draw() && g_ppl_sm3_want) { // ps_3_0: 12 world lights, fog in the shader (its vs_3_0 partner compiled)
-        std::string lit = psh_to_hlsl(def, cube, true, true);
-        const std::string lit_blood = g_blood_want ? psh_to_hlsl(def, cube, true, true, 2) : std::string();
-        // BLACK_PPL_SM3_FLAT=0: no unrolled form (the shader model 2 fallback); =2: the unrolled form only (a test of
-        // Wine's path with Microsoft's compiler)
-        static const char *const flat_env = getenv("BLACK_PPL_SM3_FLAT");
-        static const bool flat = !(flat_env && flat_env[0] == '0'), flat_only = flat_env && flat_env[0] == '2';
-        // body blood in the light pass; without it if that does not compile. Once Wine's compiler is known (g_ppl_flat: a
-        // light pass came only in the unrolled form) its looped form is not tried: it never builds there (below)
-        if (g_blood_want && !g_ppl_flat && !flat_only) {
-            ok = sm3 = compile_cached(lit_blood, "nv2a_psh", {"ps_3_0"}, code, errors);
-            if (ok) blood = 2;
-            else { static int nb3; if (nb3++ < 3) logf("[blood] ps_3_0 light pass with body blood did not compile (without it): %s", errors.c_str()); }
-        }
-        { // (tests: BLACK_PPL_DUMPLIT=<file> - the first light pass, as compiled, to a file)
-            static bool dl;
-            if (!dl && getenv("BLACK_PPL_DUMPLIT")) { dl = true; if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPLIT"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp); }
-        }
-        if (!ok && !flat_only) ok = sm3 = compile_cached(lit, "nv2a_psh", {"ps_3_0"}, code, errors);
-        // owner: "make the ULTRA shaders compile under Wine too". Wine's HLSL compiler (vkd3d-shader 1.18, Proton) has no
-        // texCUBElod and builds no ps_3_0 loop it cannot unroll ("HLSL_IR_LOOP not yet implemented"), so HIGH / ULTRA fell
-        // back to shader model 2. The same shader with every loop unrolled (its branches are flattened anyway) compiles,
-        // and under DXVK it is the fast one (m5 corridor, ULTRA, RTX 3060: Microsoft's + Windows D3D9 9.2 ms, Microsoft's
-        // + DXVK 41.4 ms, unrolled + DXVK 8.8 ms). Its size made DXVK stall for seconds building pipelines (the owner's
-        // Linux host): ppl_sm3_flat trims it. Only when the plain compile fails (Microsoft's compiler never takes this);
-        // BLACK_PPL_SM3_FLAT (above)
-        if (!ok && flat) {
-            std::string err2;
-            // ... and body blood in that form too: owner (two-PC play, Linux host on Proton, LIGHTING ULTRA): "the enemies
-            // didnt produce blood splatters on their model on the host side when the host was shooting at them". The hits
-            // were baked into the soldier masks, but the only blood light pass was the looped one, which Wine's compiler
-            // refused ("E9015: Register r32 exceeds limits"), so every soldier was drawn with the plain unrolled pass
+    if (ppl_this_draw() && g_ppl_sm3_want) { // ps_3_0: every world light, fog in the shader (its vs_3_0 partner compiled)
+        ShaderBuild r;
+        if (!shader_job(k, lit_job(def, cube, g_blood_want), r, level_coming_up() ? JobWait::Wait : JobWait::None)) {
+            // still being built: this draw without the light pass meanwhile - or, a soldier just hit, without the blood on him
+            pending_note(key, n);
             if (g_blood_want) {
-                ok = sm3 = compile_cached(ppl_sm3_flat(lit_blood), "nv2a_psh", {"ps_3_0"}, code, err2);
-                if (ok) blood = 2, g_ppl_flat = true;
-                static int nbf;
-                if (nbf++ < 3) logf("[blood] ps_3_0 light pass with body blood, unrolled form: %s", ok ? "compiled" : err2.c_str());
+                key[n - 1] &= ~0x4000u;
+                auto nb = g_cache.find(std::string((const char *)key, n * 4));
+                if (nb != g_cache.end() && nb->second) {
+                    g_ppl_ps_sm3 = sm3_shaders.count(nb->second) != 0, g_blood_ps_mode = 0;
+                    last_n = 0;
+                    return nb->second;
+                }
             }
-            if (!ok) ok = sm3 = compile_cached(ppl_sm3_flat(lit), "nv2a_psh", {"ps_3_0"}, code, err2);
-            if (ok) g_ppl_flat = true;
-            static int nff;
-            if (nff++ < 3) logf("[ppl] ps_3_0 light pass, unrolled form (%d world lights past the slots): %s", ppl_flat_extra(),
-                                ok ? "compiled" : err2.c_str());
+            static std::unordered_map<std::string, IDirect3DPixelShader9 *> plain;
+            auto p = plain.find(k);
+            if (p == plain.end()) {
+                IDirect3DPixelShader9 *s = nullptr;
+                if (!compile_cached(hlsl, "nv2a_psh", {"ps_2_0", "ps_2_a", "ps_2_b"}, code, errors) ||
+                    FAILED(host3d::dev()->CreatePixelShader((const DWORD *)code.data(), &s))) s = nullptr;
+                p = plain.emplace(k, s).first;
+            }
+            g_ppl_ps_sm3 = false, g_blood_ps_mode = 0;
+            last_n = 0; // (asked again at the next draw)
+            return p->second;
         }
-        static int nf3;
-        if (!ok && nf3++ < 3) logf("[ppl] ps_3_0 light pass compile failed, shader model 2 instead: %s", errors.c_str());
-        if (!ok && nf3 <= 1 && getenv("BLACK_PPL_DUMPFAIL")) { // (tests: the light pass that did not compile, to a file)
-            if (FILE *fp = fopen(getenv("BLACK_PPL_DUMPFAIL"), "wb")) fwrite(lit.data(), 1, lit.size(), fp), fclose(fp);
-        }
+        ok = sm3 = r.ok, blood = r.blood, code = std::move(r.code), errors = r.errors;
+        lit_done(r);
+        remember(key, n);
     }
     if (!ok && ppl_this_draw()) { // ddx/ddy: ps_2_a; on failure the plain translation below
         std::string lit = psh_to_hlsl(def, cube, true);
@@ -184,6 +304,57 @@ IDirect3DPixelShader9 *ps_host_shader()
     memcpy(last_key, key, n * 4);
     last_n = n;
     return last_ps = ps;
+}
+
+// Once a frame (ppl_before_present), from the menu on: the known materials' light passes for the LIGHTING level in use, one text
+// a frame, each built beside the game when it is not in the store yet; the finished ones become shaders here
+void ps_prepare_known()
+{
+    if (!shader_jobs_on() || !ppl_sm3_on() || !host3d::dev()) return;
+    known_load();
+    static size_t at;
+    static int lvl = -1;
+    static std::vector<std::string> open;
+    static uint32_t t0;
+    if (lvl != ppl_level()) {
+        lvl = ppl_level(), at = 0, t0 = GetTickCount();
+        ppl_mask_prepare(), ppl_water_prepare();
+    }
+    if (at < g_known_ps.size() && open.size() < 64) {
+        const Known q = g_known_ps[at++];
+        uint32_t key[kKeyN], n = 0, *d = nullptr;
+        memcpy(key, q.k, sizeof key);
+        PixelShaderDef def = {};
+        d = (uint32_t *)&def;
+        for (uint32_t i = 0; i < 57; i++) if (!(i >= 10 && i <= 25) && i != 43 && i != 44) d[i] = key[n++];
+        def.PSTextureModes = key[n];
+        const uint32_t cube = q.k[kKeyN - 1] & 0xF;
+        const bool blood = (q.k[kKeyN - 1] & 0x4000u) != 0;
+        key[kKeyN - 1] = cube | 0x300u | (ppl_ultra_shader() ? 0x400u : 0u) | (blood ? 0x4000u : 0u); // (as ps_host_shader)
+        const std::string k((const char *)key, sizeof key);
+        if (!g_cache.count(k) && !shader_job_known(k)) {
+            ShaderBuild r;
+            if (!shader_job(k, lit_job(def, cube, blood), r, JobWait::Early)) open.push_back(k);
+            else open.push_back(k); // (handed over already: built again from the store - cannot happen with jobs on)
+        }
+    }
+    static uint32_t made;
+    for (size_t i = 0; i < open.size(); i++) {
+        if (g_cache.count(open[i]) || !shader_job_known(open[i])) { open[i] = open.back(), open.pop_back(); break; } // a draw took it
+        ShaderBuild r;
+        if (!shader_job(open[i], nullptr, r, JobWait::Early)) continue;
+        if (r.ok) {
+            IDirect3DPixelShader9 *ps = nullptr;
+            if (SUCCEEDED(host3d::dev()->CreatePixelShader((const DWORD *)r.code.data(), &ps)) && ps) {
+                g_cache[open[i]] = ps, sm3_shaders.insert(ps), made++;
+                if (r.blood) blood_modes[ps] = r.blood;
+            }
+            lit_done(r);
+        }
+        open[i] = open.back(), open.pop_back();
+        if (open.empty() && at >= g_known_ps.size()) logf("[shader jobs] %u known light passes ready, %.1f s after the start", made, (GetTickCount() - t0) * 0.001f);
+        break; // (one a frame)
+    }
 }
 
 bool g_psc_ok;

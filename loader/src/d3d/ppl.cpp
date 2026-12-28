@@ -1,5 +1,6 @@
 // Per-pixel lighting prototype - see ppl.h.
 #include "d3d/ppl.h"
+#include "d3d/pshader.h"
 
 #include "common.h"
 #include "d3d/host.h"
@@ -1287,9 +1288,11 @@ struct Bulb { float pos[3], col[3], level, vis, gate, p0[3], aim[3], out; bool l
 // where a bulb's glint goes: owner "have the glint spawn 2m below the bulb origin", then "1m below instead of 2m"; a
 // floodlight (a head at a beam's lamp end, v14w): 2 m out along its beam, where its light falls (1 m below a head on
 // the floor is under the floor)
+// owner: "the light for the flood light are ahead of the floodlight" - it stood 2 m out along the beam; now just clear of the case
+constexpr float kLampOut = 0.45f;
 static void bulb_light_pos(const Bulb &B, float lp[3])
 {
-    if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * (B.out > 0.0f ? B.out : 2.0f); // (out: less before a wall)
+    if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * (B.out > 0.0f ? B.out : kLampOut); // (out: less before a wall)
     else lp[0] = B.pos[0], lp[1] = B.pos[1] - 1.0f, lp[2] = B.pos[2];
 }
 // lamps do not move: a mesh model whose "bulb" moved (a squadmate's weapon / gear and its light cone, mission 5's
@@ -2098,11 +2101,13 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
     uint32_t tk[3] = {0, 0, 0};
     texture_content_key(g_st.textures[0], tk);
     // BLACK_PPL_SPOT_DUMP=1: a blended or small draw's vertices within 2.5 m of the spot (place, colour, texture place)
+    // (> 1: within that many metres, up to 2000 of them)
     static const bool dump = getenv("BLACK_PPL_SPOT_DUMP") != nullptr;
+    static const float dump_r = env_f("BLACK_PPL_SPOT_DUMP", 1.0f) > 1.0f ? env_f("BLACK_PPL_SPOT_DUMP", 1.0f) : 2.5f;
     static std::unordered_set<uint64_t> dumped;
     if (dump && dumped.insert((uint64_t)n << 32 ^ (uint32_t)(uintptr_t)g_st.textures[0]).second) {
         uint32_t shown = 0;
-        for (uint32_t v = 0; v < n && shown < 90; v++) {
+        for (uint32_t v = 0; v < n && shown < (dump_r > 2.5f ? 2000u : 90u); v++) {
             float vin[16][4] = {}, q[4];
             if (immediate) memcpy(vin, conv + (size_t)v * 64, sizeof vin);
             else {
@@ -2112,7 +2117,7 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
             }
             if (!vs_world_pos(vs, vin, q)) continue;
             const float dx = q[0] - spot[0], dy = q[1] - spot[1], dz = q[2] - spot[2];
-            if (dx * dx + dy * dy + dz * dz > 6.25f) continue;
+            if (dx * dx + dy * dy + dz * dz > dump_r * dump_r) continue;
             shown++;
             logf("[dump] %uv tex %08x blend %u/%x #%u at %.2f %.2f %.2f col %.2f %.2f %.2f %.2f uv %.2f %.2f", n, tk[0], rs[XRS_ALPHABLENDENABLE], rs[XRS_DESTBLEND], v, q[0], q[1], q[2],
                  vin[3][0], vin[3][1], vin[3][2], vin[3][3], vin[9][0], vin[9][1]);
@@ -2580,12 +2585,47 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
 }
 
 // The triangles of the draw whose vertices ppl_glow_capture gets next (lens_batch)
+struct M6Sun { float p[3], lo_x; }; // where its light comes from; its big piece's least x tells the two apart
+constexpr M6Sun kM6Suns[2] = {{{941.0f, 30.0f, -1238.0f}, 639.4f}, {{848.0f, 30.0f, -1267.0f}, 529.0f}};
+float g_m6_sun[3] = {941.0f, 30.0f, -1238.0f};
+float g_m6_lo;
+extern bool g_skysun_ok;
+// Mission 6: is this draw the big piece of one of its suns (additive, untextured, 39 / 46 vertices, 560 m across, over a
+// kilometre off)? The world light goes there.
+static void sky_sun_draw(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n)
+{
+    const uint32_t *rs = render_state();
+    if (n < 30 || n > 80 || !rs[XRS_ALPHABLENDENABLE] || rs[XRS_ZWRITEENABLE] || rs[XRS_DESTBLEND] != 1 || g_st.textures[0] || !g_vp_ok) return;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t v = 0; v < n; v++) {
+        float vin[16][4] = {}, q[4];
+        for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
+        const float *src = conv + (size_t)v * sf;
+        for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
+        if (!vs_world_pos(vs, vin, q)) return;
+        for (int k = 0; k < 3; k++) lo[k] = std::fmin(lo[k], q[k]), hi[k] = std::fmax(hi[k], q[k]);
+        if (v == 3) { // near things are done with here
+            const float dx = q[0] - g_vp_eye[0], dz = q[2] - g_vp_eye[2];
+            if (dx * dx + dz * dz < 490000.0f) return;
+        }
+    }
+    const float w = hypotf(hi[0] - lo[0], hi[2] - lo[2]);
+    if (w < 600.0f || w > 800.0f || fabsf(lo[0] - g_m6_lo) < 3.0f) return; // (also: the one the light is at already)
+    // (a piece placed by a camera that is still moving reads tens to hundreds of metres off, for up to 15 frames at a jump: no match)
+    for (const M6Sun &m : kM6Suns)
+        if (fabsf(lo[0] - m.lo_x) < 3.0f) {
+            memcpy(g_m6_sun, m.p, 12), g_m6_lo = lo[0];
+            logf("[ppl] mission 6: the world light at its %s sun, %.0f %.0f %.0f", &m == kM6Suns ? "first" : "second", m.p[0], m.p[1], m.p[2]);
+        }
+}
+
 void ppl_draw_tris(uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base) { g_tris = {prim, count, base, idx}; }
 
 void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride_bytes, uint32_t n)
 {
     struct Used { ~Used() { g_tris.idx = nullptr; } } used; // this draw's only
     if (!ppl_med()) return;
+    if (g_skysun_ok) sky_sun_draw(vs, conv, stride_bytes / 4, n);
     spot_log(vs, conv, stride_bytes / 4, n);
     if (conv && ppl_high()) bulb_capture(vs, conv, stride_bytes / 4, n); // (bulbs: reflect-only lights - HIGH)
     if (!conv || !glow_draw_ok(vs)) return;
@@ -3808,14 +3848,14 @@ void frame_world_lights()
         if (f - B.born < 60 || n >= 512) continue; // in place for 1 s first (was 2)
         if (!ppl_high()) continue; // a bulb: a reflect-only light (its glint) - LIGHTING HIGH only
         live++;
-        if (B.aimed && B.out <= 0.0f && out_budget > 0) { // a wall closer than 2 m: the light stays 40 cm before it
+        if (B.aimed && B.out <= 0.0f && out_budget > 0) { // a wall right before it: the light stays 30 cm off it
             const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
             if (world >= 0x80000000 && world < 0x84000000) {
                 out_budget--;
                 const float a[3] = {B.pos[0] + B.aim[0] * 0.15f, B.pos[1] + B.aim[1] * 0.15f, B.pos[2] + B.aim[2] * 0.15f};
-                const float b[3] = {B.pos[0] + B.aim[0] * 2.4f, B.pos[1] + B.aim[1] * 2.4f, B.pos[2] + B.aim[2] * 2.4f};
+                const float b[3] = {B.pos[0] + B.aim[0] * (kLampOut + 0.3f), B.pos[1] + B.aim[1] * (kLampOut + 0.3f), B.pos[2] + B.aim[2] * (kLampOut + 0.3f)};
                 const float fr = line_fraction(a, b, world, world + 0x30);
-                B.out = fr >= 0.0f && fr < 1.0f ? std::fmin(2.0f, std::fmax(0.25f, 0.15f + 2.25f * fr - 0.4f)) : 2.0f;
+                B.out = fr >= 0.0f && fr < 1.0f ? std::fmin(kLampOut, std::fmax(0.1f, 0.15f + (kLampOut + 0.15f) * fr - 0.3f)) : kLampOut;
             }
         }
         float lp[3];
@@ -4800,6 +4840,7 @@ static void ppl_view_to_world(float rows[3][4])
     }
 }
 
+int ppl_ss_steps() { static const int steps = std::max(1, std::min((int)env_f("BLACK_PPL_SS_STEPS", 8.0f), 32)); return steps; } // a screen-space shadow ray's
 // ULTRA's shadow mask (ppl_mask.cpp): this frame's lights for it - the world light, the tested lamps (as ppl_upload's
 // c40-c42: steady reflect-only lamps with their cubes, x their fades), the slot lights that light (as its c24-c31)
 static void mask_frame()
@@ -4813,7 +4854,7 @@ static void mask_frame()
     static const float ss_len = env_f("BLACK_PPL_SS_LEN", 3.0f), ss_thick = env_f("BLACK_PPL_SS_THICK", 0.45f);
     static const float sunsh = env_f("BLACK_PPL_SUNSHADOW", 0.5f), lampsh = env_f("BLACK_PPL_LAMPSHADOW", 0.5f);
     static const float hard = std::fmax(env_f("BLACK_PPL_LAMPHARD", 0.7f), 0.0f);
-    static const int steps = std::max(1, std::min((int)env_f("BLACK_PPL_SS_STEPS", 8.0f), 32));
+    const int steps = ppl_ss_steps();
     auto lum = [](float r, float g, float b) { return 0.299f * r + 0.587f * g + 0.114f * b; };
     PplMaskIn in = {};
     std::fill(std::begin(in.lt), std::end(in.lt), -1.0f);
@@ -4856,6 +4897,8 @@ static void mask_frame()
     static const float soft_ls = env_f("BLACK_PPL_SOFT_LAMP", 0.15f), envs = env_f("BLACK_PPL_ENVSHADOW", 0.6f), envl = env_f("BLACK_PPL_ENVLEN", 4.0f);
     in.soft = soft_ls, in.glint_fr = glint_far(1), in.env_share = envs, in.env_len = envl;
     cluster_mask_inputs(in); // stage 2: every lamp's level shadow from the atlas, through the lists
+    static const bool propsun = env_f("BLACK_PPL_PROPSUN", 1.0f) > 0.0f; // 0: the world light's shadow from the screen's depth only
+    if (!smt && propsun && !g_skysun_ok && in.sun[3] > 0.0f && g_sun_w > 0.5f) smt = ppl_sun_map(g_vp_eye, g_sun, sunmap, true), in.props = smt != nullptr;
     in.sunmap = smt, memcpy(in.sm, sunmap, sizeof in.sm);
     ppl_mask_build(in);
     static uint32_t lamps, slots_n, frames;
@@ -5008,6 +5051,7 @@ void ppl_lampmap_release()
 // wall check clear, on screen and within 25 m; too dark (something in front): tried again later, 5 times at most.
 void ppl_before_present(IDirect3DDevice9 *d, int w, int h)
 {
+    if (d) ps_prepare_known();
     if (!d || !ppl_med() || w <= 16 || h <= 16 || !g_vp_ok) return;
     const uint32_t f = g_frame_count.load();
     if (f % 3) return; // (was every 10 frames)
@@ -5506,13 +5550,27 @@ float g_sun_w;                         // confidence 0..1 (rises while character
 // from the start (three additive, untextured pieces; found by where every blended draw's vertices are) - owner: "moving much
 // further in the level bring the light more to the right": a fixed direction was right at one place only. The light comes from
 // the mesh's middle, as seen from the camera. BLACK_PPL_SKYSUN=0 off
-constexpr float kM6Sun[3] = {937.5f, 30.0f, -1241.0f};
+// owner, near the bridge's far end: "the sun light still need some adjustment too" - 4 degrees right of the glow. The level has
+// TWO suns: past the bridge's middle its second half's own mesh is drawn, 93 m along from the first (both seen white at their
+// brightest, measured on screenshots from five places: within 0.35 degrees). The one drawn last is the light's
+// (sky_sun_draw).
 float g_skysun[3], g_skysun_col[3] = {0.9f, 0.95f, 1.0f};
 bool g_skysun_ok;
 namespace {
 float g_sun_acc[3];
 uint32_t g_sun_acc_n, g_sun_frame, g_sun_total;
 float g_sun_spread; // the last frame's mean resultant length (1: all samples agree)
+}
+
+// Its white part is 480 m across and reaches 210 m over its middle (measured on screenshots: width x distance the same from
+// every place). BLACK_PPL_SUNDISC scales it (1; 0: a point, as before), BLACK_PPL_SUNDISC_GAIN its brightness on the water
+void ppl_sun_disc(float disc[4])
+{
+    memset(disc, 0, 16);
+    static const float k = env_f("BLACK_PPL_SUNDISC", 1.0f), gain = env_f("BLACK_PPL_SUNDISC_GAIN", 2.5f);
+    if (!g_skysun_ok || !g_vp_ok || k <= 0.0f) return;
+    const float x = g_m6_sun[0] - g_vp_eye[0], z = g_m6_sun[2] - g_vp_eye[2], d = std::fmax(sqrtf(x * x + z * z), 300.0f);
+    disc[0] = 240.0f * k / d, disc[1] = 210.0f * k / d, disc[2] = gain;
 }
 
 void ppl_sun_sample(const VertexShader *vs)
@@ -5573,11 +5631,34 @@ void ppl_sun_sample(const VertexShader *vs)
 }
 
 namespace {
+// owner (mission 6, played after mission 7): "i noticed many light sources above the water" - mission 7's tunnel lamps: a lamp
+// not drawn for 60 s was let go, so the next level had the last one's for its first minute. Another level's files being
+// opened empties every list of places found in the level, the draws they were learnt from too (each is looked at afresh).
+void level_changed(int from, int to)
+{
+    int bulbs = 0, lamps = 0, fires = 0;
+    for (Bulb &B : g_bulb) bulbs += B.used, B = Bulb{};
+    for (Lamp &L : g_lamp) lamps += L.used, L = Lamp{};
+    for (FireSite &x : g_fs) fires += x.used, x = FireSite{};
+    g_bulb_of.clear(), g_bulb_p0.clear(), g_lens.clear(), g_cone_lamps.clear();
+    g_moving_models.clear(), g_moving_tex.clear();
+    g_beam_seen.clear(), g_beam_bright.clear(), g_beam_faded.clear(), g_beam_gen++;
+    g_apex_n = 0, g_apex_gen++;
+    g_spot_n = 0;
+    logf("[ppl] level folder %d -> %d: %d bulbs, %d lamps, %d fires of the last level let go", from, to, bulbs, lamps, fires);
+}
+
 // Once a frame (ppl_frame_prepare): last frame's samples into g_sun
 void update_sun(uint32_t f)
 {
     if (g_sun_frame == f) return;
     g_sun_frame = f;
+    {
+        static int level = -1;
+        const int now = g_level_dir.load(std::memory_order_relaxed);
+        static const float test = env_f("BLACK_PPL_LEVELTEST", 0.0f); // (tests: as if the level changed, at this frame)
+        if (now != level || (test > 0.0f && f == (uint32_t)test)) level_changed(level, now), level = now;
+    }
     {
         static const bool on = !(getenv("BLACK_PPL_SKYSUN") && getenv("BLACK_PPL_SKYSUN")[0] == '0');
         const bool m6 = on && g_level_dir.load(std::memory_order_relaxed) == 7;
@@ -5586,11 +5667,11 @@ void update_sun(uint32_t f)
             memcpy(g_skysun_col, m6 ? warm : cool, 12);
             g_skysun_ok = m6;
             g_sun_w = 0.0f; // (the next level's world light starts from its own characters)
-            if (m6) logf("[ppl] mission 6: the world light at its sun, %.0f %.0f %.0f", kM6Sun[0], kM6Sun[1], kM6Sun[2]);
+            memcpy(g_m6_sun, kM6Suns[0].p, 12), g_m6_lo = 0; // (until one is drawn)
         }
         if (m6 && g_vp_ok) {
             float v[3], n = 0;
-            for (int q = 0; q < 3; q++) v[q] = kM6Sun[q] - g_vp_eye[q], n += v[q] * v[q];
+            for (int q = 0; q < 3; q++) v[q] = g_m6_sun[q] - g_vp_eye[q], n += v[q] * v[q];
             n = sqrtf(n);
             for (int q = 0; q < 3; q++) g_skysun[q] = v[q] / std::fmax(n, 1.0f);
         }
@@ -6605,6 +6686,10 @@ static const char *ppl_ps_epilogue_raw()
            "      float3 Ng = normalize(Up * (nu < 0 ? -1 : 1) + tilt * lerp(1, SUNTILT_K, saturate(sqrt(saturate(1 - ua * ua)) * 6)));\n"
            "      float3 Hs = normalize(Ls + V);\n"
            "      float sh = lerp(pow(saturate(dot(Nw, Hs)), SUNEXP_K), pow(saturate(dot(Ng, Hs)), SUNEXP_K), smoothstep(0.4, 0.8, ua));\n"
+           // owner (mission 6): "there is this glint that appears on the surface" - an upright ray on the hill in front of the sun:
+           // the ground's normal above is the world's up, so a slope turned away from the sun mirrored it as level ground does.
+           // The triangle's own normal now says whether the light can reach it: whole when it faces it, none 5 degrees past edge-on
+           "      sh *= saturate(1 + dot(N, Ls) * 12);\n"
            "      float ssp = sh * gloss * SUNSPEC_K * 1.2 * SUN_ON * (1 - chr);\n"
            "      float lum = dot(res.rgb, LUM);\n"
            "      res.rgb = saturate(res.rgb * (1 + sk * 2 * (fb - ff)) + sk * ssp * (0.25 + lum) * float3(1, 0.96, 0.88));\n"

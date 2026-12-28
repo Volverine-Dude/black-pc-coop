@@ -5,8 +5,14 @@
 #include "d3d/compiler.h"   // xd3d::compile: the compiler loaded at run time (0.4.0)
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <memory>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 
 #include "common.h"
 #include "perf.h"
@@ -95,7 +101,7 @@ void store(const std::wstring &path, const std::string &hlsl, const char *profil
     strncpy(hd.profile, profile, sizeof hd.profile - 1);
     // write to a private temp name, then rename: a reader (or a second game copy) never sees a partial entry
     wchar_t tmp_suffix[32];
-    swprintf(tmp_suffix, 32, L".%lu.tmp", GetCurrentProcessId());
+    swprintf(tmp_suffix, 32, L".%lu.%lu.tmp", GetCurrentProcessId(), GetCurrentThreadId());
     std::wstring tmp = path + tmp_suffix;
     FILE *f = _wfopen(tmp.c_str(), L"wb");
     if (!f) return;
@@ -144,6 +150,84 @@ bool compile_cached(const std::string &hlsl, const char *name, std::initializer_
         uint32_t m = ++g_misses;
         if (m <= 3 || (m % 100) == 0) logf("[shader cache] compiled + stored #%u (%s, %s)", m, name, used);
     }
+    return true;
+}
+
+namespace {
+struct Job {
+    std::function<void(ShaderBuild &)> fn;
+    ShaderBuild r;
+    bool done = false, started = false;
+};
+// (never freed: the threads are ended with the process)
+struct Jobs {
+    std::mutex m;
+    std::condition_variable work, ready;
+    std::deque<std::shared_ptr<Job>> queue;
+    std::unordered_map<std::string, std::shared_ptr<Job>> by_key;
+    int threads = 0, open = 0;
+};
+Jobs &jobs() { static Jobs *j = new Jobs; return *j; }
+
+void worker()
+{
+    Jobs &J = jobs();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // the game first
+    std::unique_lock<std::mutex> l(J.m);
+    for (;;) {
+        J.work.wait(l, [&] { return !J.queue.empty(); });
+        std::shared_ptr<Job> j = J.queue.front();
+        J.queue.pop_front();
+        j->started = true;
+        l.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
+        j->fn(j->r);
+        j->fn = nullptr;
+        j->r.seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
+        l.lock();
+        j->done = true, J.open--;
+        J.ready.notify_all();
+    }
+}
+} // namespace
+
+bool shader_jobs_on()
+{
+    static const bool off = getenv("BLACK_SHADER_JOBS") && getenv("BLACK_SHADER_JOBS")[0] == '0';
+    return !off;
+}
+
+int shader_jobs_open() { Jobs &J = jobs(); std::lock_guard<std::mutex> l(J.m); return J.open; }
+bool shader_job_known(const std::string &key) { Jobs &J = jobs(); std::lock_guard<std::mutex> l(J.m); return J.by_key.count(key) != 0; }
+
+bool shader_job(const std::string &key, std::function<void(ShaderBuild &)> fn, ShaderBuild &out, JobWait wait)
+{
+    if (!shader_jobs_on()) { fn(out); return true; }
+    Jobs &J = jobs();
+    std::unique_lock<std::mutex> l(J.m);
+    auto it = J.by_key.find(key);
+    if (it == J.by_key.end()) {
+        if (!J.threads) { // two at a time (a 32-bit process: each takes the compiler's memory); one on a PC with two cores
+            compiler_load();
+            J.threads = std::thread::hardware_concurrency() > 2 ? 2 : 1;
+            for (int i = 0; i < J.threads; i++) std::thread(worker).detach();
+        }
+        auto j = std::make_shared<Job>();
+        j->fn = std::move(fn);
+        it = J.by_key.emplace(key, j).first;
+        J.open++;
+        if (wait == JobWait::Early) J.queue.push_back(j);
+        else J.queue.push_front(j);
+        J.work.notify_one();
+    } else if (wait != JobWait::Early && !it->second->started) { // needed now: before those nobody asked for yet
+        for (auto q = J.queue.begin(); q != J.queue.end(); ++q)
+            if (*q == it->second) { J.queue.erase(q); J.queue.push_front(it->second); break; }
+    }
+    std::shared_ptr<Job> j = it->second;
+    if (wait == JobWait::Wait) J.ready.wait(l, [&] { return j->done; });
+    if (!j->done) return false;
+    out = std::move(j->r);
+    J.by_key.erase(key);
     return true;
 }
 

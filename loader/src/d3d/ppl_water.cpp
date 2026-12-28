@@ -18,6 +18,7 @@
 #include "d3d/draw.h"
 #include "d3d/host.h"
 #include "d3d/shader_cache.h"
+#include "d3d/pshader.h"
 #include "d3d/state.h"
 #include "d3d/vshader.h"
 #include "d3d/xd3d.h"
@@ -86,6 +87,7 @@ const char *kWaterPS =
     "float4 wL[16] : register(c171);\n" // 8 world lights: view position, reach; colour
     "float4 wN : register(c187);\n"     // x: how many; yzw: the sun's colour (ppl.cpp g_skysun_col: mission 6's sun)
     "float4 wSM[3] : register(c220); sampler2D wSMap : register(s12);\n" // mission 6's sun map (ppl_sun_map): world -> u, v, depth; row 0 all 0: none
+    "float4 wDisc : register(c223);\n" // mission 6's sun as wide as it shows: half its width, its top (tangents from the camera), z: how bright inside; x 0: a point
     "sampler2D wTex : register(s0);\n"
     "sampler2D wNrm : register(s13);\n"   // the wave normals (make_waves): x / z slope in r / g, 0.5 = flat, +-2 at 0 / 1
     "sampler2D wCol : register(s14);\n"
@@ -166,7 +168,18 @@ const char *kWaterPS =
     "                      tex2Dlod(wSMap, float4(b + float2(0, 1.0 / 2048), 0, 0)).r, tex2Dlod(wSMap, float4(b + 1.0 / 2048, 0, 0)).r) >= q.z;\n"
     "    sv = lerp(lerp(lerp(z.x, z.y, f.x), lerp(z.z, z.w, f.x), f.y), 1, edge);\n"
     "  }\n"
-    "  float3 spec = sv * wSun.w * (pow(saturate(dot(R, wSun.xyz)), 260) * 4 + pow(saturate(dot(R, wSun.xyz)), 28) * 0.15) * wN.yzw;\n"
+    // owner (mission 6): "can we make the light as big as the sun" - its streak was a point's, half as wide as the glow's white. The
+    // ripples now mirror the whole disc: the lobe is taken from the disc's point nearest to where they look (the far water then
+    // shows a band as wide as the sun, broken up towards the camera), dimmer to its rim so the water does not go one white sheet
+    "  float sr = saturate(dot(R, wSun.xyz)), sg = 4;\n"
+    "  [branch] if (wDisc.x > 0) {\n"
+    "    float3 sH = normalize(cross(wUp.xyz, wSun.xyz)), sU = cross(wSun.xyz, sH);\n"
+    "    float2 q = float2(dot(R, sH) / wDisc.x, dot(R, sU) / wDisc.y) / max(dot(R, wSun.xyz), 0.05);\n"
+    "    q.y = max(q.y, 0); float qr = length(q); float2 c1 = q / max(qr, 1);\n" // (its lower half is behind the hills)
+    "    sr = dot(R, normalize(wSun.xyz + sH * (c1.x * wDisc.x) + sU * (c1.y * wDisc.y))) * (dot(R, wSun.xyz) > 0.05);\n"
+    "    float rim = saturate(1 - dot(c1, c1)); sg = wDisc.z * (0.25 + 0.75 * rim);\n"
+    "  }\n"
+    "  float3 spec = sv * wSun.w * (pow(saturate(sr), 260) * sg + pow(saturate(dot(R, wSun.xyz)), 28) * 0.15) * wN.yzw;\n"
     "  [unroll] for (int j = 0; j < 8; j++) {\n"
     "    float3 Ld = wL[2 * j].xyz - V; float dl = length(Ld); float3 L = Ld / max(dl, 0.01);\n"
     "    float rr = dot(R, L); float on = j < wN.x;\n"
@@ -485,6 +498,14 @@ void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride
              water ? "WATER" : "not flat - left as it is", lo[1], hi[1], hi[0] - lo[0], hi[2] - lo[2], n, (const void *)g_st.textures[0], area > 0.0f ? 100.0f * level / area : 100.0f);
 }
 
+static void water_job(ShaderBuild &r) { r.ok = compile_cached(kWaterPS, "ppl_water_ps", {"ps_3_0"}, r.code, r.errors); }
+void ppl_water_prepare() // from the menu on
+{
+    ShaderBuild r;
+    if (g_wps || g_wps_failed || water_off() || !ppl_med() || !ppl_sm3_on() || shader_job_known("ppl_water_ps")) return;
+    (void)shader_job("ppl_water_ps", water_job, r, JobWait::Early);
+}
+
 // A known water draw (LIGHTING MED and up, shader model 3): its pixel shader, or null (the draw stays the game's)
 IDirect3DPixelShader9 *ppl_water_shader(const VertexShader *vs, uint64_t key)
 {
@@ -493,9 +514,11 @@ IDirect3DPixelShader9 *ppl_water_shader(const VertexShader *vs, uint64_t key)
     if (it == g_known.end() || it->second == 2 || !water_state(vs)) return nullptr;
     g_sheets = it->second == 3;
     if (!g_wps) {
-        std::vector<uint8_t> code;
-        std::string errors;
-        if (!compile_cached(kWaterPS, "ppl_water_ps", {"ps_3_0"}, code, errors) ||
+        ShaderBuild r; // (built beside the game: the game's own water until it is there)
+        if (!shader_job("ppl_water_ps", water_job, r, ps_level_coming_up() ? JobWait::Wait : JobWait::None)) return nullptr;
+        const std::vector<uint8_t> &code = r.code;
+        const std::string &errors = r.errors;
+        if (!r.ok ||
             FAILED(host3d::dev()->CreatePixelShader((const DWORD *)code.data(), &g_wps))) {
             g_wps = nullptr, g_wps_failed = true;
             logf("[water] the water shader failed - the game's water stays: %s", errors.c_str());
@@ -543,6 +566,9 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     float sm[3][4] = {};
     IDirect3DTexture9 *smt = ppl_sun_map_now(sm);
     d->SetPixelShaderConstantF(220, &sm[0][0], 3); // (c220-c223: no other shader's)
+    float disc[4] = {};
+    ppl_sun_disc(disc);
+    d->SetPixelShaderConstantF(223, disc, 1);
     if (smt) ppl_stage_bind(d, 12, smt, 3);
     const bool moving = g_wv_tex && f - g_wv_frame <= 1;
     ppl_stage_bind(d, 13, moving ? g_wv_tex : make_waves(d) ? g_nrm : nullptr, 4);

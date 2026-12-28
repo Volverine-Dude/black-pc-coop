@@ -21,6 +21,7 @@
 #include "d3d/draw.h"
 #include "d3d/host.h"
 #include "d3d/shader_cache.h"
+#include "d3d/pshader.h"
 #include "d3d/xd3d.h"
 
 #include <cmath>
@@ -46,7 +47,7 @@ IDirect3DPixelShader9 *g_mk_ps;
     "      float3 d = LP[" #q "].xyz - Pw; float d2 = dot(d, d); float r = LR[" #h "]." #c ";\n"                               \
     "      float f = saturate(1 - d2 / (r * r)); f *= f;\n"                                                                    \
     "      float s = K.x * saturate(2 * f * saturate(dot(N, d) * rsqrt(max(d2, 1e-6)) * 4) * LB[" #h "]." #c " * v);\n"        \
-    "      [branch] if (cast && CQ.x <= 0 && s > 0.01) { float t = Trace(Pw, LP[" #q "].xyz, jit); t = K.y > 0 ? t >= K.y : t; T += s * (1 - t); }\n" \
+    "      [branch] if (cast && CQ.x <= 0 && s > 0.01) { float t = RAY(Pw, LP[" #q "].xyz, jit); t = K.y > 0 ? t >= K.y : t; T += s * (1 - t); }\n" \
     "    }\n"
 
 const char *kMaskPS =
@@ -164,6 +165,11 @@ const char *kMaskPS =
     "  float fac = saturate(dot(Nw, -sd / max(sl, 1e-4)) * 4);\n"
     "  return K.z * saturate(2 * f * b * fac) * (1 - vis) * saturate(K.w - (sl - z * lp.w)) * (sl < lp.w);\n"
     "}\n"
+    "#ifdef FLAT\n"
+    "#define RAY(a, b, c) 1\n"
+    "#else\n"
+    "#define RAY(a, b, c) Trace(a, b, c)\n"
+    "#endif\n"
     "struct MkOut { float4 c0 : COLOR0; float4 c1 : COLOR1; float4 c2 : COLOR2; float4 c3 : COLOR3; };\n"
     "MkOut main(float2 uv : TEXCOORD0, float2 vpos : VPOS) {\n"
     "  float w = tex2Dlod(Z, float4(uv, 0, 0)).r;\n"
@@ -177,11 +183,13 @@ const char *kMaskPS =
     "    float jit = frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715))));\n"
     "    float2 rc; sincos(jit * 6.2831853, rc.y, rc.x);\n"
     "    bool cast = w > 0.9;\n" // (the gun and arms: wall tests only)
-    "    [branch] if (SMK.x > 0) o.c3.a = SunMap(Pw, N);\n"
-    "    [branch] if (cast && SUN.w > 0 && o.c3.a > 0.01) o.c0.r = Trace(Pw, Pw + SUN.xyz * 50, jit);\n"
+    "    float pv = 1;\n" // (SMK.y: the map is the settled props' alone - their shadow, whole where the ray sees a band)
+    "    [branch] if (SMK.x > 0) { pv = SunMap(Pw, N); if (SMK.y <= 0) { o.c3.a = pv; pv = 1; } }\n"
+    "    [branch] if (cast && SUN.w > 0 && o.c3.a > 0.01) o.c0.r = min(Trace(Pw, Pw + SUN.xyz * 50, jit), pv);\n"
     "    float T = 0, envk = 1;\n"
     MK_LAMP(0, 0, x, o.c1, x) MK_LAMP(1, 0, y, o.c1, y) MK_LAMP(2, 0, z, o.c1, z) MK_LAMP(3, 0, w, o.c1, w)
     MK_LAMP(4, 1, x, o.c2, x) MK_LAMP(5, 1, y, o.c2, y) MK_LAMP(6, 1, z, o.c2, z) MK_LAMP(7, 1, w, o.c2, w)
+    "#ifndef FLAT\n" // (Wine's compiler: mask_job)
     "    [branch] if (CQ.x > 0) {\n" // every other lamp in this texel's region: its atlas map's level shadow
     "      float2 nd = float2(uv.x * 2 - 1, 1 - uv.y * 2);\n"
     "      float2 ct = clamp(floor((nd * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
@@ -220,6 +228,7 @@ const char *kMaskPS =
     "      [branch] if (cast && bs.y > 0.01) { float t = Trace(Pw, bp1, jit); t = K.y > 0 ? t >= K.y : t; T += bs.y * (1 - t); }\n"
     "      [branch] if (cast && bs.z > 0.01) { float t = Trace(Pw, bp2, jit); t = K.y > 0 ? t >= K.y : t; T += bs.z * (1 - t) * saturate((bs.z - bs.w) / max(bs.z * 0.5, 1e-4)); }\n"
     "    }\n"
+    "#endif\n"
     "    o.c0.g = saturate(T); o.c3.g = envk;\n"
     "    float num = 0, den = 0, wn = 0;\n"
     "    [unroll] for (int i = 0; i < 4; i++) {\n"
@@ -231,7 +240,7 @@ const char *kMaskPS =
     "          float3 sd = Pw - ST[i].xyz; float sl = length(sd), za, cs = saturate(-dot(N, sd) / max(sl, 1e-3));\n"
     "          wv = AtVis(sd, ST[i].w, sl - 0.1 - (0.03 + 0.009 * min(sqrt(1 - cs * cs) / max(cs, 0.2), 5)) * sl, za);\n"
     "        }\n"
-    "        num += a * Trace(Pw, SL[i].xyz, jit); wn += a * wv; den += a;\n"
+    "        num += a * RAY(Pw, SL[i].xyz, jit); wn += a * wv; den += a;\n"
     "      }\n"
     "    }\n"
     "    o.c0.b = den > 0 ? num / den : 1; o.c3.r = den > 0 ? wn / den : 1;\n"
@@ -279,6 +288,35 @@ bool ppl_mask_on()
     return ok;
 }
 
+static std::function<void(ShaderBuild &)> mask_job(int steps)
+{
+    std::string src = kMaskPS;
+    char v[16];
+    snprintf(v, sizeof v, "%d", steps);
+    for (size_t q; (q = src.find("SS_STEPS")) != std::string::npos;) src.replace(q, 8, v);
+    const char *pcf = getenv("BLACK_PPL_ATPCF") && getenv("BLACK_PPL_ATPCF")[0] == '0' ? "false" : "true"; // (tests: =0 one atlas tap)
+    for (size_t q; (q = src.find("AT_PCF")) != std::string::npos;) src.replace(q, 6, pcf);
+    return [src](ShaderBuild &r) {
+        r.ok = compile_cached(src, "ppl_mask_ps", {"ps_3_0"}, r.code, r.errors);
+        if (r.ok) return;
+        // Wine's compiler (Proton) has no texCUBElod and builds no loop it cannot unroll: the mask failed there, and with it every wall
+        // test and the sun's map - light shone through walls. (Its test runs passed: their store held this shader from Windows' compiler.)
+        // Unrolled it was 15000 instructions; without the lists' lamps (its light pass has none: ppl_sm3_flat) and the lamps' and
+        // gunfire's rays 3500, all the wall tests and the sun's and props' maps kept.
+        r.flat = true, r.errors.clear();
+        r.ok = compile_cached("#define FLAT 1\n#define loop unroll\n"
+                              "#define texCUBElod(s, c) texCUBEgrad(s, (c).xyz, float3(0, 0, 0), float3(0, 0, 0))\n" + src, "ppl_mask_ps", {"ps_3_0"}, r.code, r.errors);
+    };
+}
+
+// From the menu on: its shader built beside the game
+void ppl_mask_prepare()
+{
+    ShaderBuild r;
+    if (g_mk_ps || g_mk_failed || !ppl_ultra_shader() || !ppl_mask_on() || shader_job_known("ppl_mask_ps")) return;
+    (void)shader_job("ppl_mask_ps", mask_job(ppl_ss_steps()), r, JobWait::Early);
+}
+
 void ppl_mask_build(const PplMaskIn &in)
 {
     g_mk_valid = false;
@@ -301,20 +339,16 @@ void ppl_mask_build(const PplMaskIn &in)
         }
     g_mk_w = dd.Width, g_mk_h = dd.Height;
     if (!g_mk_ps) {
-        std::string src = kMaskPS;
-        char v[16];
-        snprintf(v, sizeof v, "%d", in.steps);
-        for (size_t q; (q = src.find("SS_STEPS")) != std::string::npos;) src.replace(q, 8, v);
-        const char *pcf = getenv("BLACK_PPL_ATPCF") && getenv("BLACK_PPL_ATPCF")[0] == '0' ? "false" : "true"; // (tests: =0 one atlas tap)
-        for (size_t q; (q = src.find("AT_PCF")) != std::string::npos;) src.replace(q, 6, pcf);
-        std::vector<uint8_t> code;
-        std::string errors;
-        if (!compile_cached(src, "ppl_mask_ps", {"ps_3_0"}, code, errors) || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_mk_ps))) {
+        ShaderBuild r; // (built beside the game: no screen-space shadows until it is there)
+        if (!shader_job("ppl_mask_ps", mask_job(in.steps), r, ps_level_coming_up() ? JobWait::Wait : JobWait::None)) return;
+        const std::vector<uint8_t> &code = r.code;
+        const std::string &errors = r.errors;
+        if (!r.ok || FAILED(d->CreatePixelShader((const DWORD *)code.data(), &g_mk_ps))) {
             g_mk_failed = true;
             logf("[ppl] shadow mask: the shader failed - the screen-space shadows and lamps' wall tests are off: %s", errors.c_str());
             return;
         }
-        logf("[ppl] shadow mask: %ux%u, %d targets, %d steps a ray", g_mk_w, g_mk_h, kMk, in.steps);
+        logf("[ppl] shadow mask: %ux%u, %d targets, %d steps a ray%s", g_mk_w, g_mk_h, kMk, in.steps, r.flat ? " (the unrolled form: wall tests and maps, no lamp rays)" : "");
     }
     IDirect3DSurface9 *target[kMk] = {};
     for (int t = 0; t < kMk; t++)
@@ -383,7 +417,7 @@ void ppl_mask_build(const PplMaskIn &in)
         samp(11, in.cl);
         memcpy(c[31], in.cl_consts, 16), c[32][0] = 1.0f;
     }
-    if (in.sunmap) samp(13, in.sunmap), memcpy(c[33], in.sm, sizeof in.sm), c[36][0] = 1.0f;
+    if (in.sunmap) samp(13, in.sunmap), memcpy(c[33], in.sm, sizeof in.sm), c[36][0] = 1.0f, c[36][1] = in.props ? 1.0f : 0.0f;
     memcpy(c[40], in.st, sizeof in.st);
     d->SetPixelShaderConstantF(0, &c[0][0], 44);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);

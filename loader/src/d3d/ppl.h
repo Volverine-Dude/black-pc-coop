@@ -85,9 +85,13 @@ struct PplMaskIn {
     int steps;
     IDirect3DTexture9 *cl = nullptr, *atlas = nullptr; // stage 2: the clustered lights' texture and the shadow atlas (every lamp's level shadow)
     float cl_consts[4] = {};                          // P00, P11, the depth slice's scale and bias
+    bool props = false; // sunmap is the settled props' (the world light of the other missions)
     IDirect3DTexture9 *sunmap = nullptr;              // ppl_sun_map (mission 6's sun), nullptr: none
     float sm[3][4] = {};                              // world -> its u, v, depth
 };
+int ppl_ss_steps();
+void ppl_mask_prepare();  // from the menu on: the mask's / the water's shader built beside the game
+void ppl_water_prepare();
 bool ppl_mask_on();
 void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
 IDirect3DTexture9 *ppl_mask_tex(float rows[3][4], float size[4], IDirect3DTexture9 *more[3]); // this frame's (nullptr: none)
@@ -101,7 +105,8 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
 IDirect3DTexture9 *ppl_atlas_tex();
 // ppl_shadow.cpp: the level seen from a far light (dir: world, toward it) around the eye; rows: world -> u, v, depth 0-1 (R32F)
 constexpr int kSunMapPx = 2048;
-IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4]);
+IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4], bool props = false); // props: the settled props only
+void ppl_sun_disc(float disc[4]); // mission 6's sun from the camera: half its width, its top (tangents), brightness; 0: none
 IDirect3DTexture9 *ppl_sun_map_now(float rows[3][4]); // this frame's, nullptr: none
 IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)
 IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.cpp: the lamp's sharp cube (ppl_lamp_hard_cube_bind's)
