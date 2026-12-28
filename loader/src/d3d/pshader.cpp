@@ -198,6 +198,7 @@ bool ps_level_coming_up()
     return f - g_lit_last > 30 || f - g_lit_first < 3;
 }
 
+bool g_blood_skin;      // this draw is a soldier's (skinned) and blood is on: LIGHTING LOW builds its blood form ahead
 bool g_blood_want;      // this draw wants body blood (draw.cpp: a skinned draw, blood.cpp has hits in view)
 int g_blood_ps_mode;     // what the bound pixel shader has: 0 none, 1 constants at c23 (shader model 2), 2 at c200 (ps_3_0 light pass)
 
@@ -271,7 +272,19 @@ IDirect3DPixelShader9 *ps_host_shader()
     }
     if (!ok && ppl_this_draw()) { // ddx/ddy: ps_2_a; on failure the plain translation below
         std::string lit = psh_to_hlsl(def, cube, true);
-        ok = compile_cached(lit, "nv2a_psh", {"ps_2_a"}, code, errors);
+        // LIGHTING LOW: with body blood (owner: "the blood splatters decal on the enemies flickers": every muzzle flash turns this
+        // pass on for a moment, and it had no blood). Built along with the plain form, while the level starts, not at the first hit
+        if (ppl_level() == 1 && (g_blood_want || g_blood_skin)) {
+            const std::string litb = psh_to_hlsl(def, cube, true, false, 1);
+            std::string err2;
+            if (litb.find("bloodS") != std::string::npos) {
+                const bool okb = compile_cached(litb, "nv2a_psh", {"ps_2_a"}, code, err2);
+                if (okb && g_blood_want) ok = true, blood = 3;
+                static int nb3;
+                if (!okb && nb3++ < 3) logf("[blood] LIGHTING LOW pixel shader with body blood did not compile (without it): %s", err2.c_str());
+            }
+        }
+        if (!ok) ok = compile_cached(lit, "nv2a_psh", {"ps_2_a"}, code, errors);
         static int nf;
         if (!ok && nf++ < 3) logf("[ppl] light pass compile failed, plain shader instead: %s", errors.c_str());
     }

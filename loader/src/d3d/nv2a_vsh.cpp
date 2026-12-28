@@ -204,6 +204,7 @@ const char *hlsl_out(uint8_t a)
 
 std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_mask, bool ppl_pos, bool sm3, bool blood_pos, bool pick)
 {
+    const bool low_blood = ppl_pos && blood_pos && !sm3 && !pick; // LIGHTING LOW's light pass on a soldier with body blood
     if (ppl_pos || pick) blood_pos = false; // the lighting variant already has the view position in TEXCOORD4
     std::string s;
     s += "float4 c[192] : register(c0);\n"
@@ -365,6 +366,8 @@ std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_
              "    o.t0 = float4(v0.xyz, pickO.w); }\n";
     if (blood_pos) // the view position (w: the rest pose x - which half of the soldier's blood mask, nv2a_psh.cpp)
         s += "  o.t4 = float4((oPos.xy - vpOffset.xy) / vpScale.xy * w * pplProj.xy, w, v0.x);\n";
+    if (low_blood) // (its pixel shader reads neither the world light nor the lamp map: the rest pose x and the blood colour in their places, nv2a_psh.cpp mode 3)
+        s += "  o.t4.w = v0.x; o.t6 = float4(0.62, 0.035, 0.03, 1.25);\n";
     if (ppl_pos && sm3) s += "  o.t7 = float4(0, v0.xyz);\n"; // x: the fog; yzw: the rest pose position (body blood, nv2a_psh.cpp; the ps_3_0 pass takes the up vector from constants)
     // The NV2A fog unit turns the oFog coordinate into a factor with the table mode; D3D9 ignores oFog
     // under table fog, so compute the factor here (the device runs vertex fog on this path).

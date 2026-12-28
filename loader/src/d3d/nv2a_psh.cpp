@@ -166,8 +166,11 @@ std::string final_input(uint32_t b, bool rgb)
 // its side of the body (the rest pose x: < 0 = the right half; the soldiers' textures are mirrored left / right); the pixel
 // takes blood red at its own brightness (bloodC: colour, w its gain - the light and the fog stay the surface's).
 // The rest pose x: TEXCOORD4.w from the plain blood vertex shader (mode 1), TEXCOORD7.y in the ps_3_0 light pass (mode 2).
+// LIGHTING LOW's light pass (mode 3, shader model 2): no constant is free (c23-c31 are its lights), so its vertex shader
+// (vs_host_shader_low_blood) brings the rest pose x in TEXCOORD4.w and the colour in TEXCOORD6: LOW reads neither otherwise.
 static std::string blood_decls(int mode)
 {
+    if (mode == 3) return "sampler2D bloodS : register(s3);\n#define bloodC I.tc6\n";
     char b[200];
     snprintf(b, sizeof b, "float4 bloodC : register(c%d);\nsampler2D bloodS : register(s3);\n", mode == 2 ? kBloodC3 : kBloodC2);
     return b;
@@ -188,11 +191,10 @@ std::string psh_to_hlsl(const PixelShaderDef &d, uint32_t tex_cube, bool ppl, bo
 {
     std::string s;
     char b[512];
-    if (ppl && !sm3) blood = 0;   // the shader model 2 light pass has no room (c23+ are its lights)
-    if (blood) blood = ppl && sm3 ? 2 : 1;
     const bool extra = ppl && !sm3 && !ppl_ps_bump(d.PSTextureModes); // lighting: 2 more lights in the bump matrices' place
     const int pmode = !ppl ? 0 : sm3 ? (ppl_ultra_shader() ? 3 : 2) : extra ? 1 : 0; // ppl_ps_decls / _epilogue: 0 base, 1 +2 lights, 2 ps_3_0 (+9, fog), 3 ps_3_0 ULTRA
     const std::string epilogue = !ppl ? std::string() : !sm3 && ppl_level() == 1 ? ppl_low_epilogue(g_ppl_low_n, extra) : std::string(ppl_ps_epilogue(pmode));
+    if (blood) blood = !ppl ? 1 : sm3 ? 2 : ppl_level() == 1 && epilogue.find("I.tc6") == std::string::npos && epilogue.find("I.tc4.w") == std::string::npos ? 3 : 0;
     s += "float4 pc[18] : register(c0);\n"  // c0-7 stage C0, c8-15 stage C1, c16/17 final C0/C1
          "float4 fogColor : register(c18);\n";
     if (!extra) s += "float4 bumpMat[4] : register(c19);\n";

@@ -122,6 +122,7 @@ void vs_delete(VertexShader *vs)
     if (vs->host_vs_ppl) vs->host_vs_ppl->Release();
     if (vs->host_vs_sm3) vs->host_vs_sm3->Release();
     if (vs->host_vs_blood) vs->host_vs_blood->Release();
+    if (vs->host_vs_lowb) vs->host_vs_lowb->Release();
     if (vs->host_vs_pick) vs->host_vs_pick->Release();
     if (vs->program) xk::ExFreePool(vs->program);
     vs->magic = 0;
@@ -186,6 +187,24 @@ IDirect3DVertexShader9 *vs_host_shader_blood(VertexShader *vs)
         if (nf++ < 5) logf("[blood] vertex shader with the view position failed for %p: %s", vs, errors.c_str());
     }
     return vs->host_vs_blood;
+}
+
+// ... and with LIGHTING LOW, for the draws its light pass lights: the lighting variant with the blood's values (nv2a_vsh.cpp low_blood)
+IDirect3DVertexShader9 *vs_host_shader_low_blood(VertexShader *vs)
+{
+    if (!vs || !vs->program) return nullptr;
+    if (vs->host_vs_lowb || vs->lowb_failed) return vs->host_vs_lowb;
+    std::string hlsl = vsh_to_hlsl(vs->program, vs->program_insts, vs_input_mask(vs), true, false, true);
+    std::vector<uint8_t> code;
+    std::string errors;
+    if (!compile_cached(hlsl, "nv2a_vsh", {"vs_2_0", "vs_2_a"}, code, errors) ||
+        FAILED(host3d::dev()->CreateVertexShader((const DWORD *)code.data(), &vs->host_vs_lowb))) {
+        vs->lowb_failed = true;
+        vs->host_vs_lowb = nullptr;
+        static std::atomic<int> nf{0};
+        if (nf++ < 5) logf("[blood] LIGHTING LOW vertex shader with body blood failed for %p: %s", vs, errors.c_str());
+    }
+    return vs->host_vs_lowb;
 }
 
 // Body blood's pick (draw.cpp blood_pick_draw): the program with its position put into the pick's view and the rest pose

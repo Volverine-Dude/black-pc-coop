@@ -1593,8 +1593,10 @@ static void blood_bake_draw(uint32_t prim, uint32_t nidx, const uint16_t *idx, c
 static void blood_bind(IDirect3DDevice9 *d, int mode)
 {
     const float uc[4] = {0.62f, 0.035f, 0.03f, 1.25f};   // the blood colour and its gain with the surface's brightness
-    d->SetPixelShaderConstantF(mode == 2 ? kBloodC3 : kBloodC2, uc, 1);
-    ppl_ps_const_lost(mode == 2 ? kBloodC3 : kBloodC2); // (the water's light count lies there too)
+    if (mode != 3) {   // (3: LIGHTING LOW's light pass gets it from its vertex shader)
+        d->SetPixelShaderConstantF(mode == 2 ? kBloodC3 : kBloodC2, uc, 1);
+        ppl_ps_const_lost(mode == 2 ? kBloodC3 : kBloodC2); // (the water's light count lies there too)
+    }
     IDirect3DBaseTexture9 *t = g_blood_mask >= 0 ? g_mask_tex[g_blood_mask] : nullptr;
     if (t != g_tex_sent[3]) d->SetTexture(3, t), g_tex_sent[3] = t;
     d->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
@@ -1643,10 +1645,10 @@ bool begin_draw(DrawCtx &ctx)
         g_ppl_sm3_want = ppl && ppl_sm3_on() && vs_host_shader_sm3(pvs); // the ps_3_0 light pass needs its vs_3_0 partner
         ppl_probe(pvs);
         ppl_sun_sample(pvs);
-    } else if ((g_cfg.coop_role && coop_partner_tag_alpha() > 0.0f) || blood_body_any()) {
+    } else if ((g_cfg.coop_role && coop_partner_tag_alpha() > 0.0f) || g_cfg.blood) {   // (always with blood on: begun at a hit, the first half second had no camera, or one left far behind)
         ppl_capture_camera(vs_is_fvf(h) ? nullptr : vs_from_handle(h));   // LIGHTING off: the PARTNER tag / body blood need the camera
     }
-    g_blood_want = false;
+    g_blood_want = g_blood_skin = false;
     g_pick_this = false;
     g_bake_this = false;
     g_blood_mask = -1;
@@ -1656,6 +1658,7 @@ bool begin_draw(DrawCtx &ctx)
         VertexShader *bvs = vs_from_handle(h);
         float em[3];
         if (bvs && blood_skinned(bvs) && blood_draw_eye(em)) {
+            g_blood_skin = g_cfg.blood;
             const uint32_t f = g_frame_count.load();
             blood_pick_frame(d, f);
             const uint32_t mesh0 = (uint32_t)(uintptr_t)stream_data(0);
@@ -1677,7 +1680,7 @@ bool begin_draw(DrawCtx &ctx)
             }
             const int slot = blood_mask(f, body, mkey, false, nullptr);
             if (slot >= 0 && g_mask_tex[slot] && ps && ((render_state()[XRS_PSTEXTUREMODES] >> 15) & 0x1F) == 0 &&
-                ((ppl && g_ppl_sm3_want) || (!ppl && vs_host_shader_blood(bvs))))   // the light pass reads it itself; else the blood vertex shader
+                (ppl ? g_ppl_sm3_want || (ppl_level() == 1 && vs_host_shader_low_blood(bvs)) : vs_host_shader_blood(bvs) != nullptr))   // the light pass reads it itself; else the blood vertex shader
                 g_blood_want = true, g_blood_mask = slot;
             static int nl;   // the log: what a soldier's draws are like
             if (body && nl < 12 && g_log_blood()) {
@@ -1696,7 +1699,7 @@ bool begin_draw(DrawCtx &ctx)
     if (blood) blood_bind(d, blood);
     {   // status every 300 frames while there is body blood: draws that wanted it / got it (plain, lit)
         static uint32_t want, got1, got2, lastf;
-        want += g_blood_want, got1 += blood == 1, got2 += blood == 2;
+        want += g_blood_want, got1 += blood == 1, got2 += blood >= 2;
         const uint32_t f = g_frame_count.load();
         if (f / 300 != lastf / 300) {
             static int lines;
@@ -1717,6 +1720,7 @@ bool begin_draw(DrawCtx &ctx)
         // a ps_3_0 light pass takes the vs_3_0 build of the same program (D3D9 does not mix shader models 2 and 3)
         IDirect3DVertexShader9 *hv = (ppl && hps && g_ppl_ps_sm3) ? vs_host_shader_sm3(vs) : vs_host_shader(vs);
         if (blood == 1) hv = vs_host_shader_blood(vs);   // the plain program + the decals' coordinates (TEXCOORD5-7), any LIGHTING
+        if (blood == 3) hv = vs_host_shader_low_blood(vs);   // LIGHTING LOW's light pass
         if (hv) {
             set_vs(d, hv);
             upload_vs_constants(d);

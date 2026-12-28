@@ -189,6 +189,12 @@ int ppl_level()
         env = e && *e ? (atoi(e) < 0 ? 0 : atoi(e)) : -1;
     }
     int lvl = env >= 0 ? env : g_cfg.ppl;
+    // tests: LIGHTING changed in play: BLACK_PPL_SWITCH=<from frame>,<frames each>,<levels, a digit each>; the last one stays
+    static uint32_t sw_from, sw_each;
+    static char sw[32];
+    static const bool sw_on = getenv("BLACK_PPL_SWITCH") && sscanf(getenv("BLACK_PPL_SWITCH"), "%u,%u,%30[0-4]", &sw_from, &sw_each, sw) == 3 && sw_each;
+    if (sw_on)
+        if (const uint32_t f = g_frame_count.load(); f >= sw_from) lvl = sw[std::min<size_t>((f - sw_from) / sw_each, strlen(sw) - 1)] - '0';
     static int last;
     if (lvl != last) {
         last = lvl;
@@ -229,6 +235,7 @@ float g_vp_eye[3], g_vp_fwd[3]; // the camera in world space (BLACK_PPL_TEST_BLA
 bool g_vp_ok;
 uint32_t g_vp_pin; // the last frame whose rows were pinned to its own camera (ppl_frame_prepare): positions exact
 uint32_t g_vp_frame; // the frame the rows came from (world lights skip a frame without level draws)
+bool pin_camera(uint32_t f); // (below)
 float g_cons_eye[3]; // the camera most level draws of the last frame agreed on (validates the pin below)
 bool g_cons_ok;
 
@@ -323,9 +330,16 @@ void capture_projection()
 } // namespace
 // The co-op PARTNER tag (d3d/device.cpp): with LIGHTING off nothing else keeps the frame's camera, so d3d/draw.cpp
 // passes the level's draws here while the tag shows. The rows are the level geometry's own model -> clip rows: exact.
+// Owner: "the blood splatters decal on the enemies flickers when lighting is OFF": the rows here were the frame before's (or
+// older: kept only while there was blood), and body blood finds a soldier by the camera's place in his space, to 0.3 m: a
+// moving player ran out of it on some frames, and the blood was gone for those. Now pinned to this frame's own camera, as
+// ppl_frame_prepare does with LIGHTING on.
 void ppl_capture_camera(const VertexShader *vs)
 {
-    if (ppl_world_vs(vs)) capture_projection();
+    static uint32_t frame = ~0u;
+    const uint32_t f = g_frame_count.load();
+    if (ppl_world_vs(vs)) capture_projection(); // (first: a new frame settles what the last one's draws agreed on)
+    if (f != frame && vs && g_cons_ok && pin_camera(f)) frame = f;
 }
 bool ppl_world_to_picture(const float X[3], float out[2])
 {
@@ -4943,24 +4957,18 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
 static void cluster_mask_inputs(PplMaskIn &in);
 static int g_cl_tile[kVl]; // cluster_build: each light's shadow-atlas tile this frame (-1: none)
 
-void ppl_frame_prepare(const VertexShader *vs)
+// this draw's rows as the frame's camera, when they are the world's
+namespace {
+bool pin_camera(uint32_t f)
 {
-    // owner playtest 4 ("explosions cause lighting flickers"): the camera was last frame's, and explosions shake
-    // it. This frame's camera is pinned at its first draw whose camera position (solved from its model -> clip rows)
-    // lies within 2 m of the one most level draws agreed on last frame (world space; the sky and moving pieces
-    // have their own spaces). Lights and the shadow cube are made then, before the draw applies its state.
-    static uint32_t frame = ~0u;
-    uint32_t f = g_frame_count.load();
-    if (f == frame || !vs || !g_cons_ok) return;
     const float (*c)[4] = g_st.vs_constants;
     float eye[3], fwd[3];
-    if (!eye_from_mvp(c, eye, fwd)) return;
+    if (!eye_from_mvp(c, eye, fwd)) return false;
     float dx = eye[0] - g_cons_eye[0], dy = eye[1] - g_cons_eye[1], dz = eye[2] - g_cons_eye[2];
-    if (dx * dx + dy * dy + dz * dz > 4.0f) return;
+    if (dx * dx + dy * dy + dz * dz > 4.0f) return false;
     auto len = [](const float *v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
     float l0 = len(c[10]), l1 = len(c[11]), l3 = len(c[13]);
-    if (!(l0 > 1e-6f && l1 > 1e-6f && l3 > 1e-6f) || fabsf(l3 - 1.0f) > 0.02f) return; // (a scaled space: not the world)
-    frame = f;
+    if (!(l0 > 1e-6f && l1 > 1e-6f && l3 > 1e-6f) || fabsf(l3 - 1.0f) > 0.02f) return false; // (a scaled space: not the world)
     g_inv_p00 = l3 / l0, g_inv_p11 = l3 / l1;
     memcpy(g_vp_rows[0], c[10], 16);
     memcpy(g_vp_rows[1], c[11], 16);
@@ -4970,15 +4978,29 @@ void ppl_frame_prepare(const VertexShader *vs)
         g_vp_za = ww > 1e-12f ? (c[12][0] * c[13][0] + c[12][1] * c[13][1] + c[12][2] * c[13][2]) / ww : 0.0f;
         g_vp_zb = c[12][3] - g_vp_za * c[13][3];
     }
-    if (ppl_ultra() || ppl_sun_pass_now()) {
-        IDirect3DSurface9 *ds = nullptr;
-        if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) ppl_depth_scene(ds), ds->Release();
-    }
     memcpy(g_vp_eye, eye, 12);
     memcpy(g_vp_fwd, fwd, 12);
     g_vp_ok = true;
     g_vp_frame = f;
     g_vp_pin = f;
+    return true;
+}
+} // namespace
+
+void ppl_frame_prepare(const VertexShader *vs)
+{
+    // owner playtest 4 ("explosions cause lighting flickers"): the camera was last frame's, and explosions shake
+    // it. This frame's camera is pinned at its first draw whose camera position (solved from its model -> clip rows)
+    // lies within 2 m of the one most level draws agreed on last frame (world space; the sky and moving pieces
+    // have their own spaces). Lights and the shadow cube are made then, before the draw applies its state.
+    static uint32_t frame = ~0u;
+    uint32_t f = g_frame_count.load();
+    if (f == frame || !vs || !g_cons_ok || !pin_camera(f)) return;
+    frame = f;
+    if (ppl_ultra() || ppl_sun_pass_now()) {
+        IDirect3DSurface9 *ds = nullptr;
+        if (SUCCEEDED(host3d::dev()->GetDepthStencilSurface(&ds)) && ds) ppl_depth_scene(ds), ds->Release();
+    }
     frame_world_lights();
     static const bool off = getenv("BLACK_PPL_SHADOWS") && getenv("BLACK_PPL_SHADOWS")[0] == '0';
     // ULTRA with the shadow mask: the cube only for gunfire and explosions (the lamps' shadows are the mask's, each its own;
