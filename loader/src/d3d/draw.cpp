@@ -1979,11 +1979,12 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
             const float *cached = nullptr;
             if (vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx, med ? &cached : nullptr)) {
                 if (cached) {
+                    ppl_draw_tris(PrimitiveType, pIndexData, VertexCount, mn);
                     ppl_glow_capture(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1);
                     // props (ppl_shadow.cpp prop_capture): their places are kept and settled ones captured from the copy too
                     // (ppl_capture_done is true for every draw not in world space - without this no prop ever cast)
                     ppl_prop_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, cached, 16 * ctx.vs->num_elements, shadow_key);
-                    if (!water) ppl_water_learn(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1, shadow_key);
+                    if (!water) ppl_water_learn(ctx.vs, cached, 16 * ctx.vs->num_elements, mx - mn + 1, shadow_key, PrimitiveType, pIndexData, VertexCount, mn);
                 }
                 return;
             }
@@ -2004,8 +2005,8 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         blood_uv_check(ctx.vs, mx - mn + 1, stride);
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
-        if (ppl_level()) ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
-        if (ppl_level() && !water) ppl_water_learn(ctx.vs, g_conv.data(), stride, mx - mn + 1, shadow_key);
+        if (ppl_level()) ppl_draw_tris(PrimitiveType, pIndexData, VertexCount, mn), ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
+        if (ppl_level() && !water) ppl_water_learn(ctx.vs, g_conv.data(), stride, mx - mn + 1, shadow_key, PrimitiveType, pIndexData, VertexCount, mn);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
             dump_packed_normal_geometry(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx);
         set_decl(host3d::dev(), decl_for(ctx.vs));

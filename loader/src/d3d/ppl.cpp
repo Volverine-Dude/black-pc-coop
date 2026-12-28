@@ -668,6 +668,18 @@ void collect_world_lights(double now)
         e.kind = 1;
         g_ex_queue_n++;
     }
+    // tests: BLACK_PPL_TEST_FLASH="x,y,z": a soldier's flash at that place in the world, 5 a second (walls and floors against it)
+    static const char *test_flash = getenv("BLACK_PPL_TEST_FLASH");
+    static double last_flash;
+    if (test_flash && g_vp_ok && now - last_flash > 200.0) {
+        last_flash = now;
+        WorldLight l = {};
+        if (sscanf(test_flash, "%f,%f,%f", &l.pos[0], &l.pos[1], &l.pos[2]) == 3) {
+            l.at = now, l.gain = 1.5f, l.reach = 7.0f, l.r = 1.7f, l.g = 1.2f, l.b = 0.6f;
+            l.hold_ms = 150, l.decay_ms = 70, l.life_ms = 380, l.wtype = 0xFF;
+            add_world_light(l, false);
+        }
+    }
     // tests: BLACK_PPL_TEST_LAMP="frame,right,up,ahead[,reach]": at that frame a steady warm light (no fade) at that offset
     // from the camera (metres; ahead along the level ground), fixed in the world from then on - the ULTRA shadows' test
     static const char *test_lamp = getenv("BLACK_PPL_TEST_LAMP");
@@ -1271,13 +1283,13 @@ struct Lamp { float pos[3], col[3], level, reach, vis, gate, hue[3]; uint32_t se
 // owner: "Find the bulb meshes" (v13r): a lamp's bulb is a small opaque mesh with no texture and no normals, lit by
 // nothing - it shows its own vertex colour (mission 5's ceiling lamp: 192 vertices at the top of its cone, the orange
 // disc). Each one is a glint source at its centre in that colour, once drawn in place for 2 s.
-struct Bulb { float pos[3], col[3], level, vis, gate, p0[3], aim[3]; uint32_t seen, born, retry; uint64_t model; uint32_t tex; bool used, on, col_read, fixture, aimed; uint8_t tries; }; // fixture: a self-lit tube light (v14v) // retry: next reading not before; p0: its first vertex when found // aim: a floodlight's beam direction (v14w)
+struct Bulb { float pos[3], col[3], level, vis, gate, p0[3], aim[3], out; bool lens; /* made by lens_batch */ uint32_t seen, born, retry; uint64_t model; uint32_t tex; bool used, on, col_read, fixture, aimed; uint8_t tries; }; // fixture: a self-lit tube light (v14v) // retry: next reading not before; p0: its first vertex when found // aim: a floodlight's beam direction (v14w)
 // where a bulb's glint goes: owner "have the glint spawn 2m below the bulb origin", then "1m below instead of 2m"; a
 // floodlight (a head at a beam's lamp end, v14w): 2 m out along its beam, where its light falls (1 m below a head on
 // the floor is under the floor)
 static void bulb_light_pos(const Bulb &B, float lp[3])
 {
-    if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * 2.0f;
+    if (B.aimed) for (int k = 0; k < 3; k++) lp[k] = B.pos[k] + B.aim[k] * (B.out > 0.0f ? B.out : 2.0f); // (out: less before a wall)
     else lp[0] = B.pos[0], lp[1] = B.pos[1] - 1.0f, lp[2] = B.pos[2];
 }
 // lamps do not move: a mesh model whose "bulb" moved (a squadmate's weapon / gear and its light cone, mission 5's
@@ -1310,6 +1322,27 @@ static bool near_spot(const float p[3], uint64_t model)
 }
 constexpr int kRecheck = -0x7FFFFFFF; // a cached draw to look at again (its bulb was evicted, or no room then)
 Bulb g_bulb[kBulbs];
+// Lens batches (owner: "these floodlight can be lamps", mission 7): every floodlight's lens of a level part is a white quad in
+// ONE untextured, unlit mesh (20 of them, 89 m across: "too big for a bulb"), and its beam (the additive mesh) starts at that
+// quad's own corners. The beams' bright and faded ends are kept; a batch is split into its connected pieces, and a piece whose
+// corners start a beam is a floodlight, aimed the way it faces. One the game stops drawing (shot) is out at once.
+std::vector<std::array<float, 3>> g_beam_bright, g_beam_faded;
+std::unordered_set<uint64_t> g_beam_seen;
+int g_beam_gen;
+struct Lens { float c[3], aim[3], col[3]; uint16_t v; int bulb; };
+struct LensBatch { bool batch; int gen; uint32_t looked; std::vector<Lens> lens; };
+std::unordered_map<uint64_t, LensBatch> g_lens;
+struct DrawTris { uint32_t prim, count, base; const uint16_t *idx; } g_tris; // the draw's triangles (ppl_draw_tris), for the next capture only
+template <class F> void each_tri(const DrawTris &t, uint32_t n, F fn) // a, b, c in the order that keeps the facing; degenerate ones left out
+{
+    if (!t.idx) return;
+    auto at = [&](uint32_t i) { return (uint32_t)t.idx[i] - t.base; };
+    auto put = [&](uint32_t a, uint32_t b, uint32_t c) { if (a != b && b != c && a != c && a < n && b < n && c < n) fn(a, b, c); };
+    if (t.prim == 5) for (uint32_t i = 0; i + 2 < t.count; i += 3) put(at(i), at(i + 1), at(i + 2));
+    else if (t.prim == 6) for (uint32_t i = 0; i + 2 < t.count; i++) (i & 1) ? put(at(i + 1), at(i), at(i + 2)) : put(at(i), at(i + 1), at(i + 2));
+    else if (t.prim == 7) for (uint32_t i = 1; i + 1 < t.count; i++) put(at(0), at(i), at(i + 1));
+    else if (t.prim == 8) for (uint32_t i = 0; i + 3 < t.count; i += 4) put(at(i), at(i + 1), at(i + 2)), put(at(i), at(i + 2), at(i + 3));
+}
 std::unordered_map<uint64_t, int> g_bulb_of; // a draw (its data + where it stands) -> its bulb, or -1: not one
 // owner: "theres is more bulb variants in the game we need to find them, we can also use the same technique for lamps
 // inteads of using cones": the cones mark where a lamp's light starts - their tops are kept (no light from them) and a
@@ -1442,11 +1475,11 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
     struct Cl { float sum[3], col[3], top, low; uint32_t n; float apex[3]; uint32_t an; };
     static Cl cl[32];
     int ncl = 0;
-    static float wp[2048][3], cc[2048][3];
+    static float wp[4096][3], cc[4096][3]; // (was 2048: mission 7's beam mesh has 2315)
     uint32_t m = 0;
     float vin[16][4] = {}; // set up once per draw (as in ppl_glow_capture)
     for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
-    for (uint32_t v = 0; v < n && m < 2048; v++) {
+    for (uint32_t v = 0; v < n && m < 4096; v++) {
         const float *src = conv + (size_t)v * sf;
         for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
         if (!vs_world_pos(vs, vin, wp[m])) continue;
@@ -1454,6 +1487,18 @@ void cone_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32
         else if (ce >= 0) for (int k = 0; k < 3; k++) cc[m][k] = src[ce * 4 + k] * src[ce * 4 + 3];
         else cc[m][0] = cc[m][1] = cc[m][2] = 1.0f;
         m++;
+    }
+    if (!tint && ce >= 0 && m >= 12 && g_beam_seen.insert(key).second) { // the beams' ends (lens_batch)
+        if (g_beam_seen.size() > 4096) g_beam_seen.clear();
+        if (g_beam_bright.size() > 20000) g_beam_bright.clear();
+        if (g_beam_faded.size() > 20000) g_beam_faded.clear();
+        bool added = false;
+        for (uint32_t v = 0; v < m; v++) {
+            const float b = std::fmax(std::fmax(cc[v][0], cc[v][1]), cc[v][2]);
+            if (b >= 0.6f) g_beam_bright.push_back({wp[v][0], wp[v][1], wp[v][2]}), added = true;
+            else if (b < 0.15f) g_beam_faded.push_back({wp[v][0], wp[v][1], wp[v][2]});
+        }
+        if (added) g_beam_gen++;
     }
     // v14w (owner: "we can add the lightspot too"): a light cone fades away from its lamp - the lamp is at its brightest
     // vertices, not at its highest point. Mission 4's floodlights (a box on the floor or on crates, a green beam) come as
@@ -1975,7 +2020,8 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
     static uint32_t lines;
     if (lines >= 4000) return;
     const uint32_t f = g_frame_count.load();
-    if (f % 15) return; // a frame every quarter second
+    static const bool every = getenv("BLACK_PPL_SPOT_ALL") != nullptr; // every frame: the level's still pieces are converted once only
+    if (!every && f % 15) return; // a frame every quarter second
     // the distance from the spot to the box around the draw's vertices (a big mesh's corners can all be far)
     float w[4], lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, at[3] = {0, 0, 0};
     uint32_t got = 0;
@@ -2051,6 +2097,27 @@ static void spot_log(const VertexShader *vs, const float *conv, uint32_t sf, uin
     }
     uint32_t tk[3] = {0, 0, 0};
     texture_content_key(g_st.textures[0], tk);
+    // BLACK_PPL_SPOT_DUMP=1: a blended or small draw's vertices within 2.5 m of the spot (place, colour, texture place)
+    static const bool dump = getenv("BLACK_PPL_SPOT_DUMP") != nullptr;
+    static std::unordered_set<uint64_t> dumped;
+    if (dump && dumped.insert((uint64_t)n << 32 ^ (uint32_t)(uintptr_t)g_st.textures[0]).second) {
+        uint32_t shown = 0;
+        for (uint32_t v = 0; v < n && shown < 90; v++) {
+            float vin[16][4] = {}, q[4];
+            if (immediate) memcpy(vin, conv + (size_t)v * 64, sizeof vin);
+            else {
+                for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
+                const float *src = conv + (size_t)v * sf;
+                for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
+            }
+            if (!vs_world_pos(vs, vin, q)) continue;
+            const float dx = q[0] - spot[0], dy = q[1] - spot[1], dz = q[2] - spot[2];
+            if (dx * dx + dy * dy + dz * dz > 6.25f) continue;
+            shown++;
+            logf("[dump] %uv tex %08x blend %u/%x #%u at %.2f %.2f %.2f col %.2f %.2f %.2f %.2f uv %.2f %.2f", n, tk[0], rs[XRS_ALPHABLENDENABLE], rs[XRS_DESTBLEND], v, q[0], q[1], q[2],
+                 vin[3][0], vin[3][1], vin[3][2], vin[3][3], vin[9][0], vin[9][1]);
+        }
+    }
     logf("[ppl] spot draw%s f %u: %u verts, box %.1f m away, centre %.1f %.1f %.1f size %.1f (x %.2f y %.2f z %.2f) | blend %u (%x/%x) zwrite %u ztest %u alphatest %u ref %u | tex %p key %08x %ux%u modes %x avg %s%.2f %.2f %.2f | vs %p %u instr %s",
          immediate ? " (immediate)" : "", f, n, sqrtf(best), at[0], at[1], at[2], std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]), hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND], rs[XRS_ZWRITEENABLE], rs[XRS_ZENABLE],
          rs[XRS_ALPHATESTENABLE], rs[XRS_ALPHAREF], (const void *)g_st.textures[0], tk[0], tk[1], tk[2], rs[XRS_PSTEXTUREMODES], known ? "" : "?", t[0], t[1], t[2],
@@ -2085,6 +2152,122 @@ static void env_fire_capture(const VertexShader *vs, const float *conv, uint32_t
 }
 
 namespace { static bool near_effect_emitter(const float p[3], uint32_t f); static bool near_burst_emitter(const float p[3], uint32_t f); } // below, by the emitters (in the file's anonymous namespace)
+
+// A mesh of many self-lit pieces (g_lens): true when it is one - its floodlights are kept lit, the bulb rules do not apply.
+static bool lens_batch(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n, int ce, uint64_t key, uint64_t model, uint32_t f)
+{
+    static const bool off = getenv("BLACK_PPL_LENS") && getenv("BLACK_PPL_LENS")[0] == '0'; // tests
+    if (off || !g_tris.idx || render_state()[XRS_ALPHABLENDENABLE]) return false;
+    auto it = g_lens.find(key);
+    if (it != g_lens.end() && !it->second.batch) return false;
+    if (it == g_lens.end() || (it->second.gen != g_beam_gen && f - it->second.looked >= 60)) { // new, or more beams known since
+        if (g_lens.size() > 1024) g_lens.clear();
+        LensBatch &L = g_lens[key];
+        L.gen = g_beam_gen, L.looked = f;
+        std::vector<std::array<float, 3>> w(n);
+        float vin[16][4] = {}, lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
+        for (uint32_t v = 0; v < n; v++) {
+            const float *src = conv + (size_t)v * sf;
+            for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
+            float q[4];
+            if (!vs_world_pos(vs, vin, q)) { g_lens.erase(key); return false; }
+            for (int k = 0; k < 3; k++) w[v][k] = q[k], lo[k] = std::fmin(lo[k], q[k]), hi[k] = std::fmax(hi[k], q[k]);
+        }
+        L.batch = std::fmax(std::fmax(hi[0] - lo[0], hi[1] - lo[1]), hi[2] - lo[2]) >= 3.0f; // (smaller: one bulb, as before)
+        if (!L.batch) return false;
+        std::vector<uint32_t> up(n);
+        for (uint32_t v = 0; v < n; v++) up[v] = v;
+        auto root = [&](uint32_t v) { while (up[v] != v) v = up[v] = up[up[v]]; return v; };
+        std::vector<std::array<float, 3>> nrm(n, std::array<float, 3>{0, 0, 0});
+        each_tri(g_tris, n, [&](uint32_t a, uint32_t b, uint32_t c) { up[root(b)] = root(a), up[root(c)] = root(a); });
+        each_tri(g_tris, n, [&](uint32_t a, uint32_t b, uint32_t c) {
+            const float e[3] = {w[b][0] - w[a][0], w[b][1] - w[a][1], w[b][2] - w[a][2]}, g[3] = {w[c][0] - w[a][0], w[c][1] - w[a][1], w[c][2] - w[a][2]};
+            auto &N = nrm[root(a)];
+            N[0] += e[1] * g[2] - e[2] * g[1], N[1] += e[2] * g[0] - e[0] * g[2], N[2] += e[0] * g[1] - e[1] * g[0];
+        });
+        std::vector<Lens> was;
+        was.swap(L.lens);
+        uint32_t pieces = 0;
+        for (uint32_t r = 0; r < n && L.lens.size() < 256; r++) {
+            if (root(r) != r) continue;
+            Lens q = {};
+            float a[3] = {1e30f, 1e30f, 1e30f}, z[3] = {-1e30f, -1e30f, -1e30f};
+            uint32_t m = 0, on_beam = 0;
+            for (uint32_t v = 0; v < n; v++) {
+                if (root(v) != r) continue;
+                m++;
+                for (int k = 0; k < 3; k++) q.c[k] += w[v][k], q.col[k] += conv[(size_t)v * sf + ce * 4 + k], a[k] = std::fmin(a[k], w[v][k]), z[k] = std::fmax(z[k], w[v][k]);
+            }
+            if (m < 3) continue;
+            pieces++;
+            for (int k = 0; k < 3; k++) q.c[k] /= m, q.col[k] /= m;
+            const float size = std::fmax(std::fmax(z[0] - a[0], z[1] - a[1]), z[2] - a[2]);
+            if (size < 0.05f || size > kBeamWide || std::fmax(std::fmax(q.col[0], q.col[1]), q.col[2]) < 0.5f) continue;
+            for (uint32_t v = 0; v < n; v++) {
+                if (root(v) != r) continue;
+                for (const auto &b : g_beam_bright) {
+                    const float x = b[0] - w[v][0], y = b[1] - w[v][1], u = b[2] - w[v][2];
+                    if (x * x + y * y + u * u < 0.0009f) { on_beam++; break; } // 3 cm
+                }
+            }
+            if (on_beam < 2) continue; // no beam starts here: a lit window, a sign
+            float N[3] = {nrm[r][0], nrm[r][1], nrm[r][2]};
+            const float nl = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
+            if (nl < 1e-6f) continue;
+            float side = 0.0f;
+            for (int k = 0; k < 3; k++) N[k] /= nl;
+            for (const auto &b : g_beam_faded) { // the way its beam goes
+                const float x = b[0] - q.c[0], y = b[1] - q.c[1], u = b[2] - q.c[2], d2 = x * x + y * y + u * u;
+                if (d2 < 16.0f && d2 > 0.04f) side += (x * N[0] + y * N[1] + u * N[2]) / d2;
+            }
+            for (int k = 0; k < 3; k++) q.aim[k] = side < 0.0f ? -N[k] : N[k];
+            q.v = (uint16_t)r, q.bulb = -1;
+            for (const Lens &o : was) if (o.v == q.v) q.bulb = o.bulb;
+            L.lens.push_back(q);
+        }
+        static uint32_t ll;
+        if (ll++ < 30) logf("[ppl] lens batch: %u vertices, %u pieces, %zu floodlights (%zu beam starts known)", n, pieces, L.lens.size(), g_beam_bright.size());
+        it = g_lens.find(key);
+    }
+    LensBatch &L = it->second;
+    if (L.lens.empty()) return true;
+    static std::vector<uint8_t> drawn;
+    drawn.assign(n, 0);
+    each_tri(g_tris, n, [&](uint32_t a, uint32_t b, uint32_t c) { drawn[a] = drawn[b] = drawn[c] = 1; });
+    for (Lens &q : L.lens) {
+        Bulb *B = q.bulb >= 0 && g_bulb[q.bulb].used && !memcmp(g_bulb[q.bulb].pos, q.c, 12) ? &g_bulb[q.bulb] : nullptr;
+        if (!drawn[q.v]) { // not drawn any more: broken
+            if (B) B->used = false;
+            q.bulb = -1;
+            continue;
+        }
+        if (!B) {
+            q.bulb = -1;
+            for (int k = 0; k < kBulbs; k++) {
+                Bulb &o = g_bulb[k];
+                if (!o.used || o.fixture) continue;
+                const float x = o.pos[0] - q.c[0], y = o.pos[1] - q.c[1], z = o.pos[2] - q.c[2], d2 = x * x + y * y + z * z;
+                if (o.lens) { if (d2 < 0.25f && q.bulb < 0) q.bulb = k; } // this lens, read again (a new key, more beams): stays lit
+                else if (d2 < 4.0f) { // a piece of its housing taken as a lamp head before: one floodlight, one lamp
+                    o.used = false;
+                    for (auto &kv : g_bulb_of) if (kv.second == k) kv.second = -1;
+                }
+            }
+            if (q.bulb >= 0) { g_bulb[q.bulb].seen = f; memcpy(g_bulb[q.bulb].pos, q.c, 12); continue; }
+            for (int k = 0; k < kBulbs && q.bulb < 0; k++) if (!g_bulb[k].used) q.bulb = k;
+            if (q.bulb < 0) continue; // full: again next frame
+            B = &g_bulb[q.bulb];
+            *B = Bulb{};
+            B->used = true, B->born = f, B->vis = -1.0f, B->model = model, B->aimed = B->lens = true, B->level = 1.0f;
+            memcpy(B->pos, q.c, 12), memcpy(B->p0, q.c, 12), memcpy(B->aim, q.aim, 12), memcpy(B->col, q.col, 12);
+            static uint32_t fl;
+            if (fl++ < 60) logf("[ppl] floodlight lens at %.1f %.1f %.1f, aimed %.2f %.2f %.2f", q.c[0], q.c[1], q.c[2], q.aim[0], q.aim[1], q.aim[2]);
+        }
+        B->seen = f;
+    }
+    return true;
+}
 
 static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n)
 {
@@ -2129,6 +2312,7 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     if (!vs_world_pos(vs, vin, w0)) return;
     const uint64_t model = key; // the mesh's data: the same for every copy of the lamp model
     for (int k = 0; k < 3; k++) key = key * 1000003ull ^ (uint64_t)(int64_t)floorf(w0[k]); // which copy (1 m: lamp copies under 4 m apart shared one)
+    if (emissive && n >= 8 && lens_batch(vs, conv, sf, n, ce, key, model, f)) return;
     auto it = g_bulb_of.find(key);
     if (it != g_bulb_of.end() && (it->second == kRecheck || (it->second <= -2 && -(it->second + 2) != g_apex_gen))) it = g_bulb_of.end(); // other cone tops known since / evicted: again
     // its bulb was dropped meanwhile (not drawn for 60 s, moving): looked at again (it refreshed the dropped slot - the
@@ -2317,6 +2501,7 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
             for (int k = 0; k < kBulbs && idx < 0; k++) { // the same bulb (another piece / draw): within 1.5 m
                 if (!g_bulb[k].used) continue;
                 float dx = g_bulb[k].pos[0] - sum[0], dy = g_bulb[k].pos[1] - sum[1], dz = g_bulb[k].pos[2] - sum[2];
+                if (g_bulb[k].lens && !fixture && dx * dx + dy * dy + dz * dz < 4.0f) { g_bulb_of[key] = -1; return; } // a floodlight's housing: its lens is the lamp
                 if (dx * dx + dy * dy + dz * dz < 2.25f) idx = k;
             }
             for (int k = 0; k < kBulbs && idx < 0; k++)
@@ -2394,34 +2579,14 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     g_bulb_of[key] = idx;
 }
 
+// The triangles of the draw whose vertices ppl_glow_capture gets next (lens_batch)
+void ppl_draw_tris(uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base) { g_tris = {prim, count, base, idx}; }
+
 void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride_bytes, uint32_t n)
 {
+    struct Used { ~Used() { g_tris.idx = nullptr; } } used; // this draw's only
     if (!ppl_med()) return;
     spot_log(vs, conv, stride_bytes / 4, n);
-    { // TEMP sun probe
-        static const bool dbg = getenv("BLACK_PPL_SUNDBG") && getenv("BLACK_PPL_SUNDBG")[0] == '1';
-        const uint32_t f = g_frame_count.load();
-        if (dbg && conv && vs && g_vp_ok && f % 120 == 0 && render_state()[XRS_ALPHABLENDENABLE] && n <= 4096) {
-            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, w[3];
-            uint32_t m = 0;
-            float vin[16][4] = {};
-            for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
-            for (uint32_t v = 0; v < n; v++) {
-                const float *src = conv + (size_t)v * (stride_bytes / 4);
-                for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], src + i * 4, 16);
-                if (!vs_world_pos(vs, vin, w)) continue;
-                m++;
-                for (int q = 0; q < 3; q++) lo[q] = std::fmin(lo[q], w[q]), hi[q] = std::fmax(hi[q], w[q]);
-            }
-            float c[3] = {(lo[0] + hi[0]) / 2 - g_vp_eye[0], (lo[1] + hi[1]) / 2 - g_vp_eye[1], (lo[2] + hi[2]) / 2 - g_vp_eye[2]};
-            const float D = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-            const float az = atan2f(c[0], -c[2]) * 57.29578f, el = asinf(c[1] / std::fmax(D, 1e-3f)) * 57.29578f;
-            if (m && D > 60 && fabsf(az - 48.5f) < 25 && fabsf(el - 2.3f) < 12)
-                logf("[sunprobe] f %u eye %.1f %.1f %.1f: %u/%u verts vs %p tex %p blend %x/%x modes %x zw %u zt %u, centre %.1f %.1f %.1f size %.0f %.0f %.0f, %.0f m az %.1f el %.1f", f, g_vp_eye[0],
-                     g_vp_eye[1], g_vp_eye[2], m, n, (const void *)vs, (const void *)g_st.textures[0], render_state()[XRS_SRCBLEND], render_state()[XRS_DESTBLEND], render_state()[XRS_PSTEXTUREMODES],
-                     render_state()[XRS_ZWRITEENABLE], render_state()[XRS_ZENABLE], (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], D, az, el);
-        }
-    }
     if (conv && ppl_high()) bulb_capture(vs, conv, stride_bytes / 4, n); // (bulbs: reflect-only lights - HIGH)
     if (!conv || !glow_draw_ok(vs)) return;
     int pe = -1, ce = -1;
@@ -3630,6 +3795,7 @@ void frame_world_lights()
             vis_for(lp, f, bulb_budget);
         }
     }
+    int out_budget = 2;
     for (Bulb &B : g_bulb) {
         if (!B.used) continue;
         if (f - B.seen > 3600) { // not drawn for 60 s (a new level): its draws are looked at again when drawn
@@ -3642,16 +3808,30 @@ void frame_world_lights()
         if (f - B.born < 60 || n >= 512) continue; // in place for 1 s first (was 2)
         if (!ppl_high()) continue; // a bulb: a reflect-only light (its glint) - LIGHTING HIGH only
         live++;
+        if (B.aimed && B.out <= 0.0f && out_budget > 0) { // a wall closer than 2 m: the light stays 40 cm before it
+            const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
+            if (world >= 0x80000000 && world < 0x84000000) {
+                out_budget--;
+                const float a[3] = {B.pos[0] + B.aim[0] * 0.15f, B.pos[1] + B.aim[1] * 0.15f, B.pos[2] + B.aim[2] * 0.15f};
+                const float b[3] = {B.pos[0] + B.aim[0] * 2.4f, B.pos[1] + B.aim[1] * 2.4f, B.pos[2] + B.aim[2] * 2.4f};
+                const float fr = line_fraction(a, b, world, world + 0x30);
+                B.out = fr >= 0.0f && fr < 1.0f ? std::fmin(2.0f, std::fmax(0.25f, 0.15f + 2.25f * fr - 0.4f)) : 2.0f;
+            }
+        }
         float lp[3];
         bulb_light_pos(B, lp);
         float v[3];
         if (!world_to_view(lp, v)) { dg_bunpl++; continue; }
         // a tube light: 4 m (owner: "had some fps drops" - 40 tubes in mission 4's hall, 8 m each, put most pixels in reach of 10+
         // lights: 16.7 ms a frame there on ULTRA vs 7.2 without them); a floodlight: 10 m (its beam is 15 m long)
-        const float reach = (B.fixture ? 4.0f : B.aimed ? 10.0f : 8.0f) * lamp_reach_k(); // (x BLACK_PPL_LAMP_REACH)
+        // (owner, mission 7: "ceiling lamp too" can be lamps - on ULTRA, whose lit pass only looks at the lamps near each region
+        // of the screen, a tube reaches as far as a lamp and gives 3/4 of its light; BLACK_PPL_TUBE=0: as before)
+        static const bool tubes = !(getenv("BLACK_PPL_TUBE") && getenv("BLACK_PPL_TUBE")[0] == '0');
+        const bool tube_lamp = B.fixture && tubes && ppl_clustered();
+        const float reach = (B.fixture && !tube_lamp ? 4.0f : B.aimed ? 10.0f : 8.0f) * lamp_reach_k(); // (x BLACK_PPL_LAMP_REACH)
         float d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
         if (!(d2 <= 400.0f * 400.0f)) { dg_bfar++; continue; } // (NaN too; 400 m: owner "much futher draw distance", was 200) // owner: "extend the drawing distance of the ppl glint by a far greater distance" (was 48 m)
-        float lv = B.level * glow_gain;
+        float lv = (tube_lamp ? 0.75f : B.level) * glow_gain;
         // owner: "its should stay on at all time even if the player cant see it yet": no wall gate for a bulb (its
         // wall check still runs - its state says when the bulb can be read from the screen)
         if (walls) {
@@ -4280,6 +4460,21 @@ bool ppl_high() { return ppl_level() >= 3; }
 // shadows: each light's ray from the pixel is traced through the last frame's depth (ppl_shadow.cpp ppl_depth_capture), so
 // characters, props and anything else on screen cast too. Shader model 3 only (the ps_3_0 pass; sampler 15 takes the
 // depth, so 9 lamp cubes are tested instead of 10). Level 5 = ULTRA + the test head lamp (was 4 = HIGH + it).
+// The height of the floor under the camera (up to 8 m down, the game's own line test, 10 a second); none: -1e6
+float ppl_floor_below()
+{
+    static uint32_t at;
+    static float y = -1e6f;
+    const uint32_t f = g_frame_count.load();
+    if (at && f - at < 6) return y;
+    at = f, y = -1e6f;
+    const uint32_t world = *(volatile uint32_t *)(uintptr_t)xbe_va(0x002D45D4);
+    if (!g_vp_ok || world < 0x80000000 || world >= 0x84000000) return y;
+    const float a[3] = {g_vp_eye[0], g_vp_eye[1], g_vp_eye[2]}, b[3] = {a[0], a[1] - 8.0f, a[2]};
+    const float fr = line_fraction(a, b, world, world + 0x30);
+    if (fr >= 0.0f && fr < 1.0f) y = a[1] - 8.0f * fr;
+    return y;
+}
 bool ppl_ultra() { return ppl_level() >= 4 && ppl_sm3_on(); }
 // tests: BLACK_PPL_ULTRA_SHADER=0 - ULTRA keeps HIGH's lit shader (the cost of the ULTRA shader alone)
 bool ppl_ultra_shader() { static const bool off = getenv("BLACK_PPL_ULTRA_SHADER") && getenv("BLACK_PPL_ULTRA_SHADER")[0] == '0'; return !off && ppl_ultra(); }
@@ -4455,7 +4650,7 @@ static void lamp_cubes_pick()
             const int i = at_of(ms_w[k]);
             if (i >= 0) ms_fade_of[i] = ms_f[k], cand[nc] = i, cd[nc++] = 0.0f;
         }
-        for (int ti = 0; ti < ntr && ti < 2 && nc < lsn; ti++) cand[nc] = tr[ti], cd[nc++] = 0.0f;
+        // (gunfire, sparks, explosions: their maps in the atlas - the mask's c3.r)
     } else {
         ms_n = 0;
         const int tr_n = std::min(ntr, 3), st_n = std::min(nst, lsn - nc - tr_n);
@@ -4526,6 +4721,7 @@ static void lamp_cubes_pick()
 static void mask_frame(); // (below)
 static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float gain); // (below)
 static void cluster_mask_inputs(PplMaskIn &in);
+static int g_cl_tile[kVl]; // cluster_build: each light's shadow-atlas tile this frame (-1: none)
 
 void ppl_frame_prepare(const VertexShader *vs)
 {
@@ -4568,7 +4764,8 @@ void ppl_frame_prepare(const VertexShader *vs)
     // ULTRA with the shadow mask: the cube only for gunfire and explosions (the lamps' shadows are the mask's, each its own;
     // a lamp in slot 1 swapped the cube from lamp to lamp and to every burst of gunfire and back - 53 times on the corridor route)
     const bool cube_flash_only = ppl_ultra_shader() && ppl_mask_on();
-    if (!off && g_vl_n && !g_vl[0].spark && !(cube_flash_only && g_vl[0].steady)) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
+    // (with the shadow mask: every flash, explosion and spark has its map in the atlas - mask_frame, cluster_build)
+    if (!off && !(ppl_ultra_shader() && ppl_mask_on()) && g_vl_n && !g_vl[0].spark && !(cube_flash_only && g_vl[0].steady)) ppl_shadow_render(g_vl[0].wpos, g_vl[0].pos, g_vl[0].reach); // no cube for a spark flash (ppl_upload)
     if (!off) lamp_cubes_pick();
     if (ppl_clustered()) cluster_build(host3d::dev(), g_world_slots, env_f("BLACK_PPL_GAIN", 1.0f)); // (the mask pass reads its lists)
     mask_frame();
@@ -4607,6 +4804,10 @@ static void ppl_view_to_world(float rows[3][4])
 // c40-c42: steady reflect-only lamps with their cubes, x their fades), the slot lights that light (as its c24-c31)
 static void mask_frame()
 {
+    // mission 6's sun: what of the level it reaches (owner: "the sun light must have a geometry pass so it wont lit brushes that
+    // it shouldnt like indoor brushes")
+    float sunmap[3][4] = {};
+    IDirect3DTexture9 *smt = g_skysun_ok && g_sun_w > 0.0f && g_vp_ok && ppl_med() ? ppl_sun_map(g_vp_eye, g_skysun, sunmap) : nullptr;
     if (!g_vp_ok || !ppl_ultra_shader() || !ppl_mask_on()) return; // (BLACK_PPL_SS=0: the wall tests still, no rays - ppl_upload)
     static const float gain = env_f("BLACK_PPL_GAIN", 1.0f);
     static const float ss_len = env_f("BLACK_PPL_SS_LEN", 3.0f), ss_thick = env_f("BLACK_PPL_SS_THICK", 0.45f);
@@ -4615,6 +4816,7 @@ static void mask_frame()
     static const int steps = std::max(1, std::min((int)env_f("BLACK_PPL_SS_STEPS", 8.0f), 32));
     auto lum = [](float r, float g, float b) { return 0.299f * r + 0.587f * g + 0.114f * b; };
     PplMaskIn in = {};
+    std::fill(std::begin(in.lt), std::end(in.lt), -1.0f);
     memcpy(in.sun, g_sun, 12), in.sun[3] = sunsh > 0.0f && g_sun_w > 0.0f ? 1.0f : 0.0f;
     const int slots = g_world_slots; // (as ppl_upload)
     for (int q = 0; q < kMaskLamps && q < kLsN; q++) { // (as ppl_upload's c56-c68: lights the shader gets, with a cube)
@@ -4625,6 +4827,7 @@ static void mask_frame()
         const ViewLight &v = g_vl[vi];
         memcpy(in.lp[q], g_ls_pos[cb], 12), in.lp[q][3] = g_ls_reach[cb];
         in.lr[q] = v.reach;
+        in.lt[q] = (float)g_cl_tile[vi]; // (its glint past the cube's reach; read only with this frame's lists, cluster_mask_inputs)
         if (v.spec_only && v.steady) in.lb[q] = lum(v.col[0], v.col[1], v.col[2]) * gain * g_ls_fade[q]; // (c40-c42: lamps only)
         in.cube[q] = q == 0 && g_ls_hard ? ppl_lamp_hard_cube_tex() : ppl_lamp_cube_tex(cb); // (slot 0: the lamp's sharp cube, v15f)
     }
@@ -4641,10 +4844,19 @@ static void mask_frame()
         memcpy(in.sl[1 + i], g_vl[i].wpos, 12), in.sl[1 + i][3] = g_vl[i].reach;
         in.sw[1 + i] = lum(g_vl[i].col[0], g_vl[i].col[1], g_vl[i].col[2]) * gain;
     }
+    for (int i = 0; i < 4; i++) { // their walls: a map each in the atlas (the player's flash first: it always gets this frame's share)
+        in.st[i][3] = -2.0f;
+        if (!(in.sw[i] > 0.0f) || !(in.sl[i][3] > 0.0f)) continue;
+        float fd = 0.0f, tr = 0.0f;
+        const int at = ppl_atlas_tile(in.sl[i], in.sl[i][3], &fd, &tr, g_vp_eye, in.st[i], i == 0);
+        in.st[i][3] = (float)at;
+    }
+    in.atlas = ppl_atlas_tex();
     in.ss_len = ss_len, in.ss_thick = ss_thick, in.lampsh = lampsh, in.hard = hard, in.steps = steps;
     static const float soft_ls = env_f("BLACK_PPL_SOFT_LAMP", 0.15f), envs = env_f("BLACK_PPL_ENVSHADOW", 0.6f), envl = env_f("BLACK_PPL_ENVLEN", 4.0f);
     in.soft = soft_ls, in.glint_fr = glint_far(1), in.env_share = envs, in.env_len = envl;
     cluster_mask_inputs(in); // stage 2: every lamp's level shadow from the atlas, through the lists
+    in.sunmap = smt, memcpy(in.sm, sunmap, sizeof in.sm);
     ppl_mask_build(in);
     static uint32_t lamps, slots_n, frames;
     for (int q = 0; q < kMaskLamps; q++) lamps += in.lb[q] > 0.0f;
@@ -4808,6 +5020,10 @@ void ppl_before_present(IDirect3DDevice9 *d, int w, int h)
             auto mi = g_bulb_model.find(B.model);
             if (mi != g_bulb_model.end() && mi->second.n >= 6) { B.col_read = true; continue; } // its model's colour is settled
         }
+        if (B.aimed) { // a floodlight from the side or from behind shows its case, not its lens
+            const float x = g_vp_eye[0] - B.pos[0], y = g_vp_eye[1] - B.pos[1], z = g_vp_eye[2] - B.pos[2];
+            if (x * B.aim[0] + y * B.aim[1] + z * B.aim[2] < 0.3f * sqrtf(x * x + y * y + z * z)) continue;
+        }
         float v[3];
         if (!world_to_view(B.pos, v) || v[2] < 1.0f || v[2] > 50.0f) continue; // (was 25 m)
         const float nx = v[0] / (g_inv_p00 * v[2]), ny = v[1] / (g_inv_p11 * v[2]);
@@ -4922,6 +5138,7 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
     const uint32_t f = g_frame_count.load();
     if (g_cl_frame == f) return g_cl_tex;
     g_cl_frame = f;
+    std::fill(std::begin(g_cl_tile), std::end(g_cl_tile), -1);
     g_cl_consts[1][0] = 0.0f;
     if (g_cl_failed || !(g_inv_p00 > 0.0f) || !(g_inv_p11 > 0.0f)) return nullptr;
     if (!g_cl_tex && FAILED(d->CreateTexture(kClW, kClH, 1, D3DUSAGE_DYNAMIC, D3DFMT_A32B32G32R32F, D3DPOOL_DEFAULT, &g_cl_tex, nullptr))) {
@@ -4962,9 +5179,22 @@ static IDirect3DTexture9 *cluster_build(IDirect3DDevice9 *d, int slots, float ga
         // the lights past the tested 10 and every lamp's level shadow (the mask pass)
         memcpy(W, v.wpos, 12), W[3] = tested[slots + i] ? -2.0f : -1.0f; // (W.w: -2 tested, -1 no map, else its tile + its fade-in x 0.99)
         X[2] = tested[slots + i] ? 1.0f : 0.0f;
-        if (v.steady && !v.spark) {
+        if (!v.steady || v.spark) {
+            // owner: "the muzzle flash, explosion and sparks can leak": those past the 3 slots had no wall test. A map each, as the
+            // lamps; not drawn yet: no light this frame
             float fd = 0.0f, tr = v.reach;
-            const int at = ppl_atlas_tile(v.wpos, v.reach, &fd, &tr);
+            const int at = ppl_atlas_tile(v.wpos, v.reach, &fd, &tr, g_vp_eye, W);
+            if (at >= 0) W[3] = (float)at + 0.99f;
+            else if (at == -1) K[0] = K[1] = K[2] = 0.0f;
+        } else {
+            float fd = 0.0f, tr = v.reach;
+            // owner: "the lamps doesnt have proper shadow maps since it can leak through the brushes, especially in the dock level near the
+            // stair": the map held the walls within the lamp's reach only, while its glint goes up to GLINT_FAR_REACH x further: every
+            // wall past the reach was missing (the docks' lamp by the stairs: 47 % of its directions). Now it is drawn as far as
+            // the glint can go; the reach itself (X[0]: the level shadow's falloff) stays the lamp's. BLACK_PPL_LAMPFAR=0: as before
+            static const bool lampfar = env_f("BLACK_PPL_LAMPFAR", 1.0f) > 0.0f;
+            const int at = ppl_atlas_tile(v.wpos, v.reach * (v.spec_only && lampfar ? glint_far(1) : 1.0f), &fd, &tr);
+            if (lampfar && v.spec_only) g_cl_tile[slots + i] = at, tr = v.reach;
             if (at >= 0) {
                 if (W[3] == -1.0f) W[3] = (float)at + 0.99f * fd;
                 X[0] = tr, X[3] = fd;
@@ -5272,10 +5502,11 @@ float g_sun_w;                         // confidence 0..1 (rises while character
 // owner (mission 6, the low sun on the water): "can we move the sun ppl light to the actual sun position and color so it can
 // reflect appropriatly on the water" - the world light came from the characters' shading (there: 54 degrees up; the sun sits
 // just above the hills). "we can just adjust mission 6 for now and leave the others missions as they were before".
-// Mission 6 (Graznei bridge; files levels\level_07) has one sun that never moves: its direction is fixed here, measured on
-// screenshots (the glow's centre). Finding it in each frame's picture (the brightest sky) wandered 1-5 degrees with what
-// covered the glow - hand, gun, hills - and the glint on the water with it.
-// BLACK_PPL_SKYSUN=0 off; BLACK_PPL_SUN_AZ / BLACK_PPL_SUN_EL (degrees; az from -z towards +x: more = right on the screen)
+// Mission 6 (Graznei bridge; files levels\level_07): its sun is a flat glowing mesh standing in the level, 740 x 300 m, 1.6 km
+// from the start (three additive, untextured pieces; found by where every blended draw's vertices are) - owner: "moving much
+// further in the level bring the light more to the right": a fixed direction was right at one place only. The light comes from
+// the mesh's middle, as seen from the camera. BLACK_PPL_SKYSUN=0 off
+constexpr float kM6Sun[3] = {937.5f, 30.0f, -1241.0f};
 float g_skysun[3], g_skysun_col[3] = {0.9f, 0.95f, 1.0f};
 bool g_skysun_ok;
 namespace {
@@ -5351,13 +5582,17 @@ void update_sun(uint32_t f)
         static const bool on = !(getenv("BLACK_PPL_SKYSUN") && getenv("BLACK_PPL_SKYSUN")[0] == '0');
         const bool m6 = on && g_level_dir.load(std::memory_order_relaxed) == 7;
         if (m6 != g_skysun_ok) {
-            static const float az = env_f("BLACK_PPL_SUN_AZ", 48.5f) * 0.01745329f, el = env_f("BLACK_PPL_SUN_EL", 2.3f) * 0.01745329f;
-            const float dir[3] = {sinf(az) * cosf(el), sinf(el), -cosf(az) * cosf(el)};
             const float warm[3] = {1.0f, 1.0f, 0.85f}, cool[3] = {0.9f, 0.95f, 1.0f}; // (the glow's own colour; elsewhere as before)
-            memcpy(g_skysun, dir, 12), memcpy(g_skysun_col, m6 ? warm : cool, 12);
+            memcpy(g_skysun_col, m6 ? warm : cool, 12);
             g_skysun_ok = m6;
             g_sun_w = 0.0f; // (the next level's world light starts from its own characters)
-            if (m6) logf("[ppl] mission 6: the world light at its sun, %.3f %.3f %.3f", dir[0], dir[1], dir[2]);
+            if (m6) logf("[ppl] mission 6: the world light at its sun, %.0f %.0f %.0f", kM6Sun[0], kM6Sun[1], kM6Sun[2]);
+        }
+        if (m6 && g_vp_ok) {
+            float v[3], n = 0;
+            for (int q = 0; q < 3; q++) v[q] = kM6Sun[q] - g_vp_eye[q], n += v[q] * v[q];
+            n = sqrtf(n);
+            for (int q = 0; q < 3; q++) g_skysun[q] = v[q] / std::fmax(n, 1.0f);
         }
     }
     if (g_skysun_ok) {
@@ -5582,15 +5817,17 @@ static const char *kMaskUp =
     // the rays' results (r world light, g the lamps' share taken, b slot lights; this draw's shadows off: none)
     "float4 pplMaskUp(float3 Pw) {\n"
     "  float2 b; float4 k = pplMkW(Pw, b);\n"
-    "  return pplSS.x > 0 && k.x + k.y + k.z + k.w > 0.5 ? pplMkS(pplMask, b, k) : float4(1, 0, 1, 0);\n"
+    "  float4 o = float4(1, 0, 1, 1);\n" // (a: the sun map - 0 where the level is between the pixel and mission 6's sun; 1 elsewhere)
+    "  [branch] if (pplSS.x > 0 && k.x + k.y + k.z + k.w > 0.5) { o = pplMkS(pplMask, b, k); o.a = pplMkS(pplMask3, b, k).a; }\n"
+    "  return o;\n"
     "}\n"
     // the tested lights' wall tests (lsv) and their level shadow (envk), and the slot lights' rays (sb)
-    "void pplMaskLs(float3 Pw, out float4 l0, out float4 l1, out float4 l2, out float sb, out float ek) {\n"
-    "  l0 = 1; l1 = 1; l2 = 1; sb = 1; ek = 1;\n"
+    "void pplMaskLs(float3 Pw, out float4 l0, out float4 l1, out float4 l2, out float sb, out float ek, out float slw) {\n" // slw: the slot lights past the walls (their atlas maps)
+    "  l0 = 1; l1 = 1; l2 = 1; sb = 1; ek = 1; slw = 1;\n"
     "  float2 b; float4 k = pplMkW(Pw, b);\n"
     "  [branch] if (k.x + k.y + k.z + k.w > 0.5) {\n"
     "    l0 = pplMkS(pplMask1, b, k); l1 = pplMkS(pplMask2, b, k);\n"
-    "    float4 m3 = pplMkS(pplMask3, b, k); l2.xy = m3.xz; ek = m3.y;\n"
+    "    float4 m3 = pplMkS(pplMask3, b, k); slw = m3.x; ek = m3.y;\n"
     "    sb = pplSS.x > 0 ? pplMkS(pplMask, b, k).b : 1;\n"
     "  }\n"
     "}\n";
@@ -5873,7 +6110,11 @@ static std::string cl_body(const char *acc) // one light from the texture (id), 
                        "            [branch] if (Wd.w < -1.5) wv = LSVIS(4 + id);\n"
                        "            else [branch] if (Wd.w >= 0) {\n" // (the atlas in metres: 60000 where nothing is within reach)
                        "              float3 sd = Pw - Wd.xyz; float sl = length(sd); float tf = floor(Wd.w);\n"
-                       "              wv = lerp(1, tex2Dlod(pplAt, float4(pplAtUV(sd, tf), 0, 0)).r > sl - 0.1 - 0.03 * sl, (Wd.w - tf) / 0.99);\n"
+                       // (the margin grows with the surface's slant to the lamp - a texel is ~0.5 degree: with the maps out to the glints'
+                       // reach, ~20 m, walls seen flat on from the lamp shadowed themselves in a diamond pattern)
+                       "              float cs = saturate(dot(N, L) / max(sl, 1e-3));\n"
+                       "              float mg = 0.03 + 0.009 * min(sqrt(1 - cs * cs) / max(cs, 0.2), 5);\n"
+                       "              wv = lerp(1, tex2Dlod(pplAt, float4(pplAtUV(sd, tf), 0, 0)).r > sl - 0.1 - mg * sl, (Wd.w - tf) / 0.99);\n"
                        "            }\n"
                        "          }\n"
                        + std::string(cl_dbg() == 2 ? "          adbg += (1 - wv) * saturate(1 - d2 / r2);\n" : "") +
@@ -6003,7 +6244,7 @@ static std::string build_sm3(bool ultra)
                      "    float2 rc; sincos(jit * 6.2831853, rc.y, rc.x);\n"
                      "    float3 Nw = normalize(float3(dot(pplVW[0].xyz, N), dot(pplVW[1].xyz, N), dot(pplVW[2].xyz, N)));\n"
                      + std::string(ppl_mask_on() ? // (ppl_mask.cpp: the wall tests, level shadow and slot lights' rays, done at half size)
-                                   "    float4 lsv[3]; float ssb, envk; pplMaskLs(Pw, lsv[0], lsv[1], lsv[2], ssb, envk);\n"
+                                   "    float4 lsv[3]; float ssb, envk, slw; pplMaskLs(Pw, lsv[0], lsv[1], lsv[2], ssb, envk, slw);\n"
                                    : "    float ssmin = 1;\n"
                                      "    float4 lsv[3] = {float4(1, 1, 1, 1), float4(1, 1, 1, 1), float4(1, 1, 1, 1)};\n"
                                      "    float3 NwE = Nw; float ch7 = pplTex.z > -1.5 && chr > 0; float envk = 1;\n"
@@ -6016,7 +6257,7 @@ static std::string build_sm3(bool ultra)
             const char *u1 = "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh;\n";
             size_t p1 = s.find(u1);
             if (p1 != std::string::npos)
-                s.replace(p1, strlen(u1), ppl_mask_on() ? "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh * LSVIS(li) * (chr == 0 && pplL[li].w > 0 ? ssb : 1);\n" :
+                s.replace(p1, strlen(u1), ppl_mask_on() ? "      add += pplC[li].rgb * a * (pplL[li].w > 0 ? t0.rgb * ndl + sp : spb) * sh * slw * (chr == 0 && pplL[li].w > 0 ? ssb : 1);\n" :
                           "      float ssv = 1;\n"
                           // (not glint-only lights, not on characters / foliage, not where the light adds little)
                           "      [branch] if (chr == 0 && pplL[li].w > 0 && a * dot(pplC[li].rgb, LUM) > 0.01) { ssv = pplSsVis(Pw, pplToW(pplL[li].xyz), jit); ssmin = min(ssmin, ssv); }\n"
@@ -6048,15 +6289,16 @@ static std::string build_sm3(bool ultra)
                 s.insert(p3 + strlen(u3), ppl_mask_on() ? std::string(kLampWeight0) +
                          "      float kl = saturate(1 - d0 / (pplLm.w * pplLm.w)); kl *= kl;\n"
                          "      kl = pplSS2.w * saturate(2 * kl * saturate(dot(N, L0) * rsqrt(max(d0, 1e-6)) * 4) * pplLmI.y * LSVIS(pplLmI.x))" + kLampWeight1 +
+                         "      float4 sm = pplMaskUp(Pw);\n"
+                         "      sk *= max(sm.a, 0.001);\n" // (no sun here: no relief, no glint, no sun shadow of a person; > 0: the sheen is not the sun's)
                          "      float ks = pplSS2.z * saturate(sk * 1.25) * (chr > 0 ? 0.75 : saturate(ff * 3) * (ff > 0.02)) * (pplTex.z > -1.5 && sk > 0);\n"
                          // BLACK_PPL_SSMASK (ppl_mask.cpp): the world light's shadow and all the tested lamps' at once - their
                          // shares of the baked light add up (two lamps blocked: both taken; was the one that took more here)
-                         "      float4 sm = pplMaskUp(Pw);\n"
                          "      float sv = sm.r, tlm = sm.g * (abs(pplTex.z + 1) > 0.5);\n"
                          "      res.rgb *= 1 - saturate(ks * (1 - sv) + tlm);\n"
                          // BLACK_PPL_SSDBG=3: the world light's in cyan, the lamps' in orange; =4: the lamp's share (red), the lamps' shadow (blue)
                          "      if (pplSS2.y > 2.5) res.rgb = lerp(lerp(res.rgb, float3(0, 1, 1), saturate(ks * (1 - sv) * 1.6)), float3(1, 0.5, 0), saturate(tlm * 1.6));\n"
-                         "      if (pplSS2.y > 3.5) res.rgb = float3(saturate(kl * 2), 0, saturate(tlm * 2));\n"
+                         "      if (pplSS2.y > 3.5) res.rgb = pplSS2.y > 5.5 ? lerp(float3(1, 0, 0), res.rgb, slw) : pplSS2.y > 4.5 ? sm.a : float3(saturate(kl * 2), 0, saturate(tlm * 2));\n" // (=5: the sun map; =6: red where a wall stops gunfire / sparks / explosions)
                          "      sk *= sv;\n"
                          "      float lmv = saturate(1 - tlm / max(kl, 0.02));\n" // the lamp's own light (kLampLight): out where the lamps' shadows are
                          : std::string(kLampWeight0) +

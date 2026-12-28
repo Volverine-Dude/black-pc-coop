@@ -34,7 +34,8 @@ void ppl_depth_capture_current(); // device.cpp: the scene's depth now (ULTRA), 
 
 namespace {
 
-std::unordered_map<uint64_t, uint8_t> g_known; // draw key -> 1 water, 2 not water
+std::unordered_map<uint64_t, uint8_t> g_known; // draw key -> 1 water, 2 not water, 3 water in several sheets (mission 7's sewer, under the floor)
+bool g_sheets; // the draw being set up is one of those
 IDirect3DPixelShader9 *g_wps;
 bool g_wps_failed;
 IDirect3DTexture9 *g_col;   // the frame before the first water draw (ULTRA)
@@ -84,6 +85,7 @@ const char *kWaterPS =
     "float4 wRef : register(c170);\n"   // x: refraction (screen offset a unit of slope), y: murk (how fast the depth takes the light), z: the game's fog is on for this draw
     "float4 wL[16] : register(c171);\n" // 8 world lights: view position, reach; colour
     "float4 wN : register(c187);\n"     // x: how many; yzw: the sun's colour (ppl.cpp g_skysun_col: mission 6's sun)
+    "float4 wSM[3] : register(c220); sampler2D wSMap : register(s12);\n" // mission 6's sun map (ppl_sun_map): world -> u, v, depth; row 0 all 0: none
     "sampler2D wTex : register(s0);\n"
     "sampler2D wNrm : register(s13);\n"   // the wave normals (make_waves): x / z slope in r / g, 0.5 = flat, +-2 at 0 / 1
     "sampler2D wCol : register(s14);\n"
@@ -131,15 +133,19 @@ const char *kWaterPS =
     // reflecting it whole looked like a glowing sheet
     "  float3 sky = fogColor.rgb * (0.2 + 0.2 * saturate(dot(R, wUp.xyz)));\n"
     "  float3 refl = sky;\n"
-    "  float see = wDeep.w;\n"
-    "  [branch] if (wPar.w > 0) {\n" // ULTRA: the scene in the water, marched along R through the depth copied before the water
+    // mission 7's sewer seen through the floor grates: the floor the player stands on lies over it. The frame shows that floor from
+    // above, the water faces its dark underside - no screen reflection there - and the lamps up there reach it through the grate only
+    "  float under_floor = saturate((wDeep.w - 0.05 - Pw.y) * 10);\n"
+    "  [branch] if (wPar.w * (1 - under_floor) > 0) {\n" // ULTRA: the scene in the water, marched along R through the depth copied before the water
     "    float3 P = V; float st = 0.2 + V.z * 0.012; float hit = 0; float3 hc = sky; float2 last = toUV(V);\n"
     "    [unroll] for (int k = 0; k < 16; k++) {\n" // (16 longer steps, was 24: the docks' water covers half the screen)
     "      P += R * st; st *= 1.25;\n"
     "      float2 uv = toUV(P);\n"
     "      float in_s = (P.z > 0.3) * (uv.x > 0) * (uv.x < 1) * (uv.y > 0) * (uv.y < 1);\n"
     "      float sz = tex2Dlod(wDepth, float4(uv, 0, 0)).r;\n"
-    "      float h = in_s * (hit == 0) * (P.z > sz + 0.03) * (P.z < sz + 1.5 + st);\n"
+    // (what lies in front of the water - the floor and its grates over mission 7's sewer, the gun - shows the eye its other side:
+    // the water does not mirror it)
+    "      float h = in_s * (hit == 0) * (P.z > sz + 0.03) * (P.z < sz + 1.5 + st) * (sz > V.z - 0.3);\n"
     "      float edge = saturate(min(min(uv.x, 1 - uv.x), min(uv.y, 1 - uv.y)) * 12);\n"
     "      if (h > 0) { hc = tex2Dlod(wCol, float4(uv, 0, 0)).rgb; hit = edge; }\n"
     "      if (in_s > 0 && hit == 0) last = uv;\n"
@@ -147,10 +153,20 @@ const char *kWaterPS =
     // no hit: what the frame shows where the ray last was on screen (the far bank, or the sky as it leaves at the top) -
     // the bright fog colour there made light patches between the hits
     "    float3 miss = tex2Dlod(wCol, float4(clamp(last, 0.002, 0.998), 0, 0)).rgb;\n"
-    "    refl = lerp(miss, hc, hit);\n"
+    "    miss = tex2Dlod(wDepth, float4(clamp(last, 0.002, 0.998), 0, 0)).r > V.z - 0.3 ? miss : sky;\n"
+    "    refl = lerp(lerp(miss, hc, hit), sky, under_floor);\n"
     "  }\n"
     // the world light's glint and the lights' reflections on the ripples
-    "  float3 spec = wSun.w * (pow(saturate(dot(R, wSun.xyz)), 260) * 4 + pow(saturate(dot(R, wSun.xyz)), 28) * 0.15) * wN.yzw;\n"
+    "  float sv = 1;\n" // the sun's glint not under a roof or behind a wall
+    "  [branch] if (dot(wSM[0].xyz, wSM[0].xyz) > 0) {\n"
+    "    float4 S = float4(Pw + float3(0, 0.15, 0), 1); float3 q = float3(dot(wSM[0], S), dot(wSM[1], S), dot(wSM[2], S));\n"
+    "    float2 e = abs(q.xy - 0.5) * 2; float edge = saturate((max(max(e.x, e.y), abs(q.z - 0.5) * 2) - 0.9) * 10);\n"
+    "    float2 st = q.xy * 2048 - 0.5, f = frac(st); float2 b = (st - f + 0.5) / 2048;\n"
+    "    float4 z = float4(tex2Dlod(wSMap, float4(b, 0, 0)).r, tex2Dlod(wSMap, float4(b + float2(1.0 / 2048, 0), 0, 0)).r,\n"
+    "                      tex2Dlod(wSMap, float4(b + float2(0, 1.0 / 2048), 0, 0)).r, tex2Dlod(wSMap, float4(b + 1.0 / 2048, 0, 0)).r) >= q.z;\n"
+    "    sv = lerp(lerp(lerp(z.x, z.y, f.x), lerp(z.z, z.w, f.x), f.y), 1, edge);\n"
+    "  }\n"
+    "  float3 spec = sv * wSun.w * (pow(saturate(dot(R, wSun.xyz)), 260) * 4 + pow(saturate(dot(R, wSun.xyz)), 28) * 0.15) * wN.yzw;\n"
     "  [unroll] for (int j = 0; j < 8; j++) {\n"
     "    float3 Ld = wL[2 * j].xyz - V; float dl = length(Ld); float3 L = Ld / max(dl, 0.01);\n"
     "    float rr = dot(R, L); float on = j < wN.x;\n"
@@ -159,6 +175,7 @@ const char *kWaterPS =
     "    float att = 1 / (1 + (dl / (abs(wL[2 * j].w) * 1.5 + 0.1)) * (dl / (abs(wL[2 * j].w) * 1.5 + 0.1)));\n"
     "    spec += on * wL[2 * j + 1].rgb * att * (pow(saturate(rr), 300) * 3 + pow(saturate(rr), 24) * 0.06);\n"
     "  }\n"
+    "  spec *= 1 - 0.7 * under_floor;\n"
     "  float4 tx = tex2D(wTex, I.t0.xy) * I.d0;\n"
     // the game's own water is the base (its texture and its see-through alpha: dark at the Vratska docks, where the haze lies
     // a few centimetres under the sheet - taken as clear shallow water, the harbour turned pale): ripples, reflections and
@@ -382,7 +399,7 @@ void ppl_water_pre(const VertexShader *vs, uint64_t key)
 {
     if (water_off() || !ppl_med() || !ppl_sm3_on()) return;
     auto it = g_known.find(key);
-    if (it == g_known.end() || it->second != 1) return;
+    if (it == g_known.end() || it->second == 2) return;
     const uint32_t f = g_frame_count.load();
     if (g_pre_frame == f || !water_state(vs)) return;
     g_pre_frame = f;
@@ -417,7 +434,7 @@ void ppl_water_pre(const VertexShader *vs, uint64_t key)
 }
 
 // After a draw's vertices were converted (draw.cpp): a draw in the water's state is learnt once by its vertices
-void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride_bytes, uint32_t n, uint64_t key)
+void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride_bytes, uint32_t n, uint64_t key, uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base)
 {
     if (water_off() || !verts || n < 3 || !ppl_med()) return;
     if (g_known.find(key) != g_known.end() || !water_state(vs)) return;
@@ -431,14 +448,41 @@ void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride
         const float *q = verts + (size_t)v * sf + pe * 4;
         for (int c = 0; c < 3; c++) lo[c] = std::fmin(lo[c], q[c]), hi[c] = std::fmax(hi[c], q[c]);
     }
-    const bool water = hi[1] - lo[1] < 0.05f && std::fmax(hi[0] - lo[0], hi[2] - lo[2]) > 4.0f;
+    // One height - or several flat sheets in one mesh (mission 7: the water under the floor grates, 152 vertices from -31.5 to
+    // -23.5 m): then nearly all of its area lies in level triangles. (The shader works from each point's own place.)
+    float level = 0.0f, area = 0.0f;
+    if (hi[1] - lo[1] >= 0.05f && idx && (prim == 5 || prim == 6)) {
+        for (uint32_t i = 0; i + 2 < count; i += prim == 5 ? 3 : 1) {
+            const uint32_t t[3] = {(uint32_t)idx[i] - base, (uint32_t)idx[i + 1] - base, (uint32_t)idx[i + 2] - base};
+            if (t[0] >= n || t[1] >= n || t[2] >= n || t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) continue;
+            const float *a = verts + (size_t)t[0] * sf + pe * 4, *b = verts + (size_t)t[1] * sf + pe * 4, *c = verts + (size_t)t[2] * sf + pe * 4;
+            const float e[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, g[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            const float x = e[1] * g[2] - e[2] * g[1], y = e[2] * g[0] - e[0] * g[2], z = e[0] * g[1] - e[1] * g[0], s = sqrtf(x * x + y * y + z * z);
+            area += s;
+            if (std::fmax(std::fmax(a[1], b[1]), c[1]) - std::fmin(std::fmin(a[1], b[1]), c[1]) < 0.05f) level += s;
+        }
+    }
+    const bool water = (hi[1] - lo[1] < 0.05f || (area > 0.0f && level > 0.95f * area)) && std::fmax(hi[0] - lo[0], hi[2] - lo[2]) > 4.0f;
+    if (water && hi[1] - lo[1] >= 0.05f) { // its sheets' heights
+        std::vector<float> ys;
+        for (uint32_t v = 0; v < n; v++) {
+            const float y = verts[(size_t)v * sf + pe * 4 + 1];
+            bool have = false;
+            for (float o : ys) have |= fabsf(o - y) < 0.05f;
+            if (!have) ys.push_back(y);
+        }
+        std::string t;
+        char b[32];
+        for (size_t i = 0; i < ys.size() && i < 16; i++) snprintf(b, sizeof b, " %.2f", ys[i]), t += b;
+        logf("[water] %zu sheets at%s", ys.size(), t.c_str());
+    }
     if (g_known.size() > 4096) g_known.clear();
-    g_known[key] = water ? 1 : 2;
+    g_known[key] = water ? hi[1] - lo[1] < 0.05f ? 1 : 3 : 2;
     if (water) g_stat[2]++;
     static int nl;
     if (nl++ < 40)
-        logf("[water] draw %016llx in the water's state: %s (height %.2f-%.2f, %.0f x %.0f m, %u vertices, texture %p)", (unsigned long long)key,
-             water ? "WATER" : "not flat - left as it is", lo[1], hi[1], hi[0] - lo[0], hi[2] - lo[2], n, (const void *)g_st.textures[0]);
+        logf("[water] draw %016llx in the water's state: %s (height %.2f-%.2f, %.0f x %.0f m, %u vertices, texture %p, %.0f%% of it level)", (unsigned long long)key,
+             water ? "WATER" : "not flat - left as it is", lo[1], hi[1], hi[0] - lo[0], hi[2] - lo[2], n, (const void *)g_st.textures[0], area > 0.0f ? 100.0f * level / area : 100.0f);
 }
 
 // A known water draw (LIGHTING MED and up, shader model 3): its pixel shader, or null (the draw stays the game's)
@@ -446,7 +490,8 @@ IDirect3DPixelShader9 *ppl_water_shader(const VertexShader *vs, uint64_t key)
 {
     if (water_off() || !ppl_med() || !ppl_sm3_on() || g_wps_failed) return nullptr;
     auto it = g_known.find(key);
-    if (it == g_known.end() || it->second != 1 || !water_state(vs)) return nullptr;
+    if (it == g_known.end() || it->second == 2 || !water_state(vs)) return nullptr;
+    g_sheets = it->second == 3;
     if (!g_wps) {
         std::vector<uint8_t> code;
         std::string errors;
@@ -478,7 +523,8 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     ppl_view_up_and_sun(up, sun);
     memcpy(k[3], up, 12), k[3][3] = (float)(f % 216000) / 60.0f * water_speed();
     memcpy(k[4], sun, 16);
-    k[5][0] = 0.010f, k[5][1] = 0.030f, k[5][2] = 0.028f, k[5][3] = see; // (ULTRA: the colour deep water turns to)
+    k[5][0] = 0.010f, k[5][1] = 0.030f, k[5][2] = 0.028f, k[5][3] = g_sheets ? ppl_floor_below() : -1e6f; // (ULTRA: the colour deep water turns to; w: the floor over the sewer)
+    (void)see;
     float rows[3][4];
     IDirect3DTexture9 *depth = ppl_ultra() ? ppl_depth_tex(rows) : nullptr;
     const bool ssr = ppl_ultra() && g_col && g_copy_frame == f && depth;
@@ -494,6 +540,10 @@ void ppl_water_upload(IDirect3DDevice9 *d)
     memcpy(&k[25][1], g_skysun_col, 12);
     d->SetPixelShaderConstantF(162, &k[0][0], 9);
     d->SetPixelShaderConstantF(171, &k[9][0], 17);
+    float sm[3][4] = {};
+    IDirect3DTexture9 *smt = ppl_sun_map_now(sm);
+    d->SetPixelShaderConstantF(220, &sm[0][0], 3); // (c220-c223: no other shader's)
+    if (smt) ppl_stage_bind(d, 12, smt, 3);
     const bool moving = g_wv_tex && f - g_wv_frame <= 1;
     ppl_stage_bind(d, 13, moving ? g_wv_tex : make_waves(d) ? g_nrm : nullptr, 4);
     ppl_stage_bind(d, 14, ssr ? g_col : nullptr, 2);

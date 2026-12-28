@@ -33,7 +33,7 @@ namespace {
 constexpr uint32_t kMaxTris = 500000;  // 18 MB of float3 positions (was 400000: props take up to kPropTris of it)
 constexpr uint32_t kPropTris = 100000; // the props' share (prop_capture): never what fills the cache for the level
 constexpr uint32_t kCube = 512;
-constexpr uint32_t kExpireFrames = 1800; // 30 s at 60 fps
+const uint32_t kExpireFrames = getenv("BLACK_PPL_EXPIRE") ? (uint32_t)std::max(60, atoi(getenv("BLACK_PPL_EXPIRE"))) : 1800; // 30 s at 60 fps (the switch: tests, frames)
 
 struct Entry {
     uint32_t first_tri, tris;
@@ -766,14 +766,14 @@ namespace {
 // texel: 7 cm at 5 m, read with one tap) - now 512 in an R16F 8192 x 8192 (128 MB; metres to ~1 cm at 20 m), drawn through
 // a 512 cube, and the mask pass filters 2 x 2 texels
 constexpr uint32_t kAtTex = 8192, kAtTile = 512, kAtCube = 512, kAtRow = kAtTex / kAtTile, kAtTiles = kAtRow * kAtRow;
-constexpr int kAtPerFrame = 2;
+constexpr int kAtPerFrame = 2, kAtBrief = 3; // maps drawn a frame: the lamps', the gunfire's
 IDirect3DTexture9 *g_at;
 IDirect3DCubeTexture9 *g_at_cube; // the cube each tile is drawn through
 IDirect3DSurface9 *g_at_depth;     // its depth (kAtCube)
 IDirect3DPixelShader9 *g_at_ps;
 bool g_at_failed;
-struct AtTile { float pos[3], reach; uint32_t seq, tris, used, ready; bool valid; } g_att[kAtTiles];
-uint32_t g_at_frame, g_at_drawn, g_at_stat[3]; // draws: new, again (stale); evictions
+struct AtTile { float pos[3], reach; uint32_t seq, tris, used, ready; bool valid, brief; float want[3]; } g_att[kAtTiles]; // brief: gunfire, sparks, explosions; want: the light's own place
+uint32_t g_at_frame, g_at_drawn, g_at_brief, g_at_stat[4]; // draws: new, again (stale); evictions
 const char *kOctPS =
     "samplerCUBE C : register(s0);\n"
     "float4 K : register(c0);\n" // x: the reach (the tile in metres; nothing in that direction within it: 1e6)
@@ -788,13 +788,61 @@ const char *kOctPS =
 
 IDirect3DTexture9 *ppl_atlas_tex() { return g_at; }
 
-int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach)
+// A flash or spark sits on, or a little inside, the surface it hit, and a muzzle pokes into the wall one stands against: its map
+// from there would have it all in the dark. The place its map is drawn from: 15 cm before the first level surface on the way
+// from the eye over the last `reach_back` metres to it (nothing there: its own place). A metre for the player's own muzzle (the
+// eye is on its side of any wall); 15 cm for every other light - a metre went through the floor under a soldier on a ledge
+// above, and his flash lit the face below it (owner: "the muzzle flash still lit the face below the brush its standing on").
+static const float other_back = getenv("BLACK_PPL_FLASHBACK") ? (float)atof(getenv("BLACK_PPL_FLASHBACK")) : 0.15f; // (tests: 1 = as first built)
+static void brief_place(const float eye[3], const float w[3], float reach_back, float out[3])
 {
+    memcpy(out, w, 12);
+    float d[3] = {w[0] - eye[0], w[1] - eye[1], w[2] - eye[2]};
+    const float n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (n < 0.05f) return;
+    for (float &x : d) x /= n;
+    const float back = std::fmin(n, reach_back), len = back + 0.1f;
+    const float a[3] = {w[0] - d[0] * back, w[1] - d[1] * back, w[2] - d[2] * back};
+    float lo[3], hi[3], best = 1e9f;
+    for (int q = 0; q < 3; q++) lo[q] = std::fmin(a[q], a[q] + d[q] * len), hi[q] = std::fmax(a[q], a[q] + d[q] * len);
+    const uint32_t f = g_frame_count.load();
+    for (const Entry *e : g_order) {
+        if (e->dead || e->prop || f - e->last_seen > kExpireFrames) continue;
+        if (e->lo[0] > hi[0] || e->hi[0] < lo[0] || e->lo[1] > hi[1] || e->hi[1] < lo[1] || e->lo[2] > hi[2] || e->hi[2] < lo[2]) continue;
+        const float *p = &g_cpu_pos[(size_t)e->first_tri * 9];
+        for (uint32_t t = 0; t < e->tris; t++, p += 9) {
+            bool off = false;
+            for (int q = 0; q < 3 && !off; q++)
+                off = std::fmin(std::fmin(p[q], p[3 + q]), p[6 + q]) > hi[q] || std::fmax(std::fmax(p[q], p[3 + q]), p[6 + q]) < lo[q];
+            if (off) continue;
+            const float e1[3] = {p[3] - p[0], p[4] - p[1], p[5] - p[2]}, e2[3] = {p[6] - p[0], p[7] - p[1], p[8] - p[2]};
+            const float h[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+            const float det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+            if (fabsf(det) < 1e-9f) continue;
+            const float s[3] = {a[0] - p[0], a[1] - p[1], a[2] - p[2]};
+            const float u = (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]) / det;
+            if (u < 0.0f || u > 1.0f) continue;
+            const float q[3] = {s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0]};
+            const float v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+            if (v < 0.0f || u + v > 1.0f) continue;
+            const float r = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+            if (r > 0.0f && r < best) best = r;
+        }
+    }
+    if (best > len) return;
+    const float at = std::fmax(best - 0.15f, -0.1f); // (a little further back than where the search began, if need be)
+    for (int q = 0; q < 3; q++) out[q] = a[q] + d[q] * at;
+}
+
+int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach, const float *eye, float *place, bool own)
+{
+    const bool brief = eye != nullptr;
     *fade = 0.0f, *tile_reach = reach;
-    if (g_at_failed || g_order.empty() || !ensure_targets()) return -1;
+    if (place) memcpy(place, wpos, 12);
+    if (g_at_failed || g_order.empty() || !ensure_targets()) return -2;
     IDirect3DDevice9 *d = host3d::dev();
     const uint32_t f = g_frame_count.load();
-    if (g_at_frame != f) g_at_frame = f, g_at_drawn = 0;
+    if (g_at_frame != f) g_at_frame = f, g_at_drawn = g_at_brief = 0;
     if (!g_at) {
         std::vector<uint8_t> code;
         std::string errors;
@@ -807,7 +855,7 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
             if (g_at) g_at->Release(), g_at = nullptr;
             if (g_at_cube) g_at_cube->Release(), g_at_cube = nullptr;
             if (g_at_depth) g_at_depth->Release(), g_at_depth = nullptr;
-            return -1;
+            return -2;
         }
         memset(g_att, 0, sizeof g_att);
         logf("[ppl] shadow atlas: %ux%u R16F, %u tiles of %u", kAtTex, kAtTex, kAtTiles, kAtTile);
@@ -815,9 +863,9 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
     int t = -1, lru = 0;
     for (int i = 0; i < (int)kAtTiles; i++) {
         const AtTile &a = g_att[i];
-        if (a.valid) { // (by position: a glow's reach wavers - only one grown past 1.25x is drawn again, bigger)
-            const float dx = wpos[0] - a.pos[0], dy = wpos[1] - a.pos[1], dz = wpos[2] - a.pos[2];
-            if (dx * dx + dy * dy + dz * dz < 0.0025f) { t = i; break; }
+        if (a.valid && a.brief == brief) { // (by position: a glow's reach wavers - only one grown past 1.25x is drawn again, bigger)
+            const float dx = wpos[0] - a.want[0], dy = wpos[1] - a.want[1], dz = wpos[2] - a.want[2];
+            if (dx * dx + dy * dy + dz * dz < (brief ? 0.0625f : 0.0025f)) { t = i; break; } // (gunfire: within 25 cm - a burst's rounds share one)
         }
         if (!a.valid ? g_att[lru].valid : a.used < g_att[lru].used && g_att[lru].valid) lru = i;
     }
@@ -828,8 +876,9 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
         draw = grown || cube_stale(g_att[t].seq, g_att[t].tris, 1, g_att[t].pos, g_att[t].reach); // (destruction / new pieces within its reach)
     }
     static const int per_frame = getenv("BLACK_PPL_ATLAS_PER_FRAME") ? std::max(1, atoi(getenv("BLACK_PPL_ATLAS_PER_FRAME"))) : kAtPerFrame; // (tests)
-    if (draw && g_at_drawn < per_frame) {
-        g_at_drawn++;
+    // (gunfire, sparks and explosions have their own share: a fight does not hold the lamps' maps up, nor they its)
+    if (draw && (brief ? g_at_brief < kAtBrief : g_at_drawn < per_frame)) {
+        (brief ? g_at_brief : g_at_drawn)++;
         const bool again = t >= 0;
         if (t >= 0 && !grown) reach = g_att[t].reach;
         if (t >= 0) g_att[t].reach = reach;
@@ -837,10 +886,12 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
             t = lru;
             if (g_att[t].valid) g_at_stat[2]++;
             g_att[t] = {};
-            memcpy(g_att[t].pos, wpos, 12), g_att[t].reach = reach, g_att[t].ready = f;
+            memcpy(g_att[t].want, wpos, 12), memcpy(g_att[t].pos, wpos, 12), g_att[t].reach = reach, g_att[t].ready = brief ? f - 24 : f;
+            g_att[t].brief = brief;
+            if (brief) brief_place(eye, wpos, own ? 1.0f : other_back, g_att[t].pos);
         }
         size_t nruns = 0;
-        render_into(g_at_cube, g_at_depth, kAtCube, wpos, reach, nruns); // (puts the targets back, resets the state caches)
+        render_into(g_at_cube, g_at_depth, kAtCube, g_att[t].pos, reach, nruns); // (puts the targets back, resets the state caches)
         // its tile: the cube folded into the octahedral square
         IDirect3DSurface9 *s = nullptr, *old_rt = nullptr, *old_z = nullptr;
         D3DVIEWPORT9 old_vp;
@@ -883,14 +934,15 @@ int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_re
             forget_sent_state();
         }
         g_att[t].valid = true, g_att[t].used = f, g_att[t].seq = g_change_seq, g_att[t].tris = g_used_tris;
-        g_at_stat[again ? 1 : 0]++;
+        g_at_stat[brief ? 3 : again ? 1 : 0]++;
         static uint32_t logged;
         if (logged++ < 10 || f % 3600 == 0)
-            logf("[ppl] shadow atlas: tile %d for the lamp at %.1f %.1f %.1f (reach %.0f m)%s; drawn %u new, %u again, %u evicted", t, wpos[0], wpos[1], wpos[2], reach,
-                 again ? " again (its geometry changed)" : "", g_at_stat[0], g_at_stat[1], g_at_stat[2]);
+            logf("[ppl] shadow atlas: tile %d for the lamp at %.1f %.1f %.1f (reach %.0f m)%s; drawn %u new, %u again, %u evicted, %u for gunfire", t, wpos[0], wpos[1], wpos[2], reach,
+                 again ? " again (its geometry changed)" : "", g_at_stat[0], g_at_stat[1], g_at_stat[2], g_at_stat[3]);
     }
     if (t < 0 || !g_att[t].valid) return -1;
     *tile_reach = g_att[t].reach;
+    if (place) memcpy(place, g_att[t].pos, 12);
     *fade = std::fmin((f - g_att[t].ready) / 24.0f, 1.0f); // (a new map fades in: the lamp's glint does not snap off behind walls)
     return t;
 }
@@ -1168,6 +1220,133 @@ IDirect3DTexture9 *ppl_depth_tex(float rows[3][4])
     return g_sd_tex;
 }
 
+// ---- The sun's map ----
+// owner (mission 6): "the sun light must have a geometry pass so it wont lit brushes that it shouldnt like indoor brushes": the
+// cached level triangles and settled props drawn once from the sun, flat on (it stands 1.6 km off), 200 x 100 m around the
+// camera, casters up to 160 m toward it (the hills it sets behind are not among them); again only when the camera has gone
+// 20 m, the sun's direction has turned, or pieces came or went there (at most 3 times a second). ppl_mask.cpp tests each
+// pixel against it. Pieces count for 2 minutes unseen (a room's wall behind the player still keeps the sun out).
+namespace {
+constexpr float kSunW = 100.0f, kSunH = 50.0f, kSunD = 160.0f; // half its width, height and depth (m)
+constexpr uint32_t kSunKeep = 7200;
+IDirect3DTexture9 *g_su;
+IDirect3DSurface9 *g_su_z;
+IDirect3DVertexShader9 *g_su_vs;
+IDirect3DPixelShader9 *g_su_ps;
+bool g_su_failed, g_su_ok;
+float g_su_rows[3][4], g_su_c[3], g_su_dir[3];
+uint32_t g_su_seq;
+uint32_t g_su_drawn, g_su_frame, g_su_n;
+const char *kSunVS =
+    "float4 R[3] : register(c0);\n"
+    "struct O { float4 pos : POSITION; float z : TEXCOORD0; };\n"
+    "O main(float3 p : POSITION) {\n"
+    "  float4 q = float4(p, 1); float3 s = float3(dot(R[0], q), dot(R[1], q), dot(R[2], q));\n"
+    "  O o; o.pos = float4(s.x * 2 - 1 - 1.0 / 2048, 1 - s.y * 2 + 1.0 / 2048, s.z, 1); o.z = s.z; return o;\n"
+    "}\n";
+const char *kSunPS = "float4 main(float z : TEXCOORD0) : COLOR0 { return z; }\n";
+
+bool sun_ready(IDirect3DDevice9 *d)
+{
+    if (g_su_failed) return false;
+    std::vector<uint8_t> code;
+    std::string errors;
+    bool ok = true;
+    if (!g_su_vs) ok = compile_cached(kSunVS, "ppl_sun_vs", {"vs_2_0"}, code, errors) && SUCCEEDED(d->CreateVertexShader((const DWORD *)code.data(), &g_su_vs));
+    if (ok && !g_su_ps) ok = compile_cached(kSunPS, "ppl_sun_ps", {"ps_2_0"}, code, errors) && SUCCEEDED(d->CreatePixelShader((const DWORD *)code.data(), &g_su_ps));
+    if (ok && !g_su) ok = SUCCEEDED(d->CreateTexture(kSunMapPx, kSunMapPx, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT, &g_su, nullptr));
+    if (ok && !g_su_z) ok = SUCCEEDED(d->CreateDepthStencilSurface(kSunMapPx, kSunMapPx, D3DFMT_D24X8, D3DMULTISAMPLE_NONE, 0, TRUE, &g_su_z, nullptr));
+    if (!ok) g_su_failed = true, logf("[ppl] sun map: not made (%s) - the sun shines through walls", errors.c_str());
+    return ok;
+}
+
+// the piece's box against the map's
+bool sun_box(const float lo[3], const float hi[3])
+{
+    for (int r = 0; r < 3; r++) {
+        float a = g_su_rows[r][3], b = a;
+        for (int q = 0; q < 3; q++) {
+            const float x = g_su_rows[r][q] * lo[q], y = g_su_rows[r][q] * hi[q];
+            a += std::fmin(x, y), b += std::fmax(x, y);
+        }
+        if (b < 0.0f || a > 1.0f) return false;
+    }
+    return true;
+}
+} // namespace
+
+IDirect3DTexture9 *ppl_sun_map_now(float rows[3][4])
+{
+    if (!g_su_ok || !g_su || g_frame_count.load() - g_su_frame > 2) return nullptr;
+    memcpy(rows, g_su_rows, sizeof g_su_rows);
+    return g_su;
+}
+
+IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4])
+{
+    static const bool off = getenv("BLACK_PPL_SUNMAP") && getenv("BLACK_PPL_SUNMAP")[0] == '0';
+    IDirect3DDevice9 *d = host3d::dev();
+    if (off || g_order.empty() || !g_vb || !sun_ready(d)) return nullptr;
+    const uint32_t f = g_frame_count.load();
+    const float mx = eye[0] - g_su_c[0], my = eye[1] - g_su_c[1], mz = eye[2] - g_su_c[2];
+    const bool moved = !g_su_ok || mx * mx + my * my + mz * mz > 400.0f || dir[0] * g_su_dir[0] + dir[1] * g_su_dir[1] + dir[2] * g_su_dir[2] < 0.99995f;
+    bool draw = moved;
+    if (!draw && g_su_seq != g_change_seq && f - g_su_drawn >= 20) {
+        draw = g_su_seq < g_changed_base;
+        for (size_t k = g_changed.size(); !draw && k-- > 0 && g_changed[k].seq > g_su_seq;) draw = sun_box(g_changed[k].lo, g_changed[k].hi);
+        g_su_seq = g_change_seq;
+    }
+    if (draw) {
+        if (moved) {
+            memcpy(g_su_c, eye, 12), memcpy(g_su_dir, dir, 12);
+            const float hz = std::fmax(sqrtf(dir[0] * dir[0] + dir[2] * dir[2]), 1e-4f);
+            const float r[3] = {dir[2] / hz, 0, -dir[0] / hz};
+            const float u[3] = {dir[1] * r[2] - dir[2] * r[1], dir[2] * r[0] - dir[0] * r[2], dir[0] * r[1] - dir[1] * r[0]}; // dir x r: up
+            for (int q = 0; q < 3; q++) g_su_rows[0][q] = r[q] / (2 * kSunW), g_su_rows[1][q] = -u[q] / (2 * kSunH), g_su_rows[2][q] = -dir[q] / (2 * kSunD);
+            for (auto &w : g_su_rows) w[3] = 0.5f - (w[0] * eye[0] + w[1] * eye[1] + w[2] * eye[2]);
+        }
+        static std::vector<std::pair<uint32_t, uint32_t>> run;
+        run.clear();
+        uint32_t tris = 0;
+        for (const Entry *e : g_order) {
+            if (e->dead || f - e->last_seen > kSunKeep || !sun_box(e->lo, e->hi)) continue;
+            if (!run.empty() && run.back().first + run.back().second == e->first_tri) run.back().second += e->tris;
+            else run.push_back({e->first_tri, e->tris});
+            tris += e->tris;
+        }
+        IDirect3DSurface9 *s = nullptr, *old_rt = nullptr, *old_z = nullptr;
+        if (FAILED(g_su->GetSurfaceLevel(0, &s))) return nullptr;
+        host3d::begin_scene();
+        D3DVIEWPORT9 old_vp;
+        DWORD old_scissor = 0;
+        d->GetRenderTarget(0, &old_rt), d->GetDepthStencilSurface(&old_z), d->GetViewport(&old_vp), d->GetRenderState(D3DRS_SCISSORTESTENABLE, &old_scissor);
+        for (DWORD st = 0; st < 16; st++) d->SetTexture(st, nullptr);
+        d->SetRenderTarget(0, s), d->SetDepthStencilSurface(g_su_z);
+        const D3DVIEWPORT9 vp = {0, 0, (DWORD)kSunMapPx, (DWORD)kSunMapPx, 0.0f, 1.0f};
+        d->SetViewport(&vp);
+        for (D3DRENDERSTATETYPE rs : {D3DRS_SCISSORTESTENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_FOGENABLE, D3DRS_SRGBWRITEENABLE})
+            d->SetRenderState(rs, FALSE);
+        d->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE), d->SetRenderState(D3DRS_ZWRITEENABLE, TRUE), d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE), d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFFFFFFFF, 1.0f, 0);
+        d->SetVertexShader(g_su_vs), d->SetPixelShader(g_su_ps);
+        d->SetFVF(D3DFVF_XYZ), d->SetStreamSource(0, g_vb, 0, 12);
+        d->SetVertexShaderConstantF(0, &g_su_rows[0][0], 3);
+        for (auto &rn : run) d->DrawPrimitive(D3DPT_TRIANGLELIST, rn.first * 3, rn.second);
+        d->SetStreamSource(0, nullptr, 0, 0);
+        d->SetRenderTarget(0, old_rt), d->SetDepthStencilSurface(old_z), d->SetViewport(&old_vp), d->SetRenderState(D3DRS_SCISSORTESTENABLE, old_scissor);
+        if (old_rt) old_rt->Release();
+        if (old_z) old_z->Release();
+        s->Release();
+        forget_sent_state();
+        g_su_ok = true, g_su_seq = g_change_seq, g_su_drawn = f;
+        if (g_su_n++ < 8 || g_su_n % 200 == 0) logf("[ppl] sun map: drawn (%u so far), %u triangles in %zu runs, around %.0f %.0f %.0f", g_su_n, tris, run.size(), g_su_c[0], g_su_c[1], g_su_c[2]);
+    }
+    g_su_frame = f;
+    memcpy(rows, g_su_rows, sizeof g_su_rows);
+    return g_su;
+}
+
 void ppl_lampmap_release(); // ppl.cpp
 
 void ppl_release_targets()
@@ -1187,6 +1366,9 @@ void ppl_release_targets()
     }
     if (g_lc_depth) g_lc_depth->Release();
     g_lc_depth = nullptr;
+    if (g_su) g_su->Release();
+    if (g_su_z) g_su_z->Release();
+    g_su = nullptr, g_su_z = nullptr, g_su_ok = false;
     if (g_at) g_at->Release();
     if (g_at_cube) g_at_cube->Release();
     if (g_at_depth) g_at_depth->Release();

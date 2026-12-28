@@ -127,6 +127,8 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
     static FILE *rec = nullptr;
     static float (*pts)[4] = nullptr;          // x y z yaw
     static float *cum = nullptr;               // distance along the route at each point
+    static float *spd = nullptr;               // (tests) a sixth column: > 0 the speed to this point (m/s); -10n: here part n must be current, -20n: entered
+    static float *pit = nullptr;               // (tests) an optional fifth column: the view's pitch, + = down; 999: as it is
     static float at = 75.0f, speed = 6.0f, stop = 0.0f, dist = 0.0f;
     static uint64_t last_ms = 0, rec_ms = 0;
     static float rl[3] = {1e9f, 0, 0};
@@ -161,13 +163,13 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
             FILE *f = fopen(e, "r");
             if (!f) logf("coop: route: cannot open %s", e);
             else {
-                pts = (float (*)[4])calloc(8192, sizeof *pts); cum = (float *)calloc(8192, sizeof *cum);
+                pts = (float (*)[4])calloc(8192, sizeof *pts); cum = (float *)calloc(8192, sizeof *cum); pit = (float *)calloc(8192, sizeof *pit); spd = (float *)calloc(8192, sizeof *spd);
                 char line[256];
-                while (pts && cum && npts < 8192 && fgets(line, sizeof line, f)) {
+                while (pts && cum && pit && spd && npts < 8192 && fgets(line, sizeof line, f)) {
                     if (line[0] == '#') continue;
-                    float x, y, z, yw = 0.0f;
-                    if (sscanf(line, "%f,%f,%f,%f", &x, &y, &z, &yw) < 3) continue;
-                    pts[npts][0] = x; pts[npts][1] = y; pts[npts][2] = z; pts[npts][3] = yw;
+                    float x, y, z, yw = 0.0f, pt = 999.0f, sp = 0.0f;
+                    if (sscanf(line, "%f,%f,%f,%f,%f,%f", &x, &y, &z, &yw, &pt, &sp) < 3) continue;
+                    pts[npts][0] = x; pts[npts][1] = y; pts[npts][2] = z; pts[npts][3] = yw; pit[npts] = pt; spd[npts] = sp;
                     if (npts) {
                         float dx = x - pts[npts - 1][0], dy = y - pts[npts - 1][1], dz = z - pts[npts - 1][2];
                         cum[npts] = cum[npts - 1] + sqrtf(dx * dx + dy * dy + dz * dz);
@@ -273,7 +275,44 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
                 if (!nearb) hbody = 0;
             }
         }
-        if (!hold) dist += speed * dt;
+        float sp = speed;
+        {   // the route's own marks (column six), in order: a slower stretch, or a level part that must be there before the ride goes on.
+            // A sampled route (a point every 2 s) cuts the corners where a part's trigger area lies: 1.5 s after the mark the
+            // game's own switch is asked for (world +0x5AE8: 1 = advance to the next part, 2 = enter it, as the area triggers do)
+            static int mk; static uint64_t t0, treq;
+            int nk = 0;
+            while (nk < npts - 1 && cum[nk] <= dist) nk++;
+            if (spd[nk] > 0.0f) sp = spd[nk];
+            while (mk < npts && cum[mk] <= dist && spd[mk] >= 0.0f) mk++;
+            if (mk < npts && cum[mk] <= dist) {
+                const int code = (int)(-spd[mk] + 0.5f), want_part = code % 100; const bool enter = code >= 200;
+                uint32_t W = *(volatile uint32_t *)(uintptr_t)0x002D45D4;
+                if (!t0) t0 = now;
+                bool done = !(W >= 0x80000000 && W < 0x84000000) || now - t0 > 20000;
+                if (!done) {
+                    const int cur = *(volatile int32_t *)(uintptr_t)(W + 0x5AF0);
+                    int sl = -1; bool loading = false;
+                    for (int q = 0; q < 2; q++) {
+                        const uint32_t so = W + 0x49D0 + q * 0x880;
+                        if (*(volatile int32_t *)(uintptr_t)(so + 8) == want_part) sl = q;
+                        if (*(volatile int32_t *)(uintptr_t)(so + 8) >= 0 && *(volatile uint32_t *)(uintptr_t)so != 0x1C) loading = true;
+                    }
+                    const uint32_t so = W + 0x49D0 + (sl < 0 ? 0 : sl) * 0x880;
+                    done = cur >= want_part ? !loading : enter && sl >= 0 && *(volatile uint8_t *)(uintptr_t)(so + 0x38) != 0;
+                    const bool idle = *(volatile uint32_t *)(uintptr_t)(W + 0x5AE0) == 0x1C && *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) == 0 && !loading;
+                    if (!done && idle && now - t0 > 1500 && now - treq > 3000 && cur == want_part - 1) {
+                        treq = now;
+                        *(volatile uint32_t *)(uintptr_t)(W + 0x5AE8) = enter ? 2u : 1u;
+                        logf("coop: route: part %d - the ride missed its trigger: asked for it (+0x5AE8 = %d, part %d here)", want_part, enter ? 2 : 1, cur);
+                    }
+                }
+                if (done) {
+                    logf("coop: route: mark %s part %d: %s after %.1f s", enter ? "enter" : "advance", want_part, now - t0 > 20000 ? "GIVEN UP" : treq >= t0 ? "there (asked for)" : "there (the game's own trigger)", (now - t0) / 1000.0);
+                    t0 = 0; mk++;
+                } else hold = true;
+            }
+        }
+        if (!hold) dist += sp * dt;
         if (dist >= total) { dist = total; arrived = 1; logf("coop: route: ARRIVED at the end of the route (%.0f m) - %.1f %.1f %.1f", total, f[0], f[1], f[2]); }
     }
     float d = dist - (g_cfg.coop_role == 2 ? 2.5f : 0.0f);     // the joiner trails behind the host
@@ -304,6 +343,7 @@ void coop_route_step(uint32_t ctrl, uint32_t obj)
     f[0] += mx; f[1] += my; f[2] += mz;
     snap[0] += mx; snap[1] += my; snap[2] += mz;
     *(volatile float *)(uintptr_t)(ctrl + 0x18) = yaw;
+    if (pit[k + 1] < 90.0f) *(volatile float *)(uintptr_t)(ctrl + 0x1C) = pit[k + 1];
     static uint32_t pl;
     if ((pl++ % 180) == 0) logf("coop: route: %.0f / %.0f m, at %.1f %.1f %.1f yaw %.0f", dist, total, want[0], want[1], want[2], yaw);
 }

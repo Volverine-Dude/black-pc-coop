@@ -16,6 +16,7 @@ struct VertexShader;
 
 int ppl_level();                              // 0 OFF, 1 LOW, 2 MED, 3 HIGH (+ lamp glints, sun glint), 4 ULTRA (+ soft and screen-space shadows), 5 ULTRA + a head lamp (tests)
 bool ppl_high();                              // LIGHTING HIGH: the lamps' / bulbs' / halos' glints and the sun's
+float ppl_floor_below();                      // the height of the floor under the camera (none: -1e6)
 bool ppl_ultra();                             // LIGHTING ULTRA (shader model 3): soft shadow edges, characters and props cast shadows (screen space)
 bool ppl_ultra_shader();                      // ULTRA's lit shader in use (BLACK_PPL_ULTRA_SHADER=0, tests: HIGH's)
 bool ppl_world_vs(const VertexShader *vs);    // lightmapped level geometry: v0 FLOAT3 + v9 + v10, no normal
@@ -44,7 +45,7 @@ bool ppl_shadow_render(const float wpos[3], const float vpos[3], float reach);
 // ppl_water.cpp: the game's water (flat translucent sheets) gets its own pixel shader - ripples, Fresnel, glints, the lights'
 // reflections; ULTRA: the scene reflected, soft shores
 void ppl_water_pre(const VertexShader *vs, uint64_t key);                // before the draw's state: ULTRA frame + depth copies
-void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride_bytes, uint32_t n, uint64_t key); // after conversion
+void ppl_water_learn(const VertexShader *vs, const float *verts, uint32_t stride_bytes, uint32_t n, uint64_t key, uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base); // after conversion
 IDirect3DPixelShader9 *ppl_water_shader(const VertexShader *vs, uint64_t key); // a known water draw: its pixel shader (else null)
 void ppl_water_upload(IDirect3DDevice9 *d);                             // its constants and textures (after the shader is bound)
 void ppl_water_release();
@@ -74,6 +75,8 @@ struct PplMaskIn {
     float lp[kMaskLamps][4];               // tested lights' cubes: world position, reach (0: none)
     float lb[kMaskLamps];                  // their brightness x fade (0: not a lamp)
     float lr[kMaskLamps];                  // their lights' reach
+    float st[4][4];                        // the slot lights' maps: where drawn from, tile (-1: not drawn yet, -2: no test)
+    float lt[kMaskLamps];                  // their shadow-atlas tiles (-1: none)
     IDirect3DBaseTexture9 *cube[kMaskLamps];
     float sl[4][4];                        // slot lights that light: world position, reach (0: none)
     float sw[4];                           // their brightness
@@ -82,6 +85,8 @@ struct PplMaskIn {
     int steps;
     IDirect3DTexture9 *cl = nullptr, *atlas = nullptr; // stage 2: the clustered lights' texture and the shadow atlas (every lamp's level shadow)
     float cl_consts[4] = {};                          // P00, P11, the depth slice's scale and bias
+    IDirect3DTexture9 *sunmap = nullptr;              // ppl_sun_map (mission 6's sun), nullptr: none
+    float sm[3][4] = {};                              // world -> its u, v, depth
 };
 bool ppl_mask_on();
 void ppl_mask_build(const PplMaskIn &in);                          // ppl_frame_prepare, after the lights and cubes
@@ -90,8 +95,14 @@ void ppl_mask_release();
 // ppl_shadow.cpp: the lamps' shadow atlas (stage 2): an octahedral tile (512 x 512) of an 8192 x 8192 R16F texture per lamp,
 // drawn once, again when its reach's geometry changes; -1: none yet (at most 2 drawn a frame). fade: 0-1 as it comes in
 constexpr int kAtlasPerRow = 16, kAtlasTilePx = 512;
-int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach); // tile_reach: the reach it was drawn for
+// tile_reach: the reach it was drawn for; eye: a brief light (gunfire, spark, explosion), place: where its map was drawn from.
+// -1: not drawn yet (this frame's share is spent), -2: no maps at all
+int ppl_atlas_tile(const float wpos[3], float reach, float *fade, float *tile_reach, const float *eye = nullptr, float *place = nullptr, bool own = false); // own: the player's muzzle flash
 IDirect3DTexture9 *ppl_atlas_tex();
+// ppl_shadow.cpp: the level seen from a far light (dir: world, toward it) around the eye; rows: world -> u, v, depth 0-1 (R32F)
+constexpr int kSunMapPx = 2048;
+IDirect3DTexture9 *ppl_sun_map(const float eye[3], const float dir[3], float rows[3][4]);
+IDirect3DTexture9 *ppl_sun_map_now(float rows[3][4]); // this frame's, nullptr: none
 IDirect3DBaseTexture9 *ppl_lamp_cube_tex(int i);                  // ppl_shadow.cpp: pool cube i (nullptr: none)
 IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.cpp: the lamp's sharp cube (ppl_lamp_hard_cube_bind's)
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
@@ -99,6 +110,7 @@ void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, in
 void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw
 void ppl_shader_changed(bool ps); // a pixel (vertex) shader was bound: its literals overwrote constants - ours go out again
 // the game's glows (lamp halos, fires) as lights: every programmable draw's converted vertices / immediate vertices
+void ppl_draw_tris(uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base); // the next capture's triangles
 void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride_bytes, uint32_t n);
 void ppl_glow_sprites(const float *pos, uint32_t pos_stride, const float *col, uint32_t col_stride, uint32_t n);
 void ppl_glow_immediate(const VertexShader *vs, const float *verts, uint32_t n); // 16 float4 slots per vertex      // vertex shader c201: 1/P00, 1/P11 (clip -> view space)

@@ -10,7 +10,8 @@
 //      (1 - its ray's visibility) - so two lamps give two shadows (they overlap, none switches off); b the slot lights'
 //      visibility (the player's flash, gunfire, explosions, fires), weighted by their light; a the view depth
 //   1, 2: the tested lights' wall tests 0-3, 4-7 (pplLsSoft, as the lit shader did)
-//   3: r wall test 8, g the level shadow of all tested lamps (ENVT: 1 - what their cubes' blockers take), b wall test 9
+//   3: r wall test 8, g the level shadow of all tested lamps (ENVT: 1 - what their cubes' blockers take), b wall test 9,
+//      a where mission 6's sun reaches (the sun map; 1 elsewhere)
 // in the depth copy's frame; the lit pixel shader reprojects into it (as the traces did) and blends the 4 texels around
 // whose depth is its own. Pattern from deferred shadow masks rendered at half size and upsampled across depth (e.g.
 // DigitalRune's ShadowMaskRenderer). BLACK_PPL_SSMASK=0: the per-pixel traces and taps as before.
@@ -40,7 +41,7 @@ IDirect3DPixelShader9 *g_mk_ps;
 // MK_LAMP(q, h, c, o, oc): tested light q (cube sampler s1+q): its wall test into o.oc, its level shadow into envk, and
 // (a lamp: brightness LB[h].c > 0) its screen-space shadow's share into T
 #define MK_LAMP(q, h, c, o, oc)                                                                                                \
-    "    { float z; float v = LsSoft(C" #q ", LP[" #q "], Pw, N, rc, z); " #o "." #oc " = v;\n"                               \
+    "    { float z; float v = LsSoft(C" #q ", LP[" #q "], LT[" #h "]." #c ", Pw, N, rc, z); " #o "." #oc " = v;\n"                               \
     "      envk *= 1 - EnvK(v, z, LP[" #q "], LB[" #h "]." #c ", Pw, N);\n"                                                    \
     "      float3 d = LP[" #q "].xyz - Pw; float d2 = dot(d, d); float r = LR[" #h "]." #c ";\n"                               \
     "      float f = saturate(1 - d2 / (r * r)); f *= f;\n"                                                                    \
@@ -86,6 +87,25 @@ const char *kMaskPS =
     "  float4 v = z > ref;\n"
     "  return AT_PCF ? lerp(lerp(v.x, v.y, f.x), lerp(v.z, v.w, f.x), f.y) : (zo > ref);\n"
     "}\n"     // x: the lamps' shadow share (LAMPSHADOW), y: hard below (LAMPHARD; 0 soft), z: the level shadow's share (ENVSHADOW), w: its length behind (ENVLEN)
+    // mission 6's sun: does it reach Pw past the level (ppl_sun_map; 200 x 100 m round the camera, beyond it: yes)? 9 bilinear
+    // comparisons, ~30 cm soft
+    "sampler2D SMAP : register(s13); float4 SMR[3] : register(c33); float4 SMK : register(c36);\n" // SMK.x: on
+    "float SunMap(float3 Pw, float3 N) {\n"
+    "  float4 S = float4(Pw + N * 0.12 + SUN.xyz * 0.12, 1);\n"
+    "  float3 q = float3(dot(SMR[0], S), dot(SMR[1], S), dot(SMR[2], S));\n"
+    "  float2 e = abs(q.xy - 0.5) * 2; float edge = saturate((max(max(e.x, e.y), abs(q.z - 0.5) * 2) - 0.9) * 10);\n"
+    "  float v = 1;\n"
+    "  [branch] if (edge < 1) {\n"
+    "    float2 t = q.xy * 2048 - 0.5, f = frac(t); float2 b = (t - f + 0.5) / 2048; v = 0;\n"
+    "    [loop] for (int y = -1; y < 3; y++) {\n"
+    "      float4 z = float4(tex2Dlod(SMAP, float4(b + float2(-1, y) / 2048, 0, 0)).r, tex2Dlod(SMAP, float4(b + float2(0, y) / 2048, 0, 0)).r,\n"
+    "                        tex2Dlod(SMAP, float4(b + float2(1, y) / 2048, 0, 0)).r, tex2Dlod(SMAP, float4(b + float2(2, y) / 2048, 0, 0)).r);\n"
+    "      v += dot(z >= q.z, float4(1 - f.x, 1, 1, f.x)) * (y < 0 ? 1 - f.y : y > 1 ? f.y : 1);\n"
+    "    }\n"
+    "    v = lerp(v / 9, 1, edge);\n"
+    "  }\n"
+    "  return v;\n"
+    "}\n"
     "float2 Rot(float2 p, float2 rc) { return float2(p.x * rc.x - p.y * rc.y, p.x * rc.y + p.y * rc.x); }\n"
     // as ppl.cpp pplSsVis: the ray stepped through the depth; a step behind the stored surface by less than the
     // thickness is in an object's shadow, near ones count more; depths under 0.9 m (the gun and arms) do not cast
@@ -111,7 +131,9 @@ const char *kMaskPS =
     "}\n"
     // as ppl.cpp pplLsSoft: the centre tap, then a cross turned per pixel as wide as the penumbra the centre's blocker
     // gives; past its reach (a far glint) one tap
-    "float LsSoft(samplerCUBE c, float4 lp, float3 Pw, float3 Nw, float2 rc, out float zo) {\n"
+    "float4 ST[4] : register(c40);\n" // the slot lights' maps: where drawn from, tile (-1: not drawn yet, no light; -2: no test)
+    "float4 LT[3] : register(c37);\n" // the tested lights' atlas tiles (-1: none): the walls past the cube's reach
+    "float LsSoft(samplerCUBE c, float4 lp, float tl, float3 Pw, float3 Nw, float2 rc, out float zo) {\n"
     "  float3 sd = Pw - lp.xyz; float sl = length(sd);\n"
     "  float v = 1; zo = 1;\n"
     "  [branch] if (lp.w > 0 && sl < lp.w) {\n"
@@ -126,7 +148,13 @@ const char *kMaskPS =
     "    float3 o1 = (t1 * rc.x + t2 * rc.y) * pen, o2 = (t2 * rc.x - t1 * rc.y) * pen;\n"
     "    v = ((z0 > ref) + (texCUBElod(c, float4(sd + o1, 0)).r > rb) + (texCUBElod(c, float4(sd - o1, 0)).r > rb)\n"
     "        + (texCUBElod(c, float4(sd + o2, 0)).r > rb) + (texCUBElod(c, float4(sd - o2, 0)).r > rb)) * 0.2;\n"
-    "  } else if (lp.w > 0 && sl < lp.w * SS.w) v = texCUBElod(c, float4(sd, 0)).r > 0.999;\n"
+    "  } else if (lp.w > 0 && sl < lp.w * SS.w) {\n"
+    "    float za; [branch] if (tl >= 0 && CQ.x > 0) {\n" // (the margin as ppl.cpp cl_body's: by the slant)
+    "      float cs = saturate(-dot(Nw, sd) / max(sl, 1e-3));\n"
+    "      v = AtVis(sd, tl, sl - 0.1 - (0.03 + 0.009 * min(sqrt(1 - cs * cs) / max(cs, 0.2), 5)) * sl, za);\n"
+    "    }\n"
+    "    else v = texCUBElod(c, float4(sd, 0)).r > 0.999;\n"
+    "  }\n"
     "  return v;\n"
     "}\n"
     // as ppl.cpp pplEnvK: the share of the baked light a tested lamp's level shadow takes here
@@ -149,11 +177,11 @@ const char *kMaskPS =
     "    float jit = frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715))));\n"
     "    float2 rc; sincos(jit * 6.2831853, rc.y, rc.x);\n"
     "    bool cast = w > 0.9;\n" // (the gun and arms: wall tests only)
-    "    [branch] if (cast && SUN.w > 0) o.c0.r = Trace(Pw, Pw + SUN.xyz * 50, jit);\n"
+    "    [branch] if (SMK.x > 0) o.c3.a = SunMap(Pw, N);\n"
+    "    [branch] if (cast && SUN.w > 0 && o.c3.a > 0.01) o.c0.r = Trace(Pw, Pw + SUN.xyz * 50, jit);\n"
     "    float T = 0, envk = 1;\n"
     MK_LAMP(0, 0, x, o.c1, x) MK_LAMP(1, 0, y, o.c1, y) MK_LAMP(2, 0, z, o.c1, z) MK_LAMP(3, 0, w, o.c1, w)
     MK_LAMP(4, 1, x, o.c2, x) MK_LAMP(5, 1, y, o.c2, y) MK_LAMP(6, 1, z, o.c2, z) MK_LAMP(7, 1, w, o.c2, w)
-    MK_LAMP(8, 2, x, o.c3, x) MK_LAMP(9, 2, y, o.c3, z)
     "    [branch] if (CQ.x > 0) {\n" // every other lamp in this texel's region: its atlas map's level shadow
     "      float2 nd = float2(uv.x * 2 - 1, 1 - uv.y * 2);\n"
     "      float2 ct = clamp(floor((nd * float2(0.5, -0.5) + 0.5) * float2(32, 18)), 0, float2(31, 17));\n"
@@ -193,12 +221,20 @@ const char *kMaskPS =
     "      [branch] if (cast && bs.z > 0.01) { float t = Trace(Pw, bp2, jit); t = K.y > 0 ? t >= K.y : t; T += bs.z * (1 - t) * saturate((bs.z - bs.w) / max(bs.z * 0.5, 1e-4)); }\n"
     "    }\n"
     "    o.c0.g = saturate(T); o.c3.g = envk;\n"
-    "    float num = 0, den = 0;\n"
+    "    float num = 0, den = 0, wn = 0;\n"
     "    [unroll] for (int i = 0; i < 4; i++) {\n"
     "      float3 d = SL[i].xyz - Pw; float a = saturate(1 - dot(d, d) / (SL[i].w * SL[i].w)); a *= a * SW[i];\n"
-    "      [branch] if (cast && a > 0.005) { num += a * Trace(Pw, SL[i].xyz, jit); den += a; }\n"
+    "      [branch] if (cast && a > 0.005) {\n"
+    // (its wall test; the shares weighted by each light's own here: their sum is right, whichever of them a wall stops)
+    "        float wv = ST[i].w < -1.5;\n"
+    "        [branch] if (ST[i].w >= 0) {\n"
+    "          float3 sd = Pw - ST[i].xyz; float sl = length(sd), za, cs = saturate(-dot(N, sd) / max(sl, 1e-3));\n"
+    "          wv = AtVis(sd, ST[i].w, sl - 0.1 - (0.03 + 0.009 * min(sqrt(1 - cs * cs) / max(cs, 0.2), 5)) * sl, za);\n"
+    "        }\n"
+    "        num += a * Trace(Pw, SL[i].xyz, jit); wn += a * wv; den += a;\n"
+    "      }\n"
     "    }\n"
-    "    o.c0.b = den > 0 ? num / den : 1;\n"
+    "    o.c0.b = den > 0 ? num / den : 1; o.c3.r = den > 0 ? wn / den : 1;\n"
     "  }\n"
     "  return o;\n"
     "}\n";
@@ -324,7 +360,7 @@ void ppl_mask_build(const PplMaskIn &in)
         d->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
     };
     samp(0, dt);
-    float c[33][4] = {};
+    float c[44][4] = {};
     memcpy(c[0], rows, sizeof rows);
     memcpy(c[3], inv, sizeof inv);
     c[7][0] = in.soft, c[7][1] = in.ss_len, c[7][2] = in.ss_thick, c[7][3] = in.glint_fr;
@@ -334,6 +370,7 @@ void ppl_mask_build(const PplMaskIn &in)
         if (on) memcpy(c[9 + q], in.lp[q], 16), samp(1 + q, in.cube[q]);
         c[19 + q / 4][q % 4] = on ? in.lb[q] : 0.0f;
         c[22 + q / 4][q % 4] = on && in.lr[q] > 0.0f ? in.lr[q] : 1.0f;
+        c[37 + q / 4][q % 4] = on ? in.lt[q] : -1.0f;
     }
     for (int i = 0; i < 4; i++) {
         memcpy(c[25 + i], in.sl[i], 16);
@@ -341,11 +378,14 @@ void ppl_mask_build(const PplMaskIn &in)
         c[29][i] = in.sl[i][3] > 0.0f ? in.sw[i] : 0.0f;
     }
     c[30][0] = in.lampsh, c[30][1] = in.hard, c[30][2] = in.env_share, c[30][3] = in.env_len;
+    if (in.atlas) samp(12, in.atlas);
     if (in.cl && in.atlas) { // stage 2
-        samp(11, in.cl), samp(12, in.atlas);
+        samp(11, in.cl);
         memcpy(c[31], in.cl_consts, 16), c[32][0] = 1.0f;
     }
-    d->SetPixelShaderConstantF(0, &c[0][0], 33);
+    if (in.sunmap) samp(13, in.sunmap), memcpy(c[33], in.sm, sizeof in.sm), c[36][0] = 1.0f;
+    memcpy(c[40], in.st, sizeof in.st);
+    d->SetPixelShaderConstantF(0, &c[0][0], 44);
     d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     const float x0 = -0.5f, y0 = -0.5f, x1 = (float)g_mk_w - 0.5f, y1 = (float)g_mk_h - 0.5f;
     const float quad[4][6] = {{x0, y0, 0, 1, 0, 0}, {x1, y0, 0, 1, 1, 0}, {x0, y1, 0, 1, 0, 1}, {x1, y1, 0, 1, 1, 1}};
