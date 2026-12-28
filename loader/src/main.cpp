@@ -9,6 +9,7 @@
 #include "fe/calls.h"
 #include "fe/pages.h"
 #include "region_grow.h"
+#include "part_breaks.h"
 #include "bigbuf.h"
 #include "fov.h"
 #include "hooks.h"
@@ -700,6 +701,7 @@ int run(void *reserve, unsigned reserve_size)
     if (supported_build) install_coop_module();
     if (supported_build) install_fov_patch();
     if (supported_build) install_bigbuf_patch();
+    if (supported_build) install_part_breaks_patch();
     if (supported_build) install_region_grow_patch();   // 0.4.0 + co-op: the front end's region (region_grow.cpp)
     if (supported_build) install_fe_calls();
     menu_mouse::install();

@@ -32,6 +32,7 @@ add_library(blackrt SHARED
   src/checkpoints.cpp
   src/bigbuf.cpp
   src/region_grow.cpp
+  src/part_breaks.cpp
   src/fe/calls.cpp
   src/fe/coop_menu.cpp
   src/fe/vars.cpp
