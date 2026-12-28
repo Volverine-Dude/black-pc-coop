@@ -2466,8 +2466,13 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
     float tex_avg[3] = {1, 1, 1};
     // the tubes' texture is a cool white (0.68 0.75 0.74: fluorescent); neutral and warm greys (mission 5's 82B59100 0.79, mission
     // 4's 82D35600 0.58 0.56 0.52 - small pieces high up, not known to be lamps) are not taken
-    const bool fixture = fixture_draw && texture_average(tex_avg) && 0.299f * tex_avg[0] + 0.587f * tex_avg[1] + 0.114f * tex_avg[2] >= 0.5f &&
-                         tex_avg[1] >= tex_avg[0] + 0.03f && tex_avg[2] >= tex_avg[0] + 0.03f;
+    // owner, mission 0 (-180.8 0.4 35.7): "this can generate PPL light too" - a pair of warm white tubes (0.82 0.82 0.79, 32
+    // vertices, 1.9 m): a white that bright in a long thin mesh lying flat is a tube too (its shape is tested below)
+    const bool fx_tex = fixture_draw && texture_average(tex_avg);
+    const float fx_lum = 0.299f * tex_avg[0] + 0.587f * tex_avg[1] + 0.114f * tex_avg[2];
+    const bool cool_tube = fx_tex && fx_lum >= 0.5f && tex_avg[1] >= tex_avg[0] + 0.03f && tex_avg[2] >= tex_avg[0] + 0.03f;
+    const bool warm_tube = fx_tex && !cool_tube && fx_lum >= 0.75f && n >= 16;
+    const bool fixture = cool_tube || warm_tube;
     if (!emissive && !fixture && !near_apex(w0) && !near_spot(w0, model)) { g_bulb_of[key] = -(g_apex_gen + 2); return; } // not at a lamp (with the cone tops known now)
     // owner: "i still noticed one lamp created maybe by an enemy muzzle flash": the pieces of a shot lamp (EX_G_ELEC, an
     // electrical burst) and of blasts appeared at cone tops mid-fight and became bulbs; one that came to rest stayed lit. A
@@ -2507,7 +2512,8 @@ static void bulb_capture(const VertexShader *vs, const float *conv, uint32_t sf,
         float ext[3] = {hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]};
         std::sort(ext, ext + 3);
         const bool body = n >= 12 && ext[1] >= 0.04f;
-        if (size > 0.05f && (emissive ? size < 3.0f && bright >= 0.3f && body : fixture ? size >= 0.8f && size < 2.2f : size < 1.5f)) { // (a tube: long)
+        const bool flat_tube = !warm_tube || (hi[1] - lo[1] < 0.2f && bright >= 0.8f && std::hypot(hi[0] - lo[0], hi[2] - lo[2]) >= 1.0f);
+        if (size > 0.05f && flat_tube && (emissive ? size < 3.0f && bright >= 0.3f && body : fixture ? size >= 0.8f && size < 2.2f : size < 1.5f)) { // (a tube: long)
             for (int k = 0; k < kBulbs && idx < 0; k++) { // the same bulb (another piece / draw): within 1.5 m
                 if (!g_bulb[k].used) continue;
                 float dx = g_bulb[k].pos[0] - sum[0], dy = g_bulb[k].pos[1] - sum[1], dz = g_bulb[k].pos[2] - sum[2];
@@ -2626,12 +2632,56 @@ static void sky_sun_draw(const VertexShader *vs, const float *conv, uint32_t sf,
 
 void ppl_draw_tris(uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base) { g_tris = {prim, count, base, idx}; }
 
+// BLACK_PPL_NEARLOG="x,y,z,r" (tests): every mesh drawn with a corner within r m of that point, once each - what a lamp is
+// made of when it gives no light
+static void near_log(const VertexShader *vs, const float *conv, uint32_t sf, uint32_t n)
+{
+    static float at[4];
+    static const bool on = getenv("BLACK_PPL_NEARLOG") && sscanf(getenv("BLACK_PPL_NEARLOG"), "%f,%f,%f,%f", at, at + 1, at + 2, at + 3) == 4;
+    if (!on || !conv || !vs || !vs->program || !n || g_fov_viewmodel || !g_vp_ok) return;
+    static std::unordered_map<uint64_t, int> seen;
+    uint64_t key = (uint64_t)n << 32 ^ (uint32_t)(uintptr_t)g_st.textures[0];
+    int ce = -1;
+    bool nrm = false;
+    float vin[16][4] = {}, w[3], col[3] = {0, 0, 0}, lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, nlo[3] = {1e9f, 1e9f, 1e9f}, nhi[3] = {-1e9f, -1e9f, -1e9f};
+    for (int r = 0; r < 16; r++) vin[r][3] = 1.0f;
+    for (uint32_t i = 0; i < vs->num_elements; i++) {
+        const uint32_t r = vs->elements[i].reg;
+        if (r == 1 || r == 4) return;
+        if (r == 2) nrm = true;
+        if (r == 3) ce = (int)i;
+    }
+    uint32_t in = 0;
+    float ncol[3] = {0, 0, 0};
+    for (uint32_t v = 0; v < n; v++) {
+        for (uint32_t i = 0; i < vs->num_elements; i++) memcpy(vin[vs->elements[i].reg & 15], conv + (size_t)v * sf + i * 4, 16);
+        if (!vs_world_pos(vs, vin, w)) return;
+        const bool nr = hypotf(hypotf(w[0] - at[0], w[1] - at[1]), w[2] - at[2]) < at[3];
+        in += nr;
+        for (int k = 0; k < 3; k++) {
+            const float c = ce >= 0 ? conv[(size_t)v * sf + ce * 4 + k] : 1.0f;
+            lo[k] = std::fmin(lo[k], w[k]), hi[k] = std::fmax(hi[k], w[k]), col[k] += c / n;
+            if (nr) nlo[k] = std::fmin(nlo[k], w[k]), nhi[k] = std::fmax(nhi[k], w[k]), ncol[k] += c;
+        }
+    }
+    if (!in) return;
+    for (int k = 0; k < 3; k++) key = key * 1000003ull ^ (uint64_t)(int64_t)floorf(lo[k]);
+    if (seen.size() > 400 || !seen.emplace(key, 1).second) return;
+    float ta[3] = {-1, -1, -1};
+    if (g_st.textures[0]) texture_average(ta);
+    const uint32_t *rs = render_state();
+    logf("[nearlog] %u verts (%u near), box %.1f %.1f %.1f .. %.1f %.1f %.1f, near %.2f %.2f %.2f .. %.2f %.2f %.2f, tex %08X avg %.2f %.2f %.2f, tex1 %08X, normals %d, colour %d all %.2f %.2f %.2f near %.2f %.2f %.2f, vs %u instr, blend %u, lit %d",
+         n, in, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], nlo[0], nlo[1], nlo[2], nhi[0], nhi[1], nhi[2], (uint32_t)(uintptr_t)g_st.textures[0], ta[0], ta[1], ta[2],
+         (uint32_t)(uintptr_t)g_st.textures[1], (int)nrm, ce >= 0, col[0], col[1], col[2], ncol[0] / in, ncol[1] / in, ncol[2] / in, vs->program_insts, rs[XRS_ALPHABLENDENABLE], (int)ppl_this_draw());
+}
+
 void ppl_glow_capture(const VertexShader *vs, const float *conv, uint32_t stride_bytes, uint32_t n)
 {
     struct Used { ~Used() { g_tris.idx = nullptr; } } used; // this draw's only
     if (!ppl_med()) return;
     if (g_skysun_ok) sky_sun_draw(vs, conv, stride_bytes / 4, n);
     spot_log(vs, conv, stride_bytes / 4, n);
+    near_log(vs, conv, stride_bytes / 4, n);
     if (conv && ppl_high()) bulb_capture(vs, conv, stride_bytes / 4, n); // (bulbs: reflect-only lights - HIGH)
     if (!conv || !glow_draw_ok(vs)) return;
     int pe = -1, ce = -1;

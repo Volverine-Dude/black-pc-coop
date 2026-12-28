@@ -16,6 +16,7 @@ void draw_inline_array(uint32_t prim, const uint32_t *data, uint32_t dwords);
 void forget_sent_shaders();
 // After a device Reset: Direct3D is back at its defaults, so every state, texture and shader the draws remember
 // having sent is unknown again.
+void stage1_forget();   // stage 1's texture is sent again
 void forget_sent_state();
 // Before a device Reset: the draws' ring buffers (d3d/dynbuf.inc); the next draw makes them again.
 void release_dynamic_buffers();

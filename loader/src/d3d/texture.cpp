@@ -3,6 +3,7 @@
 // the header changes, the game locks the texture, or a sampled hash of the texel data changes (checked at the
 // first use in a frame, every 16th frame for textures that have not changed for a while).
 #include "d3d/device.h"
+#include "d3d/ppl.h"
 #include "d3d/dispatch.h"
 #include "d3d/host.h"
 #include "d3d/state.h"
@@ -739,6 +740,7 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
     bool stale = !same_shape || e.dirty || e.hash != hash || (fmt_of(pc) == XFMT_P8 && e.palette != palptr);
     e.stable = stale ? 0 : std::min<uint32_t>(e.stable + 1, kStableChecks);
     if (stale && same_shape) { // contents changed (video frames, render-to-memory): refill in place
+        ppl_bake_lost(e.tex);
         refill(e.tex, r, pal, &e.recolorable);
         perf::add_texture_upload(bytes);
         e.palette = palptr;
@@ -747,7 +749,7 @@ IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal)
         stale = false;
     }
     if (stale) {
-        if (e.tex) e.tex->Release();
+        if (e.tex) ppl_bake_lost(e.tex), e.tex->Release();
         e.tex = create_and_upload(r, pal, &e.recolorable);
         perf::add_texture_upload(bytes);
         e.data = pc->Data;
@@ -796,7 +798,7 @@ void texture_forget(const Resource *r)
     EnterCriticalSection(&g_cs);
     auto it = g_cache.find(r);
     if (it != g_cache.end()) {
-        if (it->second.tex) it->second.tex->Release();
+        if (it->second.tex) ppl_bake_lost(it->second.tex), it->second.tex->Release();
         g_cache.erase(it);
     }
     LeaveCriticalSection(&g_cs);

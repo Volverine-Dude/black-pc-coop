@@ -273,11 +273,39 @@ template <typename F> void ts_on_change(int s, int t, F apply)
     apply(v);
 }
 
+// BLACK_PPL_BAKELOG=<folder> (tests): each texture seen on stage 1, once: its size and use logged, level 0 written there
+// (D3DFORMAT, width, height, pitch, rows; then the rows)
+void bake_log(Resource *r, IDirect3DBaseTexture9 *bt)
+{
+    static const char *dir = getenv("BLACK_PPL_BAKELOG");
+    static std::unordered_map<IDirect3DBaseTexture9 *, int> seen;
+    if (!dir || !bt || seen.size() > 600 || bt->GetType() != D3DRTYPE_TEXTURE || !seen.emplace(bt, 1).second) return;
+    auto *t = (IDirect3DTexture9 *)bt;
+    D3DSURFACE_DESC sd;
+    if (FAILED(t->GetLevelDesc(0, &sd))) return;
+    const uint32_t *ts = texture_state(1);
+    logf("[bakelog] stage 1: %08X %ux%u x%u format %u, pool %u, address %u %u filter %u %u %u, tex0 %08X, lit %d", (uint32_t)(uintptr_t)r, sd.Width, sd.Height, t->GetLevelCount(),
+         (unsigned)sd.Format, (unsigned)sd.Pool, ts[0], ts[1], ts[3], ts[4], ts[5], (uint32_t)(uintptr_t)g_st.textures[0], (int)ppl_this_draw());
+    D3DLOCKED_RECT lr;
+    if (sd.Pool != D3DPOOL_MANAGED || FAILED(t->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) return;
+    char fn[400];
+    snprintf(fn, sizeof fn, "%s/%08X.bin", dir, (uint32_t)(uintptr_t)r);
+    if (FILE *f = fopen(fn, "wb")) {
+        const bool dx = sd.Format == D3DFMT_DXT1 || sd.Format == D3DFMT_DXT3 || sd.Format == D3DFMT_DXT5;
+        const uint32_t hd[3] = {(uint32_t)sd.Format, sd.Width, sd.Height}, rows = dx ? (sd.Height + 3) / 4 : sd.Height, pitch = (uint32_t)lr.Pitch;
+        fwrite(hd, 4, 3, f), fwrite(&pitch, 4, 1, f), fwrite(&rows, 4, 1, f);
+        fwrite(lr.pBits, lr.Pitch, rows, f);
+        fclose(f);
+    }
+    t->UnlockRect(0);
+}
+
 void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
 {
     g_ts_now = texture_state(0);
     for (int s = 0; s < 4; s++) {
         IDirect3DBaseTexture9 *t = nullptr;
+        bool baked = false;
         if (Resource *r = g_st.textures[s]) {
             const uint32_t *ts = texture_state(s); // MAGFILTER 3, MINFILTER 4: 2 = LINEAR and up
             t = rt_texture_for((const PixelContainer *)r, g_draw_serial, ts[3] >= 2 || ts[4] >= 2);
@@ -289,6 +317,9 @@ void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
                      r, r->Data, w, h, (((PixelContainer *)r)->Format >> FMT_FORMAT_SHIFT) & 0xFF);
             }
             if (!t) t = host_texture(r, g_st.palettes[s]);
+            if (s == 1) bake_log(r, t);
+            if (s == 1 && t) // a light map: its sharpened copy (ppl_bake.cpp)
+                if (IDirect3DBaseTexture9 *sharp = ppl_baked(t)) t = sharp, baked = true;
         }
         if (t != g_tex_sent[s]) {
             d->SetTexture(s, t);
@@ -300,6 +331,7 @@ void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
         ts_on_change(s, 3, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MAGFILTER, v > 3 ? D3DTEXF_LINEAR : v); });
         ts_on_change(s, 4, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MINFILTER, v > 3 ? D3DTEXF_LINEAR : v); });
         ts_on_change(s, 5, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MIPFILTER, v > 2 ? D3DTEXF_LINEAR : v); });
+        if (baked) d->SetSamplerState(1, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR), g_ts_valid[1][5] = false; // (it has levels, the game's has one)
         ts_on_change(s, 6, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MIPMAPLODBIAS, v); });
         ts_on_change(s, 7, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MAXMIPLEVEL, v); });
         ts_on_change(s, 8, [&](uint32_t v) { d->SetSamplerState(s, D3DSAMP_MAXANISOTROPY, v ? v : 1); });
@@ -1127,6 +1159,7 @@ void forget_sent_shaders()
     g_fvf_sent = ~0u;
 }
 
+void stage1_forget() { g_tex_sent[1] = nullptr; }
 void forget_sent_state()
 {
     forget_sent_shaders();
@@ -1952,6 +1985,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
     // the water (ppl_water.cpp): on ULTRA its first draw of a frame copies the frame and its depth - before this draw's state
     if (ppl_level() && pIndexData && !vs_is_fvf(g_st.vertex_shader))
         ppl_water_pre(vs_from_handle(g_st.vertex_shader), ((uint64_t)(uintptr_t)pIndexData << 32) ^ ((uint64_t)(uintptr_t)stream_data(0) << 8) ^ VertexCount);
+    ppl_bake_pass();
     if (!begin_draw(ctx) || !pIndexData || !VertexCount) return;
     if (ctx.path == Path::Prog) {
         uint32_t mn, mx;
@@ -1975,7 +2009,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         // The geometry cache: LIGHTING only needs the vertices of a piece its shadows have not seen; MED and up also run
         // their glow / bulb / light-cone checks on every draw's vertices - from the cache entry's CPU copy, no conversion
         // (a draw with body blood's pick takes the converted path below: the pick redraws those vertices)
-        if (!g_pick_this && !g_bake_this && !debug_frame_active() && ppl_capture_done(ctx.vs, VertexCount, shadow_key)) {
+        if (!g_pick_this && !g_bake_this && !debug_frame_active() && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !ppl_bake_wants(ctx.vs, PrimitiveType, shadow_key)) {
             const bool med = ppl_med();
             const float *cached = nullptr;
             if (vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx, med ? &cached : nullptr)) {
@@ -2006,6 +2040,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         blood_uv_check(ctx.vs, mx - mn + 1, stride);
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
+        if (ppl_level()) ppl_bake_learn(ctx.vs, g_conv.data(), stride / 4, mx - mn + 1, PrimitiveType, pIndexData, VertexCount, mn, shadow_key);
         if (ppl_level()) ppl_draw_tris(PrimitiveType, pIndexData, VertexCount, mn), ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
         if (ppl_level() && !water) ppl_water_learn(ctx.vs, g_conv.data(), stride, mx - mn + 1, shadow_key, PrimitiveType, pIndexData, VertexCount, mn);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
