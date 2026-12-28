@@ -4912,6 +4912,7 @@ int ppl_ss_steps() { static const int steps = std::max(1, std::min((int)env_f("B
 static bool bake_swap_here()
 {
     const int f = g_level_dir.load(std::memory_order_relaxed);
+    if (bake_swap() == 1 && ppl_bake_on()) return false; // (their edges are cast again in the maps themselves: ppl_bake.cpp)
     return bake_swap() > 1 || (bake_swap() == 1 && (f == 3 || f == 4 || f == 5 || f == 8));
 }
 
@@ -5832,21 +5833,22 @@ void update_sun(uint32_t f)
     // and its strength went with them. Now one direction a level. Then: "i guess well need to find a sun position from the skybox
     // in the remaining levels": no sun disc was seen in those skies (glow and light shafts only), so it comes from the painted
     // light: 160 directions tried from 1-4 places a mission and scored against the light maps (BLACK_PPL_SUNFIT, sunfit.ps1),
-    // checked against the soldiers' own lighting (the old mean, standing still). Missions 2, 3, 4 and 7: both on the same side
-    // (4: within 3 degrees); 0, 1 and 5: from high above, no one side stands out. BLACK_PPL_SUNFIX=0: as before
+    // later measured again from the whole levels (below). BLACK_PPL_SUNFIX=0: as before
     static const bool fixed = !(getenv("BLACK_PPL_SUNFIX") && getenv("BLACK_PPL_SUNFIX")[0] == '0');
     const int folder = g_level_dir.load(std::memory_order_relaxed);
     if (fixed && folder >= 0) {
-        // by level folder - NOT mission + 1: missions 0-7 are folders 0, 1, 5, 3, 4, 6, 7, 8 (2: never seen opened)
-        static const float kLevelSun[9][3] = {{-0.05f, 0.99f, 0.00f},   // mission 0
-                                              {0.05f, 0.94f, 0.33f},    // mission 1
-                                              {-0.17f, 0.95f, 0.15f},   // (the others' mean)
-                                              {-0.79f, 0.58f, 0.17f},   // mission 3
-                                              {-0.34f, 0.62f, -0.71f},  // mission 4
-                                              {-0.16f, 0.64f, 0.75f},   // mission 2
-                                              {-0.15f, 0.97f, 0.15f},   // mission 5
-                                              {0.48f, 0.83f, -0.28f},   // mission 6 (has its own, above)
-                                              {0.12f, 0.80f, 0.59f}};   // mission 7
+        // by level folder - NOT mission + 1: missions 0-7 are folders 0, 1, 5, 3, 4, 6, 7, 8 (2: never seen opened). Since the
+        // whole level's triangles and light maps can be read (ppl_recast.cpp): the direction whose shadows explain the most of the
+        // painting, 500 tried and refined; it stands out 3 - 16 times over the mean direction in every level
+        static const float kLevelSun[9][3] = {{0.759f, 0.195f, 0.621f},    // mission 0: a low sun
+                                              {-0.633f, 0.528f, 0.567f},   // mission 1
+                                              {-0.17f, 0.95f, 0.15f},      // (none)
+                                              {-0.738f, 0.627f, 0.250f},   // mission 3
+                                              {-0.157f, 0.430f, -0.889f},  // mission 4
+                                              {-0.628f, 0.778f, 0.030f},   // mission 2
+                                              {-0.439f, 0.682f, 0.585f},   // mission 5
+                                              {0.510f, 0.349f, -0.786f},   // mission 6 (has its own, above)
+                                              {0.199f, 0.736f, 0.647f}};   // mission 7
         const float *v = kLevelSun[folder < 9 ? folder : 2];
         float t[3] = {};
         static const char *const te = getenv("BLACK_PPL_SUNDIR"); // (tests: "x,y,z")

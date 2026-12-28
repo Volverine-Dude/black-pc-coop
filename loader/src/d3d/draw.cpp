@@ -318,7 +318,7 @@ void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
             }
             if (!t) t = host_texture(r, g_st.palettes[s]);
             if (s == 1) bake_log(r, t);
-            if (s == 1 && t) // a light map: its sharpened copy (ppl_bake.cpp)
+            if (s == 1 && t) // a light map: its finer copy (ppl_bake.cpp)
                 if (IDirect3DBaseTexture9 *sharp = ppl_baked(t)) t = sharp, baked = true;
         }
         if (t != g_tex_sent[s]) {
@@ -2009,7 +2009,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         // The geometry cache: LIGHTING only needs the vertices of a piece its shadows have not seen; MED and up also run
         // their glow / bulb / light-cone checks on every draw's vertices - from the cache entry's CPU copy, no conversion
         // (a draw with body blood's pick takes the converted path below: the pick redraws those vertices)
-        if (!g_pick_this && !g_bake_this && !debug_frame_active() && ppl_capture_done(ctx.vs, VertexCount, shadow_key) && !ppl_bake_wants(ctx.vs, PrimitiveType, shadow_key)) {
+        if (!g_pick_this && !g_bake_this && !debug_frame_active() && ppl_capture_done(ctx.vs, VertexCount, shadow_key)) {
             const bool med = ppl_med();
             const float *cached = nullptr;
             if (vc_draw(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx, med ? &cached : nullptr)) {
@@ -2040,7 +2040,6 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         blood_uv_check(ctx.vs, mx - mn + 1, stride);
         if (ppl_level()) // lighting: static level geometry into the shadow cache
             ppl_capture(ctx.vs, PrimitiveType, pIndexData, VertexCount, mn, g_conv.data(), stride, shadow_key);
-        if (ppl_level()) ppl_bake_learn(ctx.vs, g_conv.data(), stride / 4, mx - mn + 1, PrimitiveType, pIndexData, VertexCount, mn, shadow_key);
         if (ppl_level()) ppl_draw_tris(PrimitiveType, pIndexData, VertexCount, mn), ppl_glow_capture(ctx.vs, g_conv.data(), stride, mx - mn + 1);
         if (ppl_level() && !water) ppl_water_learn(ctx.vs, g_conv.data(), stride, mx - mn + 1, shadow_key, PrimitiveType, pIndexData, VertexCount, mn);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)

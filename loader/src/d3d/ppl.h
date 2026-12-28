@@ -121,12 +121,10 @@ IDirect3DBaseTexture9 *ppl_lamp_hard_cube_tex();                  // ppl_shadow.
 // samplers 4-15 and pixel constants c23+ / vertex constants c201+ (the lighting's own): sent only when they change
 void ppl_stage_bind(IDirect3DDevice9 *d, int stage, IDirect3DBaseTexture9 *t, int mode); // mode 1 point, 2 linear + clamp
 void ppl_forget_sent(); // with forget_sent_state (draw.cpp): everything is sent again by the next draw
-// ppl_bake.cpp: the level's painted light maps, sharpened
+// ppl_bake.cpp: the level's painted light maps, made again finer
 bool ppl_bake_on();
 void ppl_bake_lost(IDirect3DBaseTexture9 *t);  // released or filled again (texture.cpp)
 IDirect3DBaseTexture9 *ppl_baked(IDirect3DBaseTexture9 *t);
-void ppl_bake_learn(const VertexShader *vs, const float *conv, uint32_t stride_floats, uint32_t n, uint32_t prim, const uint16_t *idx, uint32_t count, uint32_t base, uint64_t mesh);
-bool ppl_bake_wants(const VertexShader *vs, uint32_t prim, uint64_t mesh);
 void ppl_bake_pass();
 void ppl_bake_release();
 void ppl_ps_const_lost(int reg);  // another part wrote this pixel constant: ours goes out again
